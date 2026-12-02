@@ -1,0 +1,295 @@
+# piqnyx: the stand for memory extraction and merge on the seam the data really crosses.
+# SPDX-License-Identifier: AGPL-3.0
+"""Everything of ours and of upstream is real here: the v3 compressor, the context
+providers, the extract loop, the streaming updater with its batcher, the memory updater,
+the OpenAI backend built from the config. Two things are stands: the storage (a dict) and
+the client of the door (`OpenAIVLM.get_async_client`), which writes down the very body
+handed to `chat.completions.create` and answers by a script.
+
+A conversation is made of lines the door can read back out of the request: a user saying
+`remember <name>` makes the extraction answer with one entity of that name. Two entities
+in one answer make the updater ask the door to merge them (`classify_memory_merge_mode`:
+more than one patch of a kind); one entity goes the fast way with no merge request.
+
+Not a test file: pytest does not collect it, the tests beside it import it by its name.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional
+
+# `openviking.message` comes first, as in our other stands: `openviking.session` as the
+# first import fails on a circular import, in the untouched tag too (PIQNYX.md).
+from openviking.message import Message, TextPart
+from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
+from openviking.server.identity import RequestContext, Role
+from openviking.session.compressor_v3 import SessionCompressorV3
+from openviking.session.memory import StreamingMemoryUpdaterConfig
+from openviking.session.memory import streaming_memory_updater as streaming_module
+from openviking.storage import viking_fs as viking_fs_module
+from openviking_cli.session.user_id import UserIdentifier
+from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
+
+URI = "viking://user/sessions/s1"
+HISTORY = f"{URI}/history"
+
+EXTRACTION = "extraction"
+MERGE = "merge"
+GARBAGE = "this is not json"
+
+
+def archive(index: int) -> str:
+    return f"{HISTORY}/archive_{index:03d}"
+
+
+def user(i, text: Optional[str] = None) -> Message:
+    return Message(id=f"u{i}", role="user", parts=[TextPart(text or f"question {i}")])
+
+
+def assistant(i, text: Optional[str] = None) -> Message:
+    return Message(id=f"a{i}", role="assistant", parts=[TextPart(text or f"answer {i}")])
+
+
+def remember(i, *names: str) -> Message:
+    """A user's message that carries facts: one entity for every name."""
+    return user(i, " ".join(f"remember {name}" for name in names))
+
+
+def write_config(path, workspace, *, eager_prefetch: Optional[bool] = None) -> None:
+    """A config of the test's own: a model at an address nobody listens at."""
+    config: Dict[str, Any] = {
+        "storage": {"workspace": str(workspace)},
+        "embedding": {
+            "dense": {
+                "provider": "openai",
+                "api_key": "none",
+                "api_base": "http://127.0.0.1:9/v1",
+                "model": "none",
+                "dimension": 1024,
+            }
+        },
+        "vlm": {
+            "provider": "openai",
+            "api_key": "none",
+            "api_base": "http://127.0.0.1:9/v1",
+            "model": "none",
+        },
+    }
+    if eager_prefetch is not None:
+        config["memory"] = {"eager_prefetch": eager_prefetch}
+    path.write_text(json.dumps(config))
+    OpenVikingConfigSingleton.reset_instance()
+
+
+class Storage:
+    """The memory files in a dict. A call the stand does not know fails loudly: nothing
+    is swallowed by a stand that answers anything."""
+
+    def __init__(self):
+        self.files: Dict[str, str] = {}
+        # Files a search does not bring up, as a real one leaves most of the memory out.
+        self.hidden_from_search: set = set()
+
+    async def read_file(self, uri, ctx=None, **_kwargs):
+        if uri not in self.files:
+            raise FileNotFoundError(f"File not found: {uri}")
+        return self.files[uri]
+
+    async def write_file(self, uri, content, ctx=None, lease_ref=None, **_kwargs):
+        self.files[uri] = content
+
+    async def rm(self, uri, recursive=False, ctx=None, lease_ref=None, **_kwargs):
+        self.files.pop(uri, None)
+
+    async def exists(self, uri, ctx=None):
+        return uri in self.files
+
+    async def ls(self, uri, ctx=None, **_kwargs):
+        prefix = uri.rstrip("/") + "/"
+        names = sorted(
+            {key[len(prefix) :].split("/")[0] for key in self.files if key.startswith(prefix)}
+        )
+        return [
+            {"name": name, "uri": prefix + name, "isDir": (prefix + name) not in self.files}
+            for name in names
+        ]
+
+    async def search(self, query, target_uri="", limit=10, ctx=None, **_kwargs):
+        """Every memory file under the directories asked, as a search would list them."""
+        roots = target_uri if isinstance(target_uri, list) else [target_uri]
+        found = [
+            {"uri": key, "score": 0.9}
+            for key in sorted(self.files)
+            if key not in self.hidden_from_search
+            and any(root and key.startswith(root.rstrip("/") + "/") for root in roots)
+        ]
+        return SimpleNamespace(to_dict=lambda: {"memories": found})
+
+    def memories(self) -> List[str]:
+        """The memory files written, without the overviews the updater makes of folders."""
+        return sorted(
+            key
+            for key in self.files
+            if "/memories/" in key and not key.rsplit("/", 1)[-1].startswith(".")
+        )
+
+
+_LINE = re.compile(r"^\[\d+\]\[(user|assistant)\]\[[^\]]*\]: (.*)$", re.MULTILINE)
+_NAME = re.compile(r"remember (\w+)")
+_PATCH_NAME = re.compile(r"^  name:\n    @@[^\n]*\n    \+(\w+)$", re.MULTILINE)
+
+
+class Request:
+    """One body that went to the door, as the tests read it."""
+
+    def __init__(self, body: Dict[str, Any], number: int):
+        self.body = body
+        self.number = number
+        self.messages: List[Dict[str, Any]] = list(body["messages"])
+        self.system: str = self.messages[0]["content"] if self.messages else ""
+        if "memory patch merge agent" in self.system:
+            self.kind = MERGE
+        elif "memory extraction agent" in self.system:
+            self.kind = EXTRACTION
+        else:
+            self.kind = "other"
+
+    @property
+    def tools(self) -> List[str]:
+        """The names of the tools the body carries; none when it carries no `tools`."""
+        return [tool["function"]["name"] for tool in self.body.get("tools") or []]
+
+    @property
+    def text(self) -> str:
+        """Every word of the request, the system text first."""
+        return "\n".join(str(message.get("content") or "") for message in self.messages)
+
+    @property
+    def said(self) -> List[str]:
+        """What the conversation in the request says, line by line."""
+        return [words for _role, words in _LINE.findall(self.text)]
+
+    @property
+    def names(self) -> List[str]:
+        """The entities the request speaks of: in the conversation or in the patches."""
+        if self.kind == MERGE:
+            return _PATCH_NAME.findall(self.text)
+        return [name for words in self.said for name in _NAME.findall(words)]
+
+
+def entities(*names: str) -> str:
+    """The answer a model gives: one new entity for every name, nothing to delete."""
+    return json.dumps(
+        {
+            "entities": [
+                {
+                    "category": "person",
+                    "name": name,
+                    "content": f"# {name}\n{name} was spoken of.",
+                    "page_id": 100 + index,
+                }
+                for index, name in enumerate(names)
+            ],
+            "delete_ids": [],
+        }
+    )
+
+
+def call_read(uri: str) -> Dict[str, Any]:
+    """An answer that calls the read tool instead of answering."""
+    return {"tool": "read", "arguments": {"uri": uri}}
+
+
+def honest(request: Request) -> str:
+    """The answer of a model that works: the entities the request speaks of."""
+    return entities(*request.names)
+
+
+class Door:
+    """The client of the door: writes down every body and answers by the script.
+
+    `extraction` and `merge` take the request and give the answer: text, or what
+    `call_read` makes. Without a script the door answers honestly."""
+
+    def __init__(
+        self,
+        *,
+        extraction: Optional[Callable[[Request], Any]] = None,
+        merge: Optional[Callable[[Request], Any]] = None,
+    ):
+        self.extraction = extraction or honest
+        self.merge = merge or honest
+        self.requests: List[Request] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **body):
+        request = Request(body, len(self.requests) + 1)
+        self.requests.append(request)
+        if request.kind == MERGE:
+            answer = self.merge(request)
+        elif request.kind == EXTRACTION:
+            answer = self.extraction(request)
+        else:
+            raise AssertionError(f"the stand does not know this request: {request.system[:200]}")
+        if isinstance(answer, dict):
+            message = SimpleNamespace(
+                content=None,
+                tool_calls=[
+                    SimpleNamespace(
+                        id=f"call{request.number}",
+                        function=SimpleNamespace(
+                            name=answer["tool"], arguments=json.dumps(answer["arguments"])
+                        ),
+                    )
+                ],
+            )
+            finish = "tool_calls"
+        else:
+            message = SimpleNamespace(content=answer, tool_calls=None)
+            finish = "stop"
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None
+        )
+
+
+class MemoryStand:
+    """The real compressor over the stand storage and the stand door."""
+
+    def __init__(self, monkeypatch, tmp_path, *, door: Door, eager_prefetch: Optional[bool] = None):
+        config = tmp_path / "ov.conf"
+        monkeypatch.setenv("OPENVIKING_CONFIG_FILE", str(config))
+        # The price handle of the proxy is not asked: nothing of a test leaves the process.
+        monkeypatch.setenv("OPENVIKING_PHASE2_PRICE_URL", "")
+        write_config(config, tmp_path / "data", eager_prefetch=eager_prefetch)
+        self.storage = Storage()
+        self.door = door
+        monkeypatch.setattr(viking_fs_module, "_instance", self.storage)
+        monkeypatch.setattr(OpenAIVLM, "get_async_client", lambda _vlm: door)
+        # The updaters live for the process, one a user; a test gets its own.
+        monkeypatch.setattr(streaming_module, "_streaming_memory_updater_registry", {})
+        self.compressor = SessionCompressorV3(vikingdb=None)
+        # The batch window of upstream is ten seconds; a test does not wait that long.
+        self.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+            max_wait_seconds=0.05, timer_check_interval_seconds=0.01
+        )
+        self.ctx = RequestContext(user=UserIdentifier.the_default_user("default"), role=Role.ROOT)
+
+    async def extract(self, messages: List[Message], *, archive_index: int = 1, session_id="s1"):
+        """One extraction as the session's step asks for it."""
+        return await self.compressor.extract_long_term_memories(
+            messages=list(messages),
+            ctx=self.ctx,
+            session_id=session_id,
+            strict_extract_errors=True,
+            archive_uri=archive(archive_index),
+            allowed_memory_types={"entities"},
+            agent_evolution_enabled=False,
+        )
+
+    async def close(self) -> None:
+        """Stop the timers of the updaters this test made."""
+        for updater in list(streaming_module._streaming_memory_updater_registry.values()):
+            await updater.close()

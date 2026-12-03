@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0
 """A merge whose answer cannot be used is asked again, the merge alone -- the main run and three
 more, the step's own numbers. When it still cannot be used, the patches of its group are not
-lost and the extraction is not repeated: each patch that changes the memory is laid, as it is,
-into `<memory root>/unclassified/` with a mark of why and from where, and the search finds it
-as it finds any memory. An answer that can be read and holds nothing is a failure only when the
+lost and the extraction is not repeated: each patch that changes the memory is laid into
+`<memory root>/unclassified/` with a mark of why and from where -- a new file as it is, an edit
+as what was and what becomes, a delete as a short record of it -- and the search finds it as it
+finds any memory. An answer that can be read and holds nothing is a failure only when the
 group's patches change the memory; when they change nothing, it is the success it was.
 
 The seam: phase 2 of a real `Session` (or the compressor the step calls) over the real loop,
@@ -173,7 +174,7 @@ async def test_a_merge_that_never_answers_lays_its_patches_aside_and_closes_the_
         body = file.content
         assert body.startswith("Неразобранное. Шаг: слияние памяти. Что не удалось: ")
         assert f"Откуда: архив {archive(1)}; сессия s1; сообщения u1…a1 (2)." in body
-        assert f"Задумано: entities, {entity(name)}." in body
+        assert f"Задумано: новый файл entities, {entity(name)}." in body
         assert body.endswith(f"\n\n# {name}\n{name} was spoken of.")
     # The folder is made by the code, with the descriptions a search goes down by.
     assert stand.storage.files[f"{USER_MEMORIES}/unclassified/.abstract.md"]
@@ -289,9 +290,12 @@ async def test_an_empty_merge_of_patches_that_change_nothing_stays_a_success(mon
 
 
 @pytest.mark.asyncio
-async def test_an_empty_merge_of_edits_that_change_a_file_lays_the_file_to_be_aside(
+async def test_an_empty_merge_of_an_edit_lays_aside_what_was_and_what_becomes(
     monkeypatch, tmp_path
 ):
+    # An edit of a file that is there lies aside as the edit itself, not as a copy of the whole
+    # file as it would become: what was and what becomes, under a mark that says it is an edit
+    # and of which file. The lines it leaves as they were are not copied; the file stays.
     stand = await _two_entities_written(monkeypatch, tmp_path)
     stand.door.extraction = _edits(
         anna="# anna\nanna moved to Berlin.", boris="# boris\nboris was spoken of."
@@ -304,8 +308,12 @@ async def test_an_empty_merge_of_edits_that_change_a_file_lays_the_file_to_be_as
     # Only the patch that changes a file is laid aside; boris's changes nothing.
     files = by_intended(stand.storage)
     assert list(files) == [entity("anna")]
-    assert files[entity("anna")].content.endswith("\n\n# anna\nanna moved to Berlin.")
-    assert files[entity("anna")].extra_fields["unclassified"]["archive_uri"] == archive(2)
+    anna = files[entity("anna")]
+    assert anna.extra_fields["unclassified"]["intended"]["action"] == "edit"
+    assert anna.extra_fields["unclassified"]["archive_uri"] == archive(2)
+    mark, edit = anna.content.split("\n\n", 1)
+    assert mark.endswith(f"Задумано: правка файла entities, {entity('anna')}.")
+    assert edit == "Было:\nanna was spoken of.\nСтало:\nanna moved to Berlin."
     assert "anna was spoken of." in stand.storage.files[entity("anna")]
 
 
@@ -336,12 +344,12 @@ async def test_an_empty_merge_is_judged_against_the_file_as_it_now_is(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_a_delete_of_a_group_that_gave_up_is_laid_aside_and_the_file_stays(
+async def test_a_delete_of_a_group_that_gave_up_is_written_down_and_the_file_stays(
     monkeypatch, tmp_path
 ):
     # The extraction edits anna and deletes boris; the merge of the two never answers. The
-    # edit lies aside as the file would be; the delete lies aside as what was to be removed,
-    # and the file itself stays in its place.
+    # edit lies aside as what was and what becomes; the delete as a short record that it was
+    # proposed -- not as a copy of boris, who stays in his place.
     stand = await _two_entities_written(monkeypatch, tmp_path)
     edits = _edits(anna="# anna\nanna moved to Berlin.")
 
@@ -361,16 +369,234 @@ async def test_a_delete_of_a_group_that_gave_up_is_laid_aside_and_the_file_stays
     files = by_intended(stand.storage)
     assert sorted(files) == [entity("anna"), entity("boris")]
     anna, boris = files[entity("anna")], files[entity("boris")]
-    assert anna.extra_fields["unclassified"]["intended"]["action"] == "write"
-    assert anna.content.endswith("\n\n# anna\nanna moved to Berlin.")
+    assert anna.extra_fields["unclassified"]["intended"]["action"] == "edit"
+    assert anna.content.endswith("\n\nБыло:\nanna was spoken of.\nСтало:\nanna moved to Berlin.")
     assert boris.extra_fields["unclassified"]["intended"]["action"] == "delete"
-    assert (
-        f"Задумано: удалить entities, {entity('boris')}; файл оставлен на месте." in boris.content
-    )
-    assert boris.content.endswith("\n\n# boris\nboris was spoken of.")
+    assert boris.extra_fields["unclassified"]["intended"]["fields"] == {}
+    mark, record = boris.content.split("\n\n", 1)
+    assert mark.endswith(f"Задумано: удаление файла entities, {entity('boris')}.")
+    assert record == f"Предлагалось удалить {entity('boris')}; файл оставлен на месте."
+    # Nothing of boris is copied into the record, not even into its hidden fields.
+    assert "was spoken of" not in stand.storage.files[boris.uri]
     assert placed(stand.storage) == [entity("anna"), entity("boris")]
     assert "boris was spoken of." in stand.storage.files[entity("boris")]
     assert "anna was spoken of." in stand.storage.files[entity("anna")]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_of_a_file_gone_before_the_merge_lies_aside_whole_as_a_new_file(
+    monkeypatch, tmp_path
+):
+    # The file is gone from disk by the time of the merge: the write would make it again from
+    # what the extraction read, so the edit lies aside as that file, whole -- what it keeps of
+    # the old text is nowhere else any more.
+    stand = await _two_entities_written(monkeypatch, tmp_path)
+    edits = _edits(anna="# anna\nanna moved to Berlin.", boris="# boris\nboris was spoken of.")
+
+    def extraction(request: Request):
+        answer = edits(request)
+        stand.storage.files.pop(entity("anna"))
+        return answer
+
+    stand.door.extraction = extraction
+    stand.door.merge = lambda request: GARBAGE
+    await stand.run(2, [user(2, "anna moved"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * (RUNS_OF_A_MERGE * ASKS_OF_A_MERGE)
+    files = by_intended(stand.storage)
+    assert list(files) == [entity("anna")]
+    anna = files[entity("anna")]
+    assert anna.extra_fields["unclassified"]["intended"]["action"] == "write"
+    mark, content = anna.content.split("\n\n", 1)
+    assert mark.endswith(f"Задумано: новый файл entities, {entity('anna')}.")
+    assert content == "# anna\nanna moved to Berlin."
+
+
+MOODS = """memory_type: notes
+description: Notes with a mood, as a server's own template may keep a field beside the text.
+directory: "viking://user/{{ user_space }}/memories/notes"
+filename_template: "{{ note_name }}.md"
+enabled: true
+fields:
+  - name: note_name
+    type: string
+    description: The name of the note.
+    merge_op: immutable
+  - name: mood
+    type: string
+    description: The mood of the note.
+    merge_op: patch
+  - name: content
+    type: string
+    description: The note.
+"""
+
+
+def _config_with_templates(tmp_path, **templates: str) -> None:
+    """The test's own config, as `write_config` writes it, with templates of the server's own."""
+    folder = tmp_path / "templates"
+    folder.mkdir(exist_ok=True)
+    for name, text in templates.items():
+        (folder / f"{name}.yaml").write_text(text)
+    config = tmp_path / "ov.conf"
+    write_config(config, tmp_path / "data")
+    data = json.loads(config.read_text())
+    data["memory"] = {"custom_templates_dir": str(folder)}
+    config.write_text(json.dumps(data))
+    OpenVikingConfigSingleton.reset_instance()
+
+
+def note(name: str) -> str:
+    return f"{USER_MEMORIES}/notes/{name}.md"
+
+
+def _notes(moods: Dict[str, str], pages: Dict[str, int] | None = None) -> str:
+    """An answer with one note a name, its text the same every time, its mood as given."""
+    return json.dumps(
+        {
+            "notes": [
+                {
+                    "note_name": name,
+                    "mood": mood,
+                    "content": f"{name} is a note.",
+                    "page_id": (pages or {}).get(note(name), 100 + index),
+                }
+                for index, (name, mood) in enumerate(moods.items())
+            ],
+            "delete_ids": [],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_edit_of_a_field_alone_is_a_change_and_lies_aside_as_that_field(
+    monkeypatch, tmp_path, no_waiting
+):
+    # The text stays and one field changes: the write would change the file, so an answer that
+    # lays nothing is a failure, and the edit lies aside as that field, what was and what becomes.
+    # The field is a `patch` one: of a file that is there the extraction keeps every other field
+    # as it was (`ExtractLoop.resolve_operations`), so only such a field can change alone.
+    _config_with_templates(tmp_path, notes=MOODS)
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), write_the_config=False)
+
+    async def extract(index: int):
+        return await stand.compressor.extract_long_term_memories(
+            messages=[user(index, "notes"), assistant(index)],
+            ctx=stand.ctx,
+            session_id="s1",
+            strict_extract_errors=True,
+            archive_uri=archive(index),
+            allowed_memory_types={"notes"},
+            agent_evolution_enabled=False,
+        )
+
+    calm = {"alpha": "calm", "beta": "calm"}
+    stand.door.extraction = lambda request: _notes(calm)
+    stand.door.merge = lambda request: _notes(calm)
+    await extract(1)
+    assert placed(stand.storage) == [note("alpha"), note("beta")]
+    before = {uri: stand.storage.files[uri] for uri in placed(stand.storage)}
+    stand.door.requests.clear()
+
+    stand.door.extraction = lambda request: _notes(
+        {"alpha": "glad", "beta": "calm"}, _page_ids(request)
+    )
+    stand.door.merge = lambda request: json.dumps({"notes": [], "delete_ids": []})
+    await extract(2)
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * RUNS_OF_A_MERGE
+    files = by_intended(stand.storage)
+    assert list(files) == [note("alpha")]
+    alpha = files[note("alpha")]
+    assert alpha.extra_fields["unclassified"]["intended"]["action"] == "edit"
+    mark, edit = alpha.content.split("\n\n", 1)
+    assert mark.endswith(f"Задумано: правка файла notes, {note('alpha')}.")
+    assert edit == 'Поле mood. Было: "calm". Стало: "glad".'
+    assert {uri: stand.storage.files[uri] for uri in placed(stand.storage)} == before
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_file_already_gone_changes_nothing(monkeypatch, tmp_path):
+    # Two edits that change nothing, and a delete of a file that is gone by the time of the
+    # merge: nothing of it can be lost, so the answer that lays nothing is lawful, asked once.
+    stand = SessionStand(monkeypatch, tmp_path, door=Door())
+    await stand.run(1, [remember(1, "anna", "boris", "vera"), assistant(1)], "t1")
+    assert placed(stand.storage) == [entity("anna"), entity("boris"), entity("vera")]
+    stand.door.requests.clear()
+    edits = _edits(anna="# anna\nanna was spoken of.", boris="# boris\nboris was spoken of.")
+
+    def extraction(request: Request):
+        answer = json.loads(edits(request))
+        answer["delete_ids"] = [
+            {"delete_page_id": _page_ids(request)[entity("vera")], "replacement_page_id": None}
+        ]
+        stand.storage.files.pop(entity("vera"))
+        return json.dumps(answer)
+
+    stand.door.extraction = extraction
+    stand.door.merge = lambda request: NOTHING
+    await stand.run(2, [user(2, "forget vera"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    # The delete did reach the merge, as a patch of the group.
+    assert "vera was spoken of." in stand.door.of(MERGE)[0].text
+    assert laid_aside(stand.storage) == {}
+    assert placed(stand.storage) == [entity("anna"), entity("boris")]
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answer_with_deletes_alone_is_not_an_empty_one(monkeypatch, tmp_path):
+    # Both edits change their files, and the merge answers by deleting boris and laying nothing
+    # else. That is an answer, not an empty one: applied as it is, asked once, nothing aside.
+    stand = await _two_entities_written(monkeypatch, tmp_path)
+    stand.door.extraction = _edits(
+        anna="# anna\nanna moved to Berlin.", boris="# boris\nboris moved to Paris."
+    )
+
+    def merge(request: Request):
+        page = _page_ids(request)[entity("boris")]
+        return json.dumps(
+            {"entities": [], "delete_ids": [{"delete_page_id": page, "replacement_page_id": None}]}
+        )
+
+    stand.door.merge = merge
+    await stand.run(2, [user(2, "anna moved, boris is gone"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert laid_aside(stand.storage) == {}
+    assert placed(stand.storage) == [entity("anna")]
+    assert "anna was spoken of." in stand.storage.files[entity("anna")]
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_an_action_the_folder_does_not_know_is_refused_before_anything_is_written(
+    monkeypatch, tmp_path
+):
+    # The mark says what was intended: a new file, an edit or a delete. A thing with any other
+    # action would lie aside with a mark that says nothing of it.
+    from openviking.session.memory.piqnyx_unclassified import Unclassified, put_unclassified
+
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door())
+    known = Unclassified(content="a", kind="topic", step="s", why="w", memory_root=USER_MEMORIES)
+    odd = Unclassified(
+        content="b",
+        kind="topic",
+        step="s",
+        why="w",
+        memory_root=USER_MEMORIES,
+        intended_action="move",
+    )
+    with pytest.raises(ValueError, match="move"):
+        await put_unclassified([known, odd], ctx=stand.ctx, viking_fs=stand.storage)
+    await stand.close()
+
+    assert not any("/unclassified" in uri for uri in stand.storage.files)
 
 
 class EventsStand(SessionStand):

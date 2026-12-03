@@ -28,7 +28,10 @@ from openviking.session.memory.dataclass import (
     StoredLink,
 )
 from openviking.session.memory.extract_loop import ExtractLoop
-from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
+from openviking.session.memory.memory_isolation_handler import (
+    MemoryIsolationHandler,
+    peer_user_space,
+)
 from openviking.session.memory.memory_type_registry import (
     MemoryTypeRegistry,
     create_default_registry,
@@ -45,6 +48,11 @@ from openviking.session.memory.patch_merge_context_provider import (
     PatchMergeContextProvider,
     PatchMergePatch,
 )
+from openviking.session.memory.piqnyx_unclassified import (
+    Unclassified,
+    memory_root_of,
+    put_unclassified,
+)
 from openviking.session.memory.session_extract_context_provider import SessionExtractContextProvider
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils, next_memory_version
 from openviking.session.memory.utils.streaming_batcher import (
@@ -54,10 +62,16 @@ from openviking.session.memory.utils.streaming_batcher import (
 from openviking.storage.viking_fs import get_viking_fs
 from openviking.telemetry import tracer
 from openviking.telemetry.tracer import get_trace_id
+from openviking.utils.model_retry import retry_async
+from openviking.utils.piqnyx_persistence import UnusableAnswer
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
 logger = get_logger(__name__)
+
+# piqnyx (PLAN-neraz): where a batch's result keeps what its merge laid aside, for the scope of
+# each submitter (`scope_memory_update_result_to_submitter`).
+_LAID_ASIDE = "unclassified"
 
 
 @dataclass(slots=True)
@@ -114,6 +128,20 @@ class StreamingMemoryUpdateResult:
     apply_result: MemoryUpdateResult
     request_count: int
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class MergeGivenUp:
+    """piqnyx (PLAN-neraz): a group whose merge could not be used after the main run and the
+    step's quick repeats. Its patches go to the folder «unclassified» instead of being lost,
+    and the extraction they came from is not repeated for it."""
+
+    peer_id: str | None
+    memory_type: str
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
+    error: BaseException
+    attempts: int
 
 
 @dataclass(slots=True)
@@ -403,13 +431,21 @@ class StreamingMemoryUpdater:
             f"input_deletes={input_deletes}",
             console=self.config.trace_console,
         )
-        merged_operations = await self._merge_requests(requests)
+        given_up: list[MergeGivenUp] = []
+        merged_operations = await self._merge_requests(requests, given_up=given_up)
         first_request = requests[0]
         apply_result = await self._apply_operations(
             operations=merged_operations,
             request=first_request,
             messages=_combined_request_messages(requests),
         )
+        # piqnyx (PLAN-neraz): what the merge could not lay in its place is laid aside, and
+        # each submitter is told of its own files as of anything written (memory_diff.json of
+        # its archive, the count of what was extracted).
+        laid_aside = await self._lay_aside(given_up, requests) if given_up else []
+        for entry in laid_aside:
+            if entry["uri"] not in apply_result.written_uris:
+                apply_result.add_written(entry["uri"])
         result = StreamingMemoryUpdateResult(
             operations=merged_operations,
             apply_result=apply_result,
@@ -420,6 +456,8 @@ class StreamingMemoryUpdater:
                 "merge_group": _merge_group_key_label(group_key),
             },
         )
+        if laid_aside:
+            result.metadata[_LAID_ASIDE] = laid_aside
         self._last_result = result
         tracer.info(
             "StreamingMemoryUpdater flush finished "
@@ -453,7 +491,114 @@ class StreamingMemoryUpdater:
                 isolation_handler=isolation_handler,
             )
 
-    async def _merge_requests(self, requests: list[MemoryUpdateRequest]) -> ResolvedOperations:
+    async def _lay_aside(
+        self,
+        given_up: list[MergeGivenUp],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-neraz): the patches of the groups whose merge gave up go to the folder
+        «unclassified» of their memory, one file a patch, with the mark of why and from where.
+        A patch that would change nothing is not laid: there is nothing of it to lose, and a
+        copy would only double what the memory holds. Gives back, for every file, its address
+        and the source it belongs to, for the scope of each submitter."""
+        registry = self.registry or create_default_registry()
+        messages = _combined_request_messages(requests)
+        extract_context = ExtractContext(messages)
+        ctx = requests[0].ctx
+        items: list[Unclassified] = []
+        entries: list[dict[str, Any]] = []
+        for group in given_up:
+            effects = await _patch_effects_on_the_memory(
+                group.operations,
+                group.delete_files,
+                schema=registry.get(group.memory_type),
+                extract_context=extract_context,
+                ctx=ctx,
+            )
+            if not effects:
+                logger.warning(
+                    "[streaming_memory_updater] merge of %s (peer=%s) gave up after %d attempts, "
+                    "and none of its %d patches changes the memory: nothing to lay aside",
+                    group.memory_type,
+                    group.peer_id or "self",
+                    group.attempts,
+                    len(group.operations) + len(group.delete_files),
+                )
+            for effect in effects:
+                request = _request_of_patch(effect.patch, requests)
+                source = getattr(effect.patch, "source", None)
+                metadata = dict(getattr(request, "metadata", None) or {})
+                extraction_id = _optional_str(
+                    getattr(source, "extraction_id", None)
+                    or metadata.get("source_extraction_id")
+                    or metadata.get("extraction_id")
+                )
+                archive_uri = _optional_str(
+                    getattr(source, "archive_uri", None) or metadata.get("archive_uri")
+                )
+                session_id = _optional_str(
+                    getattr(source, "session_id", None) or metadata.get("session_id")
+                )
+                trace_id = _optional_str(
+                    getattr(source, "trace_id", None) or metadata.get("trace_id")
+                )
+                source_messages = request.messages if request is not None else messages
+                items.append(
+                    Unclassified(
+                        content=effect.content,
+                        kind="memory_merge",
+                        step="слияние памяти",
+                        why=f"попыток: {group.attempts}, годного ответа нет ({group.error})",
+                        memory_root=(
+                            memory_root_of(effect.uri) or _memory_root_of_group(ctx, group.peer_id)
+                        ),
+                        archive_uri=archive_uri,
+                        session_id=session_id,
+                        message_ids=[str(message.id) for message in source_messages or []],
+                        intended_memory_type=group.memory_type,
+                        intended_uri=effect.uri,
+                        intended_action=effect.action,
+                        intended_fields=effect.fields,
+                        details={
+                            "error": str(group.error),
+                            "attempts": group.attempts,
+                            "extraction_id": extraction_id,
+                            "trace_id": trace_id,
+                            "peer_id": group.peer_id,
+                        },
+                    )
+                )
+                entries.append(
+                    {
+                        "extraction_id": extraction_id,
+                        "archive_uri": archive_uri,
+                        "session_id": session_id,
+                    }
+                )
+        if not items:
+            return []
+        async with self._apply_lock:
+            uris = await put_unclassified(
+                items,
+                ctx=ctx,
+                viking_fs=safe_get_viking_fs(),
+                vikingdb=self.vikingdb,
+                registry=self.registry,
+            )
+        for entry, uri in zip(entries, uris, strict=True):
+            entry["uri"] = uri
+        logger.warning(
+            "[streaming_memory_updater] the merge gave up: %d patches laid in unclassified: %s",
+            len(uris),
+            list(dict.fromkeys(uris)),
+        )
+        return entries
+
+    async def _merge_requests(
+        self,
+        requests: list[MemoryUpdateRequest],
+        given_up: list[MergeGivenUp] | None = None,
+    ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
             delete_file_contents=[],
@@ -475,6 +620,7 @@ class StreamingMemoryUpdater:
             registry=self.registry or create_default_registry(),
             strict_extract_errors=any(request.strict_extract_errors for request in requests),
             trace_console=self.config.trace_console,
+            given_up=given_up,
         )
 
 
@@ -573,8 +719,15 @@ async def merge_memory_operations(
     registry: MemoryTypeRegistry | None = None,
     strict_extract_errors: bool = False,
     trace_console: bool = False,
+    given_up: list[MergeGivenUp] | None = None,
 ) -> ResolvedOperations:
-    """Merge resolved memory operations by memory type/URI using patch context."""
+    """Merge resolved memory operations by memory type/URI using patch context.
+
+    piqnyx (PLAN-neraz): a group whose merge answer cannot be used is asked again, the merge
+    alone (`_merge_asking_again`). If it still cannot be used and the caller gave `given_up`,
+    the group goes there and none of it into the result: the caller lays its patches aside.
+    Without `given_up` such a group goes upstream's way, as any failed merge.
+    """
 
     if operations.has_errors():
         tracer.info(
@@ -626,7 +779,7 @@ async def merge_memory_operations(
     registry = registry or create_default_registry()
     merge_results = await asyncio.gather(
         *[
-            merge_one_memory_type_operations(
+            _merge_asking_again(
                 memory_type=memory_type,
                 operations=upsert_groups.get((peer_id, memory_type), []),
                 delete_files=delete_groups.get((peer_id, memory_type), []),
@@ -667,6 +820,38 @@ async def merge_memory_operations(
             continue
 
         peer_label = f"peer={peer_id}" if peer_id else "peer=self"
+        if given_up is not None and isinstance(merge_result, UnusableAnswer):
+            # piqnyx (PLAN-neraz): asked the main run and the step's quick repeats, and still
+            # no answer that can be used. Not raised: the step would repeat the extraction and
+            # write its events again; not laid unmerged in their places either. The caller
+            # lays the group's patches into «unclassified».
+            attempts = _the_steps_quick_repeats()[0] + 1
+            given_up.append(
+                MergeGivenUp(
+                    peer_id=peer_id,
+                    memory_type=memory_type,
+                    operations=list(ops_list),
+                    delete_files=list(delete_groups.get(group_key, [])),
+                    error=merge_result,
+                    attempts=attempts,
+                )
+            )
+            tracer.info(
+                "[streaming_memory_updater] merge gave up "
+                f"memory_type={memory_type} {peer_label} mode=unclassified "
+                f"attempts={attempts} patch_count={len(ops_list)} "
+                f"delete_count={len(delete_groups.get(group_key, []))} error={merge_result}",
+                console=trace_console,
+            )
+            logger.warning(
+                "[streaming_memory_updater] merge of %s (%s) gave up after %d attempts: %s; "
+                "its patches go to unclassified",
+                memory_type,
+                peer_label,
+                attempts,
+                merge_result,
+            )
+            continue
         tracer.info(
             "[streaming_memory_updater] merge fallback "
             f"memory_type={memory_type} {peer_label} mode=fallback_original "
@@ -892,7 +1077,179 @@ async def merge_one_memory_type_operations(
         f"deletes={len(merged.delete_file_contents)} errors={len(merged.errors)}",
         console=trace_console,
     )
+    if not merged.upsert_operations and not merged.delete_file_contents:
+        # piqnyx (PLAN-neraz): an answer that can be read and holds nothing lays an empty list
+        # in place of the group's patches. That is lawful only when the patches change
+        # nothing; when they would change the memory, it is an answer that cannot be used,
+        # asked again and then laid aside like any other. The words of the error are ours
+        # alone: the step tells a storm from a refusal by the words of an error.
+        effects = await _patch_effects_on_the_memory(
+            operations,
+            delete_files,
+            schema=schema,
+            extract_context=extract_context,
+            ctx=ctx,
+        )
+        if effects:
+            logger.warning(
+                "[streaming_memory_updater] memory merge of %s: the answer holds no operations, "
+                "and %d of the %d patches change the memory",
+                memory_type,
+                len(effects),
+                len(operations) + len(delete_files),
+            )
+            raise UnusableAnswer(
+                "memory merge: the model's answer laid none of the patches, "
+                "and they change the memory"
+            )
     return merged
+
+
+async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
+    """piqnyx (PLAN-neraz): a merge whose answer cannot be used is asked again, the merge
+    alone, the way the session's step asks its extraction again: the main run and the step's
+    quick repeats, by the step's own numbers. Only such an answer is asked again here; the
+    door's, the storage's and our own errors go up at once, as they always went."""
+    retries, base_delay, max_delay = _the_steps_quick_repeats()
+    return await retry_async(
+        lambda: merge_one_memory_type_operations(**kwargs),
+        max_retries=retries,
+        base_delay=base_delay,
+        max_delay=max_delay,
+        is_retryable=lambda error: isinstance(error, UnusableAnswer),
+        logger=logger,
+        operation_name=f"memory merge of {kwargs.get('memory_type')}",
+    )
+
+
+def _the_steps_quick_repeats() -> tuple[int, float, float]:
+    """The quick repeats of the session's step (`session.py`): how many, and the waits."""
+    # Read at the call: `session.py` imports this package (`openviking.session.memory`), whose
+    # `__init__` imports this module, so an import at the top would close a circle.
+    from openviking.session import session as session_module
+
+    return (
+        session_module._MEMORY_EXTRACTION_MAX_RETRIES,
+        session_module._MEMORY_EXTRACTION_RETRY_BASE_DELAY_SECONDS,
+        session_module._MEMORY_EXTRACTION_RETRY_MAX_DELAY_SECONDS,
+    )
+
+
+# Fields every write changes and no memory is held in.
+_BOOKKEEPING_FIELDS = frozenset(
+    {"version", "source_extraction_id", "source_extraction_ids", "last_update_trace_id"}
+)
+
+
+@dataclass(slots=True)
+class _PatchEffect:
+    """piqnyx (PLAN-neraz): what one patch of a group would do to the memory."""
+
+    patch: ResolvedOperation | MemoryFile
+    action: str
+    uri: str | None
+    content: str
+    fields: dict[str, Any]
+
+
+def _held_fields(file: MemoryFile) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in dict(file.extra_fields or {}).items()
+        if key not in _BOOKKEEPING_FIELDS
+    }
+
+
+def _holds_the_same(before: MemoryFile, after: MemoryFile) -> bool:
+    return before.plain_content().strip() == after.plain_content().strip() and _held_fields(
+        before
+    ) == _held_fields(after)
+
+
+async def _memory_file_at(
+    viking_fs: Any, uri: str | None, ctx: RequestContext
+) -> MemoryFile | None:
+    """The file at an address as the write reads it first (`MemoryUpdater._apply_upsert`)."""
+    if viking_fs is None or not uri:
+        return None
+    try:
+        content = await viking_fs.read_file(uri, ctx=ctx)
+        return MemoryFileUtils.read(content, uri=uri) if content else None
+    except Exception:
+        return None
+
+
+async def _patch_effects_on_the_memory(
+    operations: list[ResolvedOperation],
+    delete_files: list[MemoryFile],
+    *,
+    schema: MemoryTypeSchema,
+    extract_context: ExtractContext,
+    ctx: RequestContext,
+) -> list[_PatchEffect]:
+    """piqnyx (PLAN-neraz): the patches of a group that would change the memory, each with the
+    file it would leave, judged as the write would apply it (`MemoryUpdater._apply_upsert`):
+    the file is read from its address first, the extraction's snapshot only when there is
+    none; the patch is laid on it by the very preview the merge shows the model
+    (`render_operation_after_file`, which keeps a field it cannot lay as it was, as the write
+    does). It changes nothing when the text, links aside (the write keeps them), and every
+    field but the bookkeeping stay as they were. A delete changes the memory when its file is
+    there. Anything else that breaks here is an error of ours and goes up as it came."""
+    viking_fs = safe_get_viking_fs()
+    effects: list[_PatchEffect] = []
+    for op in operations:
+        uri = _first_uri(getattr(op, "uris", []) or [])
+        current = await _memory_file_at(viking_fs, uri, ctx) or getattr(
+            op, "old_memory_file_content", None
+        )
+        after = render_operation_after_file(
+            op.model_copy(update={"old_memory_file_content": current}),
+            schema=schema,
+            extract_context=extract_context,
+        )
+        if current is not None and _holds_the_same(current, after):
+            continue
+        effects.append(_PatchEffect(op, "write", uri, after.content, _held_fields(after)))
+    for file in delete_files:
+        current = await _memory_file_at(viking_fs, file.uri, ctx)
+        if current is None:
+            continue
+        effects.append(
+            _PatchEffect(file, "delete", file.uri, current.content, _held_fields(current))
+        )
+    return effects
+
+
+def _request_of_patch(
+    patch: ResolvedOperation | MemoryFile,
+    requests: list[MemoryUpdateRequest],
+) -> MemoryUpdateRequest | None:
+    """The request a patch came in: by its extraction, else by its address, else the only one."""
+    if isinstance(patch, ResolvedOperation):
+        extraction_id = source_extraction_id_for_operation(patch)
+        uri = _first_uri(getattr(patch, "uris", []) or [])
+    else:
+        extraction_id = None
+        uri = getattr(patch, "uri", None)
+    if extraction_id:
+        for request in requests:
+            metadata = dict(request.metadata or {})
+            if str(metadata.get("source_extraction_id") or metadata.get("extraction_id") or "") == (
+                extraction_id
+            ):
+                return request
+    if uri:
+        for request in requests:
+            if uri in _request_uri_set(request):
+                return request
+    return requests[0] if len(requests) == 1 else None
+
+
+def _memory_root_of_group(ctx: RequestContext, peer_id: str | None) -> str:
+    """The memory root of a group's space, for a patch whose address names none."""
+    user_id = getattr(getattr(ctx, "user", None), "user_id", None) or "default"
+    space = peer_user_space(user_id, peer_id) if peer_id else user_id
+    return f"viking://user/{space}/memories"
 
 
 def merge_output_language_from_messages(messages: list[Message]) -> str | None:
@@ -1485,13 +1842,26 @@ def scope_memory_update_result_to_submitter(
     scoped_link_uris = _link_endpoint_uri_set(
         getattr(scoped_operations, "resolved_links", []) or []
     )
-    scoped_uris = operation_uris | submitter_uris | scoped_link_uris
+    # piqnyx (PLAN-neraz): the files the merge laid aside for this submitter's patches.
+    laid_aside = [
+        entry
+        for entry in list((result.metadata or {}).get(_LAID_ASIDE) or [])
+        if _laid_aside_matches_scope(entry, scope=scope)
+    ]
+    scoped_uris = (
+        operation_uris
+        | submitter_uris
+        | scoped_link_uris
+        | {str(entry["uri"]) for entry in laid_aside}
+    )
 
     scoped_apply_result = _scope_apply_result_to_uris(
         result.apply_result,
         scoped_uris=scoped_uris,
     )
     metadata = dict(result.metadata or {})
+    if _LAID_ASIDE in metadata:
+        metadata[_LAID_ASIDE] = laid_aside
     metadata.update(
         {
             "batch_request_count": result.request_count,
@@ -1630,6 +2000,18 @@ def _operation_matches_scope(op: ResolvedOperation, *, scope: _MemorySubmitterSc
     if scope.request_uris and any(
         uri in scope.request_uris for uri in list(getattr(op, "uris", []) or [])
     ):
+        return True
+    return False
+
+
+def _laid_aside_matches_scope(entry: dict[str, Any], *, scope: _MemorySubmitterScope) -> bool:
+    """piqnyx (PLAN-neraz): a file laid aside belongs to the submitter its patch came from --
+    told the way a patch is (`_operation_matches_scope`): its extraction, archive or session."""
+    if scope.extraction_id and entry.get("extraction_id") == scope.extraction_id:
+        return True
+    if scope.archive_uri and entry.get("archive_uri") == scope.archive_uri:
+        return True
+    if scope.session_id and entry.get("session_id") == scope.session_id:
         return True
     return False
 
@@ -1780,6 +2162,9 @@ def combine_streaming_memory_results(
                 metadata.setdefault(key, result.metadata.get(key))
         if result.metadata.get("fast_path"):
             metadata["fast_path"] = True
+        if result.metadata.get(_LAID_ASIDE):
+            # piqnyx (PLAN-neraz): what each group laid aside stays known for the scope.
+            metadata.setdefault(_LAID_ASIDE, []).extend(result.metadata[_LAID_ASIDE])
     metadata["operation_count"] = _operation_count(combined_operations)
     return StreamingMemoryUpdateResult(
         operations=combined_operations,

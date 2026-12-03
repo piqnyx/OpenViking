@@ -125,9 +125,7 @@ def _mark_words(item: Unclassified) -> str:
         origin.append(_messages_words(item.message_ids))
     if origin:
         lines.append("Откуда: " + "; ".join(origin) + ".")
-    intended = ", ".join(
-        part for part in (item.intended_memory_type, item.intended_uri) if part
-    )
+    intended = ", ".join(part for part in (item.intended_memory_type, item.intended_uri) if part)
     if intended:
         if item.intended_action == "delete":
             lines.append(f"Задумано: удалить {intended}; файл оставлен на месте.")

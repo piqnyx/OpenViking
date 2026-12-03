@@ -184,9 +184,7 @@ async def test_a_merge_that_never_answers_lays_its_patches_aside_and_closes_the_
 async def test_a_merge_that_fails_once_is_asked_again_and_the_patches_lie_in_place(
     monkeypatch, tmp_path
 ):
-    stand = SessionStand(
-        monkeypatch, tmp_path, door=Door(merge=flaky(GARBAGE, ASKS_OF_A_MERGE))
-    )
+    stand = SessionStand(monkeypatch, tmp_path, door=Door(merge=flaky(GARBAGE, ASKS_OF_A_MERGE)))
     await stand.run(1, [remember(1, "anna", "boris"), assistant(1)], "t1")
     await stand.close()
 
@@ -198,9 +196,7 @@ async def test_a_merge_that_fails_once_is_asked_again_and_the_patches_lie_in_pla
 
 
 @pytest.mark.asyncio
-async def test_an_empty_merge_of_patches_that_change_the_memory_is_a_failure(
-    monkeypatch, tmp_path
-):
+async def test_an_empty_merge_of_patches_that_change_the_memory_is_a_failure(monkeypatch, tmp_path):
     # The answer can be read and holds nothing, while both patches make new files: upstream
     # lays nothing and calls it a success.
     stand = SessionStand(monkeypatch, tmp_path, door=Door(merge=lambda request: NOTHING))
@@ -274,9 +270,7 @@ async def _two_entities_written(monkeypatch, tmp_path) -> SessionStand:
 
 
 @pytest.mark.asyncio
-async def test_an_empty_merge_of_patches_that_change_nothing_stays_a_success(
-    monkeypatch, tmp_path
-):
+async def test_an_empty_merge_of_patches_that_change_nothing_stays_a_success(monkeypatch, tmp_path):
     # Both patches give the files what they already hold: there is nothing to lose, and the
     # answer with no operations is lawful -- asked once, nothing laid aside.
     stand = await _two_entities_written(monkeypatch, tmp_path)
@@ -312,6 +306,70 @@ async def test_an_empty_merge_of_edits_that_change_a_file_lays_the_file_to_be_as
     assert list(files) == [entity("anna")]
     assert files[entity("anna")].content.endswith("\n\n# anna\nanna moved to Berlin.")
     assert files[entity("anna")].extra_fields["unclassified"]["archive_uri"] == archive(2)
+    assert "anna was spoken of." in stand.storage.files[entity("anna")]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_merge_is_judged_against_the_file_as_it_now_is(monkeypatch, tmp_path):
+    # Between the extraction and its merge another commit lays the same edit (the write reads
+    # the file from its address first, `_apply_upsert`). Against what the extraction read the
+    # patch is a change; against the file as it now is, it changes nothing, and the empty
+    # answer is lawful.
+    stand = await _two_entities_written(monkeypatch, tmp_path)
+    edits = _edits(anna="# anna\nanna moved to Berlin.", boris="# boris\nboris was spoken of.")
+
+    def extraction(request: Request):
+        answer = edits(request)
+        stand.storage.files[entity("anna")] = stand.storage.files[entity("anna")].replace(
+            "anna was spoken of.", "anna moved to Berlin."
+        )
+        return answer
+
+    stand.door.extraction = extraction
+    stand.door.merge = lambda request: NOTHING
+    await stand.run(2, [user(2, "anna moved"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert laid_aside(stand.storage) == {}
+    assert "anna moved to Berlin." in stand.storage.files[entity("anna")]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_group_that_gave_up_is_laid_aside_and_the_file_stays(
+    monkeypatch, tmp_path
+):
+    # The extraction edits anna and deletes boris; the merge of the two never answers. The
+    # edit lies aside as the file would be; the delete lies aside as what was to be removed,
+    # and the file itself stays in its place.
+    stand = await _two_entities_written(monkeypatch, tmp_path)
+    edits = _edits(anna="# anna\nanna moved to Berlin.")
+
+    def extraction(request: Request):
+        answer = json.loads(edits(request))
+        answer["delete_ids"] = [
+            {"delete_page_id": _page_ids(request)[entity("boris")], "replacement_page_id": None}
+        ]
+        return json.dumps(answer)
+
+    stand.door.extraction = extraction
+    stand.door.merge = lambda request: GARBAGE
+    await stand.run(2, [user(2, "anna moved, forget boris"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * (RUNS_OF_A_MERGE * ASKS_OF_A_MERGE)
+    files = by_intended(stand.storage)
+    assert sorted(files) == [entity("anna"), entity("boris")]
+    anna, boris = files[entity("anna")], files[entity("boris")]
+    assert anna.extra_fields["unclassified"]["intended"]["action"] == "write"
+    assert anna.content.endswith("\n\n# anna\nanna moved to Berlin.")
+    assert boris.extra_fields["unclassified"]["intended"]["action"] == "delete"
+    assert (
+        f"Задумано: удалить entities, {entity('boris')}; файл оставлен на месте." in boris.content
+    )
+    assert boris.content.endswith("\n\n# boris\nboris was spoken of.")
+    assert placed(stand.storage) == [entity("anna"), entity("boris")]
+    assert "boris was spoken of." in stand.storage.files[entity("boris")]
     assert "anna was spoken of." in stand.storage.files[entity("anna")]
 
 
@@ -509,9 +567,7 @@ fields:
 
 
 @pytest.mark.asyncio
-async def test_the_extraction_does_not_see_the_folder_whatever_the_templates(
-    monkeypatch, tmp_path
-):
+async def test_the_extraction_does_not_see_the_folder_whatever_the_templates(monkeypatch, tmp_path):
     # Upstream's kinds never search the root of the memory; a kind of the server's own may.
     templates = tmp_path / "templates"
     templates.mkdir()
@@ -652,9 +708,19 @@ class IndexStand(VikingVectorIndexBackend):
     async def collection_exists_bound(self) -> bool:
         return True
 
-    async def search(self, query_vector=None, sparse_query_vector=None, filter=None, limit=10,
-                     offset=0, output_fields=None, **_kwargs):
-        hits = [dict(record, _score=0.9) for record in self.records.values() if _holds(filter, record)]
+    async def search(
+        self,
+        query_vector=None,
+        sparse_query_vector=None,
+        filter=None,
+        limit=10,
+        offset=0,
+        output_fields=None,
+        **_kwargs,
+    ):
+        hits = [
+            dict(record, _score=0.9) for record in self.records.values() if _holds(filter, record)
+        ]
         return hits[offset : offset + limit]
 
 

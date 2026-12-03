@@ -11,10 +11,12 @@ memory names it, so the extraction and the merge never write into it, and the me
 never show it to the models that write memory (`tools.optimize_search_result`).
 
 Eva finds it by the search, as any memory: each file is indexed the way any memory file is
-(`MemoryUpdater._vectorize_memories`, a leaf of the kind `memory`), and the folder carries the
-two descriptions a search goes down by -- the records of levels 0 and 1, as upstream gives
-its preset folders (`DirectoryInitializer`). Without them a server with a reranker, which goes
-down folder by folder, would never reach the files.
+(`MemoryUpdater._vectorize_memories`, a leaf of the kind `memory`), by its content alone -- the
+mark is for whoever reads the file, not for what the search goes by; a record of a delete holds
+no fact and is not indexed, the file it speaks of stays and is found as always. The folder
+carries the two descriptions a search goes down by -- the records of levels 0 and 1, as
+upstream gives its preset folders (`DirectoryInitializer`). Without them a server with a
+reranker, which goes down folder by folder, would never reach the files.
 
 A file holds the thing as it was, without a retelling, under a mark of why it is here and
 where from. The mark stands twice: as the first lines of the body, since the read and the
@@ -200,8 +202,9 @@ async def put_unclassified(
     vikingdb: Any = None,
     registry: Any = None,
 ) -> List[str]:
-    """Lay every item into the folder «unclassified» of its memory root, index the files, and
-    give back the address of each item's file, in the order of the items.
+    """Lay every item into the folder «unclassified» of its memory root, index each file by its
+    content alone (a record of a delete not at all), and give back the address of each item's
+    file, in the order of the items.
 
     A failure to write is raised as it came: nothing is passed off as laid aside. A failure to
     index is written to the log and the file stays, as upstream does for a memory file.
@@ -229,14 +232,33 @@ async def put_unclassified(
             ctx=ctx,
         )
         uris.append(uri)
-    if vikingdb:
+    indexed = {
+        uri: item.content
+        for item, uri in zip(items, uris, strict=True)
+        if item.intended_action != "delete"
+    }
+    if vikingdb and indexed:
         from openviking.session.memory.memory_updater import MemoryUpdater, MemoryUpdateResult
 
         result = MemoryUpdateResult()
-        for uri in dict.fromkeys(uris):
+        for uri in indexed:
             result.add_written(uri)
         updater = MemoryUpdater(registry=registry, vikingdb=vikingdb)
-        updater._viking_fs = viking_fs
-        # No kind of memory: the text of the index is the body as it is.
+        # Upstream's way of indexing a memory file, which reads the file it indexes: here it
+        # reads the content alone, so the mark stays out of the index. No kind of memory: the
+        # text of the index is the content as it is.
+        updater._viking_fs = _ContentAlone(indexed)
         await updater._vectorize_memories(result, ctx)
     return uris
+
+
+class _ContentAlone:
+    """What `MemoryUpdater._vectorize_memories` reads for the files it indexes here: each
+    file's content alone, without the mark. The function reads the storage through
+    `read_file` and nothing else."""
+
+    def __init__(self, texts: Dict[str, str]):
+        self._texts = texts
+
+    async def read_file(self, uri: str, ctx: Any = None, **_kwargs: Any) -> str:
+        return self._texts[uri]

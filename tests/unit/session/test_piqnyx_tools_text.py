@@ -30,6 +30,7 @@ from piqnyx_memory_stand import (
     call_read,
     honest,
     remember,
+    user,
     write_config,
 )
 
@@ -49,6 +50,17 @@ MEASURED = (
     "No tools are available in this request: the pre-fetched search and read results below "
     "are all the existing memory you get. Do not call any function."
 )
+# The measured text from «## Workflow» to «## Target Output Language», letter for letter
+# (`system-our-fix.workflow.txt` of the measuring session, sha256 b0726c02...0bef4b4).
+MEASURED_BLOCK = """## Workflow
+1. Analyze the conversation and pre-fetched context
+2. Output ONLY a JSON object (no extra text before or after)
+
+## Critical
+- No tools are available in this request: the pre-fetched search and read results below are all the existing memory you get. Do not call any function.
+
+## Target Output Language
+"""
 # Upstream's four lines about tools in the extraction text.
 USE_TOOLS = "If you need more information, use the available tools (read/search)"
 ONLY_READ_AND_SEARCH = "ONLY read and search tools are available - DO NOT use write tool"
@@ -132,9 +144,10 @@ async def test_extraction_with_no_tools_is_told_there_are_none(stands):
     assert [request.kind for request in stand.door.requests] == [EXTRACTION]
     request = stand.door.requests[0]
     assert request.tools == [] and "tools" not in request.body
-    assert MEASURED in request.system
+    assert MEASURED in MEASURED_BLOCK and MEASURED_BLOCK in request.system
     for line in FOUR_LINES:
         assert line not in request.text, line
+    assert "When you have enough information" not in request.text
     assert AFTER_EXPLORING not in request.text
     assert READ_TOOL_ACCEPTS not in request.text
     # What is true without tools stays: the shape of the read results that are prefetched,
@@ -265,9 +278,62 @@ async def test_the_last_round_with_tools_keeps_upstreams_words_and_the_next_says
         words_match_the_body(request)
 
 
+# What upstream's bridge writes into a session when a resource is deleted
+# (`resource_memory_link_service._build_resource_deletion_message`).
+RESOURCE_DELETED = (
+    "## Resource Deletion\n"
+    "Resource URI: viking://resources/images/ryoma\n"
+    "Deleted at: 2026-12-03T00:00:00+00:00\n"
+    "Recursive delete: false\n"
+    "Affected memory URIs:\n"
+    f"- {ANNA}\n\n"
+    "Update existing mutable memories that mention or depend on this resource."
+)
+WHAT_TO_DO_ABOUT_IT = (
+    "For `## Resource Deletion` blocks, update existing mutable memories that mention or "
+    "depend on the deleted resource."
+)
+MAY_ALSO_BE_READ = (
+    "returned by previous tool calls, or listed under the system-generated "
+    "`## Resource Deletion` block's `Affected memory URIs`"
+)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_resource_with_no_tools_keeps_the_measured_words(stands):
+    # Upstream hangs on its line about reading a list of what else may be read: the
+    # memories a deleted resource touches. With no tools there is no such line and
+    # nothing to read with: the measured text stands as it is. What to do about the
+    # deletion is said in a section of its own, and that stays.
+    stand = stands(door=Door())
+    await stand.extract([user(1, RESOURCE_DELETED)])
+    await stand.close()
+
+    request = stand.door.requests[0]
+    assert request.tools == []
+    assert MEASURED_BLOCK in request.system
+    assert "## Resource URI Handling" in request.system
+    assert WHAT_TO_DO_ABOUT_IT in request.system
+    assert "block's `Affected memory URIs`" not in request.system
+    words_match_the_body(request)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_resource_with_the_read_tool_keeps_upstreams_list_of_what_to_read(stands):
+    stand = stands(door=Door(), eager_prefetch=False)
+    await stand.extract([user(1, RESOURCE_DELETED)])
+    await stand.close()
+
+    request = stand.door.requests[0]
+    assert request.tools == ["read"]
+    assert f"{READ_ONLY_LISTED}, {MAY_ALSO_BE_READ}\n" in request.system
+    assert WHAT_TO_DO_ABOUT_IT in request.system
+    words_match_the_body(request)
+
+
 async def _answer_about_a_file_the_search_did_not_bring(stands, **kwargs) -> Request:
     """An answer that writes to a memory file which exists and was not prefetched: the
-    loop reads the file itself, tells the model so and asks again. The second request."""
+    loop reads the file itself, tells the model so and asks again. That second ask."""
     stand = stands(door=Door(), **kwargs)
     await stand.extract([remember(1, "anna"), assistant(1)])
     stand.storage.hidden_from_search.add(ANNA)
@@ -344,8 +410,14 @@ UPSTREAM_LAST_ROUND = (
 )
 
 
-def test_a_provider_nobody_switched_keeps_upstreams_words():
+@pytest.mark.parametrize("switch", ["untouched", "a mock", "one"])
+def test_a_provider_nobody_switched_keeps_upstreams_words(switch):
+    # Only the value True switches, on the provider as in the loop.
     provider = SessionExtractContextProvider(messages=[remember(1, "anna")])
+    if switch == "a mock":
+        provider.tools_told_as_given = Mock()
+    elif switch == "one":
+        provider.tools_told_as_given = 1
     assert _switched(provider) is False
     assert provider.instruction().startswith(UPSTREAM_HEAD)
     assert provider._build_conversation_message()["content"].endswith(UPSTREAM_TAIL)

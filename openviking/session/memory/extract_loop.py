@@ -176,6 +176,13 @@ class ExtractLoop:
             for tool in MEMORY_TOOLS_REGISTRY.values()
             if tool.name in allowed_tools
         ]
+        # piqnyx (PLAN-instrumenty): the provider says whether the words about tools are to
+        # follow the tools the request really carries. Only True says so: a provider that has
+        # no say (an agent's, a test's Mock) keeps upstream's words.
+        self._tools_told_as_given = (
+            getattr(self.context_provider, "tools_told_as_given", False) is True
+        )
+        self._tools_gone_told = False
 
         # Resolve global link support before generating the operations model.
         config = get_openviking_config()
@@ -217,6 +224,15 @@ class ExtractLoop:
 - Link fields `f` and `t` must reference these page_id values.
 - Only create links when the relationship is meaningful and clear from the conversation. Do NOT force links between unrelated items.
 """
+        read_tool_rule = (
+            "- The read tool accepts `uri`, optional `offset` (0-indexed), and optional `limit`.\n"
+        )
+        if self._tools_told_as_given and not any(
+            schema["function"]["name"] == "read" for schema in self._tool_schemas
+        ):
+            # piqnyx (PLAN-instrumenty): how to call a tool that is not given is not told;
+            # the shape of the read results stays, they come prefetched.
+            read_tool_rule = ""
         messages.append(
             {
                 "role": "system",
@@ -225,8 +241,7 @@ class ExtractLoop:
 {page_id_rules}
 {link_rules}
 ## Read Format Rules
-- The read tool accepts `uri`, optional `offset` (0-indexed), and optional `limit`.
-- Read content is returned in Claude Code format: each visible line is prefixed with `line_number<TAB>`.
+{read_tool_rule}- Read content is returned in Claude Code format: each visible line is prefixed with `line_number<TAB>`.
 - When you copy text from read results into SEARCH/REPLACE operations, copy the exact text after the line-number prefix. Never include the line-number prefix itself in `search` or `replace`.
 ## Output Format
 The final output of the model must strictly follow the JSON Schema format shown below:
@@ -259,6 +274,27 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         "content": self._build_final_operations_instruction(),
                     }
                 )
+                if self._tools_told_as_given and not self._tools_given_now():
+                    self._tools_gone_told = True
+            elif (
+                self._tools_told_as_given
+                and self._tool_schemas
+                and not self._tools_given_now()
+                and not self._tools_gone_told
+            ):
+                # piqnyx (PLAN-instrumenty): the loop stopped giving the tools the system
+                # text offers (an answer it could not read, an unknown tool, a patch to
+                # mend); the first request without them says so.
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "No tools are available from this request on. "
+                            "Do not call any function."
+                        ),
+                    }
+                )
+                self._tools_gone_told = True
 
             # Call LLM with tools - model decides: tool calls OR final operations
             pretty_print_messages(messages)
@@ -759,6 +795,11 @@ The final output of the model must strictly follow the JSON Schema format shown 
             }
         )
 
+    def _tools_given_now(self) -> bool:
+        """piqnyx (PLAN-instrumenty): whether the next request carries tools -- the very
+        condition `_call_llm` sends them on."""
+        return bool(self._tool_schemas) and not self._disable_tools_for_iteration
+
     def _build_final_operations_skeleton(self) -> Dict[str, List[Any]]:
         """Build an empty operations object matching the expected flat schema fields."""
         fields = ["delete_ids", *(self._expected_fields or [])]
@@ -771,9 +812,15 @@ The final output of the model must strictly follow the JSON Schema format shown 
             ensure_ascii=False,
             indent=2,
         )
+        opening = (
+            "You have reached the maximum number of tool call iterations. Do not call any more tools. "
+        )
+        if getattr(self, "_tools_told_as_given", False) and not self._tools_given_now():
+            # piqnyx (PLAN-instrumenty): this request carries no tools, and for a merge it is
+            # the first and only one: there were no rounds of tool calls to speak of.
+            opening = "No tools are available in this request. Do not call any function. "
         return (
-            "You have reached the maximum number of tool call iterations. "
-            "Do not call any more tools. Return your final result now as ONLY a valid JSON object "
+            f"{opening}Return your final result now as ONLY a valid JSON object "
             "matching the required schema. Do not include explanations or markdown. "
             "If there are no memory changes, return this exact empty-shape JSON with all fields present:\n"
             f"{skeleton}"
@@ -868,9 +915,13 @@ The final output of the model must strictly follow the JSON Schema format shown 
             call_id_seq += 1
 
         # Add reminder message for the model
+        why_read = "they exist and you didn't read them before deciding to write"
+        if getattr(self, "_tools_told_as_given", False) and not self._tool_schemas:
+            # piqnyx (PLAN-instrumenty): a model given no tools had nothing to read them with.
+            why_read = "they already exist"
         messages.append(
             {
                 "role": "user",
-                "content": "Note: The files above were automatically read because they exist and you didn't read them before deciding to write. Please consider the existing content when making write decisions. You can now output updated operations.",
+                "content": f"Note: The files above were automatically read because {why_read}. Please consider the existing content when making write decisions. You can now output updated operations.",
             }
         )

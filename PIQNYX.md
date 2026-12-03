@@ -366,6 +366,51 @@ ovenv/bin/python -m pytest tests/unit/test_piqnyx_persistence.py \
     отказанного содержания отказали бы так же, цена впустую); превью облегчения -- только у сводки.
     Образ и замена контейнера -- после слова Вита.
 
+- [x] **7. Слова про инструменты -- по тому, что модели дают** (PLAN-instrumenty, шаг 1; решение Вита
+  03.12.2026 перед переходом Викинга на gemini-4-hydrogen). Ветка `piqnyx/tools-text-unusable`.
+  - Находка (сырым телом запроса, стенд с настоящими компрессором, циклом и сборщиком пачек): текст
+    вытаскивания велит «use the available tools (read/search)», «ONLY read and search tools are available»,
+    читать файл перед правкой -- а при `memory.eager_prefetch` (умолчание, так на сервере) ключа `tools` в
+    теле нет вовсе; без него дают один `read`. Запрос слияния, первый и единственный, кончался словами «You
+    have reached the maximum number of tool call iterations». Слабая модель это пропускает; четвёрка на
+    живом тексте дважды ответила пусто (MALFORMED_FUNCTION_CALL, замер 27.11).
+  - Выключатель `SessionExtractContextProvider.tools_told_as_given` (по умолчанию выключен), включают два
+    места: вытаскивание (`compressor_v3._get_or_create_react`) и слияние памяти
+    (`merge_one_memory_type_operations`). Цикл читает его с провайдера (`is True`: `Mock` в тестах авторов
+    не включает). Агентские провайдеры (траектории, опыт, навыки, обучение) и v2 его не включают и получают
+    прежние тексты буква в букву -- их тексты не мерены и не трогались.
+  - Без инструментов кусок от «## Workflow» до «## Target Output Language» -- образец, замеренный 27--29.11
+    на gemini-4-hydrogen (отвечала во всех прогонах, 39--40 обязательных фактов из 43) и на лайте, буква в
+    букву: «1. Analyze the conversation and pre-fetched context», «2. Output ONLY a JSON object (no extra
+    text before or after)», в Critical один пункт «No tools are available in this request: the pre-fetched
+    search and read results below are all the existing memory you get. Do not call any function.» Приписка
+    про адреса из блока удаления ресурса без инструментов не ставится: она только о том, что разрешено
+    читать инструментом; что делать при удалении ресурса, сказано в разделе «Resource URI Handling», он цел.
+  - С `read`: «(read/search)» -> «(read)», «ONLY read and search tools are available» -> «ONLY the read
+    tool is available»; прочее как у авторов.
+  - Слова цикла (при включённом выключателе): строка «The read tool accepts…» -- только когда `read` дают;
+    сообщение последнего круга без инструментов в запросе начинается «No tools are available in this
+    request. Do not call any function.» вместо слов про круги вызовов (условие то же, по которому
+    `_call_llm` шлёт инструменты); если цикл отнял инструменты посреди работы (только режим с `read`),
+    первый запрос без них говорит «No tools are available from this request on. Do not call any function.»;
+    напоминание после дочитанного файла без инструментов -- без «you didn't read them before deciding to
+    write»; хвост сообщения с перепиской без инструментов -- без «After exploring, ». Текст слияния «Do not
+    call tools. Output JSON only.» не менялся: он правда.
+  - НЕ мерено на модели: всё, кроме образца, -- режим с `read`, слияние, слова цикла, хвост переписки. В
+    замеренном теле строка «The read tool accepts…» и «After exploring» были.
+  - Тесты вперёд: `tests/unit/session/test_piqnyx_tools_text.py` (17) на стенде
+    `tests/unit/session/piqnyx_memory_stand.py`: шов -- тело, ушедшее в `chat.completions.create`
+    настоящего `OpenAIVLM`; каждое слово про инструменты сверяется с ключом `tools`. На коде без правки 8
+    красных; сторожа прежних текстов зелёные и до неё. Тринадцать порч, все пойманы.
+  - Наложение: 10 файлов (добавлены `compressor_v3.py`, `memory/extract_loop.py`,
+    `memory/session_extract_context_provider.py`, `memory/streaming_memory_updater.py`), список равен
+    разнице с тегом.
+  - К сведению, найдено и не трогалось: то же противоречие в текстах траекторий и навыков («use read when
+    needed» при пустом списке инструментов); при `eager_prefetch` файлы из «Affected memory URIs» блока
+    удаления ресурса заранее не читаются; v3 не зовёт `prepare_extraction_messages` (описание картинок).
+    ПРАВИЛО сборки, о которое споткнулся: файл в корне ветки вне `PIQNYX.md` останавливает сборку образа
+    (`check_list.py`), поэтому планы в ветку не коммитить.
+
 ## Сборка образа (этап 2)
 
 ### Решение

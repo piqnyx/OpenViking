@@ -21,8 +21,10 @@ import re
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
-# `openviking.message` comes first, as in our other stands: `openviking.session` as the
-# first import fails on a circular import, in the untouched tag too (PIQNYX.md).
+# The tracker's module is imported first and for that alone: `openviking.session` as the
+# first import of the package fails on a circular import, in the untouched tag too
+# (PIQNYX.md), and the stand is not to lean on a conftest having imported something.
+import openviking.service.task_tracker  # noqa: F401
 from openviking.message import Message, TextPart
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.server.identity import RequestContext, Role

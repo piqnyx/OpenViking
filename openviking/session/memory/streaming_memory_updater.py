@@ -829,6 +829,9 @@ async def merge_one_memory_type_operations(
     provider._ctx = ctx
     provider._viking_fs = safe_get_viking_fs()
     provider._extract_context = extract_context
+    # piqnyx (PLAN-instrumenty): the merge is given no tools, and the loop's words say so
+    # instead of speaking of rounds of tool calls on the first and only request.
+    provider.tools_told_as_given = True
     # Build isolation handler matching this group's peer scope.
     # peer_id=None → self scope; peer_id set → peer-only scope.
     if peer_id:

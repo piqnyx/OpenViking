@@ -55,6 +55,13 @@ class SessionExtractContextProvider(ExtractContextProvider):
 
     include_tool_parts_in_conversation: bool = False
     split_long_text_messages_for_extraction: bool = True
+    # piqnyx (PLAN-instrumenty): whoever sets this to True asks for words about tools that
+    # follow the tools the request really carries -- here and in the loop, which reads it off
+    # the provider. Upstream's words tell the model to read and search whatever it is given,
+    # and with `eager_prefetch` it is given nothing: gemini-4-hydrogen answered that with an
+    # empty answer (27.11.2026). Off by default: the agent providers inherit this class and
+    # keep upstream's words; the memory extraction and the memory merge switch it on.
+    tools_told_as_given: bool = False
 
     def __init__(
         self,
@@ -173,6 +180,13 @@ class SessionExtractContextProvider(ExtractContextProvider):
     def get_output_language(self) -> str:
         return self._output_language
 
+    def _tools_to_tell_of(self) -> Optional[List[str]]:
+        """piqnyx (PLAN-instrumenty): the tools to name in the words to the model -- none
+        for an empty list -- or None for upstream's words when nobody asked for ours."""
+        if self.tools_told_as_given is not True:
+            return None
+        return list(self.get_tools())
+
     def _conversation_contains_resource_uri(self) -> bool:
         for message in self.messages or []:
             content = getattr(message, "content", None)
@@ -207,17 +221,40 @@ class SessionExtractContextProvider(ExtractContextProvider):
             if contains_resource_uri
             else ""
         )
+        tools = self._tools_to_tell_of()
+        if tools is None:
+            # Upstream's words, whatever the request carries.
+            workflow = """1. Analyze the conversation and pre-fetched context
+2. If you need more information, use the available tools (read/search)
+3. When you have enough information, output ONLY a JSON object (no extra text before or after)"""
+            critical = f"""- ONLY read and search tools are available - DO NOT use write tool
+- Before editing ANY existing memory file, you MUST first read its complete content
+- ONLY read URIs that are explicitly listed in ls/search tool results, returned by previous tool calls{resource_deletion_read_source}"""
+        elif not tools:
+            # piqnyx (PLAN-instrumenty): the text measured on gemini-4-hydrogen and on the
+            # lite, 27-29.11.2026, letter for letter. Which URIs may be read is not said
+            # here: there is nothing to read them with.
+            workflow = """1. Analyze the conversation and pre-fetched context
+2. Output ONLY a JSON object (no extra text before or after)"""
+            critical = """- No tools are available in this request: the pre-fetched search and read results below are all the existing memory you get. Do not call any function."""
+        else:
+            # piqnyx (PLAN-instrumenty): upstream's words with the tools named as given.
+            named = " and ".join(tools)
+            listed = "/".join(tools)
+            are_available = "tool is available" if len(tools) == 1 else "tools are available"
+            workflow = f"""1. Analyze the conversation and pre-fetched context
+2. If you need more information, use the available tools ({listed})
+3. When you have enough information, output ONLY a JSON object (no extra text before or after)"""
+            critical = f"""- ONLY the {named} {are_available} - DO NOT use write tool
+- Before editing ANY existing memory file, you MUST first read its complete content
+- ONLY read URIs that are explicitly listed in ls/search tool results, returned by previous tool calls{resource_deletion_read_source}"""
         goal = f"""You are a memory extraction agent. Your task is to analyze conversations and update memories.
 
 ## Workflow
-1. Analyze the conversation and pre-fetched context
-2. If you need more information, use the available tools (read/search)
-3. When you have enough information, output ONLY a JSON object (no extra text before or after)
+{workflow}
 
 ## Critical
-- ONLY read and search tools are available - DO NOT use write tool
-- Before editing ANY existing memory file, you MUST first read its complete content
-- ONLY read URIs that are explicitly listed in ls/search tool results, returned by previous tool calls{resource_deletion_read_source}
+{critical}
 
 ## Target Output Language
 All memory content MUST be written in {output_language}.
@@ -266,6 +303,8 @@ from neighboring messages.
 
         extract_context = self.get_extract_context()
         conversation = self._assemble_conversation(extract_context.messages)
+        # piqnyx (PLAN-instrumenty): with no tools there is nothing to explore with.
+        opening = "Analyze" if self._tools_to_tell_of() == [] else "After exploring, analyze"
 
         return {
             "role": "user",
@@ -275,7 +314,7 @@ Relative times (e.g., 'last week', 'next month') are based on Session Time, not 
 
 {conversation}
 
-After exploring, analyze the conversation and output ALL memory write/edit/delete operations in a single response. Do not output operations one at a time - gather all changes first, then return them together.""",
+{opening} the conversation and output ALL memory write/edit/delete operations in a single response. Do not output operations one at a time - gather all changes first, then return them together.""",
         }
 
     def _assemble_conversation(self, messages: Any) -> str:

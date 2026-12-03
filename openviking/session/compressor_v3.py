@@ -172,6 +172,8 @@ class SessionCompressorV3:
             viking_fs=viking_fs,
             transaction_handle=transaction_handle,
         )
+        # piqnyx (PLAN-instrumenty): the words about tools follow the tools really given.
+        context_provider.tools_told_as_given = True
         return ExtractLoop(
             vlm=vlm,
             viking_fs=viking_fs,

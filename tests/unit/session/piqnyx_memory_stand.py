@@ -16,21 +16,23 @@ Not a test file: pytest does not collect it, the tests beside it import it by it
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
-# The tracker's module is imported first and for that alone: `openviking.session` as the
-# first import of the package fails on a circular import, in the untouched tag too
-# (PIQNYX.md), and the stand is not to lean on a conftest having imported something.
-import openviking.service.task_tracker  # noqa: F401
+# `openviking.session` as the first import of the package fails on a circular import, in the
+# untouched tag too (PIQNYX.md); the tracker's module before it is what our stands lean on,
+# not a conftest having imported something.
 from openviking.message import Message, TextPart
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.server.identity import RequestContext, Role
+from openviking.service.task_tracker import TaskTracker, set_task_tracker
 from openviking.session.compressor_v3 import SessionCompressorV3
 from openviking.session.memory import StreamingMemoryUpdaterConfig
 from openviking.session.memory import streaming_memory_updater as streaming_module
+from openviking.session.session import Session
 from openviking.storage import viking_fs as viking_fs_module
 from openviking_cli.session.user_id import UserIdentifier
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
@@ -87,13 +89,17 @@ def write_config(path, workspace, *, eager_prefetch: Optional[bool] = None) -> N
 
 
 class Storage:
-    """The memory files in a dict. A call the stand does not know fails loudly: nothing
-    is swallowed by a stand that answers anything."""
+    """The session's files and the memory files in one dict. A call the stand does not
+    know fails loudly: nothing is swallowed by a stand that answers anything."""
 
     def __init__(self):
         self.files: Dict[str, str] = {}
+        self._async_agfs = _Locks()
         # Files a search does not bring up, as a real one leaves most of the memory out.
         self.hidden_from_search: set = set()
+
+    def _uri_to_path(self, uri, ctx=None):
+        return uri
 
     async def read_file(self, uri, ctx=None, **_kwargs):
         if uri not in self.files:
@@ -109,11 +115,17 @@ class Storage:
     async def exists(self, uri, ctx=None):
         return uri in self.files
 
+    async def link(self, *_args, **_kwargs):
+        return None
+
     async def ls(self, uri, ctx=None, **_kwargs):
         prefix = uri.rstrip("/") + "/"
         names = sorted(
             {key[len(prefix) :].split("/")[0] for key in self.files if key.startswith(prefix)}
         )
+        if uri.rstrip("/").startswith(URI):
+            # The session reads names; the memory side reads entries.
+            return names
         return [
             {"name": name, "uri": prefix + name, "isDir": (prefix + name) not in self.files}
             for name in names
@@ -130,6 +142,10 @@ class Storage:
         ]
         return SimpleNamespace(to_dict=lambda: {"memories": found})
 
+    def marker(self, archive_uri, name):
+        raw = self.files.get(f"{archive_uri}/{name}")
+        return json.loads(raw) if raw else None
+
     def memories(self) -> List[str]:
         """The memory files written, without the overviews the updater makes of folders."""
         return sorted(
@@ -137,6 +153,34 @@ class Storage:
             for key in self.files
             if "/memories/" in key and not key.rsplit("/", 1)[-1].startswith(".")
         )
+
+
+class _Locks:
+    def __getattr__(self, name):
+        async def anything(*_args, **_kwargs):
+            return object()
+
+        return anything
+
+
+class _TaskStore:
+    def __init__(self):
+        self.tasks = {}
+
+    async def create(self, task):
+        self.tasks[task.task_id] = task
+
+    async def update(self, task):
+        self.tasks[task.task_id] = task
+
+    async def get(self, task_id, *, account_id=None, user_id=None):
+        return self.tasks.get(task_id)
+
+    async def list(self, account_id, *, user_id=None):
+        return list(self.tasks.values())
+
+    async def delete(self, task_id, *, account_id, user_id=None):
+        self.tasks.pop(task_id, None)
 
 
 _LINE = re.compile(r"^\[\d+\]\[(user|assistant)\]\[[^\]]*\]: (.*)$", re.MULTILINE)
@@ -200,6 +244,9 @@ def entities(*names: str) -> str:
     )
 
 
+NOTHING = json.dumps({"entities": [], "delete_ids": []})
+
+
 def call_read(uri: str) -> Dict[str, Any]:
     """An answer that calls the read tool instead of answering."""
     return {"tool": "read", "arguments": {"uri": uri}}
@@ -226,6 +273,9 @@ class Door:
         self.merge = merge or honest
         self.requests: List[Request] = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def of(self, kind: str) -> List[Request]:
+        return [request for request in self.requests if request.kind == kind]
 
     async def _create(self, **body):
         request = Request(body, len(self.requests) + 1)
@@ -295,3 +345,69 @@ class MemoryStand:
         """Stop the timers of the updaters this test made."""
         for updater in list(streaming_module._streaming_memory_updater_registry.values()):
             await updater.close()
+
+
+class SessionStand(MemoryStand):
+    """Phase 2 of a session commit over the real compressor: the archive's outcome."""
+
+    POLICY = {"memory_types": ["entities"], "working_memory": {"enabled": False}}
+
+    def __init__(self, monkeypatch, tmp_path, *, door: Door, eager_prefetch: Optional[bool] = None):
+        super().__init__(monkeypatch, tmp_path, door=door, eager_prefetch=eager_prefetch)
+        self.storage.files[f"{URI}/.meta.json"] = json.dumps({"session_id": "s1"})
+        self.session = Session(
+            viking_fs=self.storage,
+            session_id="s1",
+            session_uri=URI,
+            session_compressor=self.compressor,
+        )
+        self.ctx = self.session.ctx
+        real_sleep = asyncio.sleep
+
+        async def no_time(_seconds, *_args, **_kwargs):
+            await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", no_time)
+        self.tracker = TaskTracker(_TaskStore())
+        self.account = self.session.ctx.account_id
+        self.user = self.session.ctx.user.user_id
+        self.stages: List[str] = []
+        real_update = self.tracker.update_stage
+
+        async def remember_stage(task_id, stage, **kwargs):
+            self.stages.append(stage)
+            return await real_update(task_id, stage, **kwargs)
+
+        self.tracker.update_stage = remember_stage
+
+    def archive_with(self, index: int, messages: List[Message]) -> str:
+        uri = archive(index)
+        self.storage.files[f"{uri}/messages.jsonl"] = "".join(m.to_jsonl() + "\n" for m in messages)
+        return uri
+
+    async def run(self, index: int, messages: List[Message], task_id: str) -> None:
+        self.archive_with(index, messages)
+        set_task_tracker(self.tracker)
+        try:
+            await self.tracker.create(
+                "session_commit",
+                resource_id="s1",
+                task_id=task_id,
+                account_id=self.account,
+                user_id=self.user,
+            )
+            await self.session._run_memory_extraction(
+                task_id=task_id,
+                archive_uri=archive(index),
+                messages=messages,
+                usage_records=[],
+                first_message_id=messages[0].id,
+                last_message_id=messages[-1].id,
+                memory_policy=dict(self.POLICY),
+                agent_evolution_enabled=False,
+            )
+        finally:
+            set_task_tracker(None)
+
+    async def task(self, task_id: str):
+        return await self.tracker.get(task_id, account_id=self.account, user_id=self.user)

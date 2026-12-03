@@ -1067,11 +1067,14 @@ async def merge_one_memory_type_operations(
         context_provider=provider,
         isolation_handler=isolation_handler,
         max_iterations=1,
-        # piqnyx (PLAN-instrumenty): a merge answer that cannot be read is raised, not laid
-        # as an empty list in place of the group's patches. Under `strict_extract_errors`
-        # (the session's step) every commit of the batch gets the error
-        # (`StreamingBatcher.flush`) and repeats its own step, and nothing of the group is
-        # applied meanwhile; without it upstream's fallback lays the patches unmerged.
+        # piqnyx (PLAN-instrumenty, PLAN-neraz): a merge answer that cannot be read is raised,
+        # not laid as an empty list in place of the group's patches. The merge alone is asked
+        # again (`_merge_asking_again`: the main run and the step's quick repeats); if it still
+        # cannot be used, the batch lays the group's patches into «unclassified»
+        # (`merge_memory_operations` with `given_up`, `_process_batch`), and the extraction is
+        # not repeated. A caller that gives no `given_up` gets upstream's way: raised under
+        # `strict_extract_errors` or for a group of several extractions, else the patches are
+        # laid unmerged.
         unusable_answer_as="memory merge",
     )
     merged, _ = await orchestrator.run()

@@ -180,6 +180,9 @@ class SessionCompressorV3:
             ctx=ctx,
             context_provider=context_provider,
             isolation_handler=isolation_handler,
+            # piqnyx (PLAN-instrumenty): an answer that cannot be read is raised, not taken
+            # for «nothing to remember»; the session's step repeats it and cuts the part.
+            unusable_answer_as="memory extraction",
         )
 
     def _get_or_create_updater(self, registry, transaction_handle=None) -> MemoryUpdater:

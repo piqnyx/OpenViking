@@ -34,6 +34,7 @@ from openviking.session.memory.utils import (
 from openviking.session.memory.utils.json_parser import JsonUtils
 from openviking.storage.viking_fs import VikingFS, get_viking_fs
 from openviking.telemetry import bind_telemetry_stage, tracer
+from openviking.utils.piqnyx_persistence import UnusableAnswer
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
@@ -100,6 +101,7 @@ class ExtractLoop:
         context_provider: Optional[Any] = None,  # ExtractContextProvider
         isolation_handler: MemoryIsolationHandler = None,
         thinking: bool = False,
+        unusable_answer_as: Optional[str] = None,
     ):
         """
         Initialize the ExtractLoop.
@@ -112,6 +114,9 @@ class ExtractLoop:
             ctx: Request context
             context_provider: ExtractContextProvider - 必须提供（由 provider 加载 schema）
             thinking: Whether to explicitly enable model thinking for this extraction loop.
+            unusable_answer_as: piqnyx (PLAN-instrumenty): what to call this loop in the
+                `UnusableAnswer` raised when its final answer cannot be read. None, as by
+                default, keeps upstream's way: such an answer is taken for no operations.
         """
         self.vlm = vlm
         self.viking_fs = viking_fs or get_viking_fs()
@@ -120,6 +125,7 @@ class ExtractLoop:
         self.ctx = ctx
         self.context_provider = context_provider
         self.thinking = bool(thinking)
+        self.unusable_answer_as = unusable_answer_as
         # Use provided isolation_handler or create one in run()
         self._isolation_handler = isolation_handler
         # Track format error retry (max 1 retry)
@@ -367,6 +373,28 @@ The final output of the model must strictly follow the JSON Schema format shown 
             # If it's the last iteration, treat unparseable response as
             # "no memory operations" rather than failing hard.
             if iteration >= max_iterations:
+                if self.unusable_answer_as is not None:
+                    # piqnyx (PLAN-instrumenty): where a step stands over the loop that knows
+                    # what to do with it, an answer that cannot be read is not «no operations»:
+                    # upstream closes the archive on it with not one fact written, and in the
+                    # merge lays an empty list in place of the patches of the whole group. The
+                    # step asks again at once, then cuts the part down to the message that
+                    # earns it and leaves that out with a record (PLAN-gorizont 3ж). The words
+                    # of the error are ours alone -- no answer of the model, no name from a
+                    # template: the step tells a storm from a refusal by the words of an error.
+                    logger.warning(
+                        "%s: the final answer could not be read as operations after %d "
+                        "iterations (failure_kind=%s, response_preview=%r); not taken for "
+                        "no operations",
+                        self.unusable_answer_as,
+                        max_iterations,
+                        failure_kind,
+                        failure_preview,
+                    )
+                    raise UnusableAnswer(
+                        f"{self.unusable_answer_as}: the model's final answer could not be "
+                        f"used ({failure_kind})"
+                    )
                 tracer.info(
                     "Memory extraction final response could not be parsed as JSON operations "
                     f"after {max_iterations} iterations — treating as no operations "

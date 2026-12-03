@@ -294,6 +294,28 @@ async def test_the_manual_extraction_says_so_too(monkeypatch, tmp_path):
     assert len(stand.door.requests) == ASKS_OF_AN_EXTRACTION
 
 
+@pytest.mark.asyncio
+async def test_the_manual_extraction_lays_the_patches_unmerged_when_the_merge_cannot_be_read(
+    monkeypatch, tmp_path
+):
+    # With `strict_extract_errors` off and one commit in the batch upstream has a way of
+    # its own for a merge that failed: the patches are laid as they came. An answer that
+    # cannot be read now takes that way too, where it used to lay nothing.
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(merge=lambda request: GARBAGE))
+    await stand.compressor.extract_long_term_memories(
+        messages=[remember(1, "anna", "boris"), assistant(1)],
+        ctx=stand.ctx,
+        session_id="s1",
+        archive_uri=f"{archive(1)}/manual_extract",
+        allowed_memory_types={"entities"},
+        agent_evolution_enabled=False,
+    )
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE, MERGE]
+    assert stand.storage.memories() == [entity("anna"), entity("boris")]
+
+
 # --- the loop itself: upstream's way by default, ours only where it is asked for ---
 
 
@@ -390,8 +412,9 @@ async def test_the_loop_asked_for_it_raises_what_the_step_knows_how_to_treat(ans
 
 
 @pytest.mark.asyncio
-async def test_the_loop_asked_for_it_still_takes_empty_lists_for_a_success():
-    model = _Model('{"preferences": [], "delete_ids": []}')
+@pytest.mark.parametrize("answer", ['{"preferences": [], "delete_ids": []}', "{}", "[]"])
+async def test_the_loop_asked_for_it_still_takes_empty_lists_for_a_success(answer):
+    model = _Model(answer)
     operations, _tools = await _loop(
         model, max_iterations=1, unusable_answer_as="memory merge"
     ).run()

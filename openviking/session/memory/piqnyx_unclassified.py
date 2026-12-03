@@ -159,17 +159,18 @@ def _mark(item: Unclassified, at: str) -> Dict[str, Any]:
 
 async def _ensure_folder(memory_root: str, *, ctx: Any, viking_fs: Any, vikingdb: Any) -> None:
     """The folder with its two descriptions, made once; and, where there is an index, its
-    records of levels 0 and 1, the way upstream seeds its preset folders."""
+    records of levels 0 and 1, the way upstream seeds its preset folders -- at every write into
+    the folder, so a record lost after the folder was made comes back with the next thing laid
+    there (upstream's function sets only a record that is not there)."""
     folder = unclassified_folder(memory_root)
-    if await viking_fs.exists(f"{folder}/.abstract.md", ctx=ctx):
-        return
-    await viking_fs.write_context(
-        uri=folder,
-        abstract=FOLDER_ABSTRACT,
-        overview=FOLDER_OVERVIEW,
-        is_leaf=False,
-        ctx=ctx,
-    )
+    if not await viking_fs.exists(f"{folder}/.abstract.md", ctx=ctx):
+        await viking_fs.write_context(
+            uri=folder,
+            abstract=FOLDER_ABSTRACT,
+            overview=FOLDER_OVERVIEW,
+            is_leaf=False,
+            ctx=ctx,
+        )
     if not vikingdb:
         return
     from openviking.core.directories import DirectoryDefinition, DirectoryInitializer

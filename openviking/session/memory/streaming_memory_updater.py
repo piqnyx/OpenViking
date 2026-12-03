@@ -11,6 +11,8 @@ PatchMergeContextProvider, then applies the merged operations with MemoryUpdater
 from __future__ import annotations
 
 import asyncio
+import difflib
+import json
 import re
 import threading
 from dataclasses import dataclass, field
@@ -497,10 +499,12 @@ class StreamingMemoryUpdater:
         requests: list[MemoryUpdateRequest],
     ) -> list[dict[str, Any]]:
         """piqnyx (PLAN-neraz): the patches of the groups whose merge gave up go to the folder
-        «unclassified» of their memory, one file a patch, with the mark of why and from where.
-        A patch that would change nothing is not laid: there is nothing of it to lose, and a
-        copy would only double what the memory holds. Gives back, for every file, its address
-        and the source it belongs to, for the scope of each submitter."""
+        «unclassified» of their memory, one file a patch, with the mark of why and from where:
+        a new file as the write would make it, an edit as what was and what becomes, a delete
+        as a short record of it (`_laid_aside_content`). A patch that would change nothing is
+        not laid: there is nothing of it to lose, and a copy would only double what the memory
+        holds. Gives back, for every file, its address and the source it belongs to, for the
+        scope of each submitter."""
         registry = self.registry or create_default_registry()
         messages = _combined_request_messages(requests)
         extract_context = ExtractContext(messages)
@@ -543,9 +547,10 @@ class StreamingMemoryUpdater:
                     getattr(source, "trace_id", None) or metadata.get("trace_id")
                 )
                 source_messages = request.messages if request is not None else messages
+                content, fields = _laid_aside_content(effect)
                 items.append(
                     Unclassified(
-                        content=effect.content,
+                        content=content,
                         kind="memory_merge",
                         step="слияние памяти",
                         why=f"попыток: {group.attempts}, годного ответа нет ({group.error})",
@@ -558,7 +563,7 @@ class StreamingMemoryUpdater:
                         intended_memory_type=group.memory_type,
                         intended_uri=effect.uri,
                         intended_action=effect.action,
-                        intended_fields=effect.fields,
+                        intended_fields=fields,
                         details={
                             "error": str(group.error),
                             "attempts": group.attempts,
@@ -1143,13 +1148,16 @@ _BOOKKEEPING_FIELDS = frozenset(
 
 @dataclass(slots=True)
 class _PatchEffect:
-    """piqnyx (PLAN-neraz): what one patch of a group would do to the memory."""
+    """piqnyx (PLAN-neraz): what one patch of a group would do to the memory, as the write
+    would do it: `write` -- make the file, which is not there; `edit` -- change the file that
+    is there; `delete` -- remove the file that is there. `before` is that file as it is on
+    disk (`edit`, `delete`); `after` is the file the patch would leave (`write`, `edit`)."""
 
     patch: ResolvedOperation | MemoryFile
     action: str
     uri: str | None
-    content: str
-    fields: dict[str, Any]
+    before: MemoryFile | None
+    after: MemoryFile | None
 
 
 def _held_fields(file: MemoryFile) -> dict[str, Any]:
@@ -1194,14 +1202,15 @@ async def _patch_effects_on_the_memory(
     (`render_operation_after_file`, which keeps a field it cannot lay as it was, as the write
     does). It changes nothing when the text, links aside (the write keeps them), and every
     field but the bookkeeping stay as they were. A delete changes the memory when its file is
-    there. Anything else that breaks here is an error of ours and goes up as it came."""
+    there. A patch whose file is on disk is an edit of it; one whose file is not there would
+    make it, whole, as a new file. Anything else that breaks here is an error of ours and goes
+    up as it came."""
     viking_fs = safe_get_viking_fs()
     effects: list[_PatchEffect] = []
     for op in operations:
         uri = _first_uri(getattr(op, "uris", []) or [])
-        current = await _memory_file_at(viking_fs, uri, ctx) or getattr(
-            op, "old_memory_file_content", None
-        )
+        on_disk = await _memory_file_at(viking_fs, uri, ctx)
+        current = on_disk or getattr(op, "old_memory_file_content", None)
         after = render_operation_after_file(
             op.model_copy(update={"old_memory_file_content": current}),
             schema=schema,
@@ -1209,15 +1218,62 @@ async def _patch_effects_on_the_memory(
         )
         if current is not None and _holds_the_same(current, after):
             continue
-        effects.append(_PatchEffect(op, "write", uri, after.content, _held_fields(after)))
+        action = "edit" if on_disk is not None else "write"
+        effects.append(_PatchEffect(op, action, uri, on_disk, after))
     for file in delete_files:
         current = await _memory_file_at(viking_fs, file.uri, ctx)
         if current is None:
             continue
-        effects.append(
-            _PatchEffect(file, "delete", file.uri, current.content, _held_fields(current))
-        )
+        effects.append(_PatchEffect(file, "delete", file.uri, current, None))
     return effects
+
+
+def _laid_aside_content(effect: _PatchEffect) -> tuple[str, dict[str, Any]]:
+    """piqnyx (PLAN-neraz): what lies aside of one patch, and the fields its mark keeps for the
+    code. A new file: the file as the write would make it. An edit: the edit itself, what was
+    and what becomes (`_edit_words`), not a copy of the file. A delete: a short record that it
+    was proposed, and no fields -- the file stays in its place and nothing of it is copied."""
+    if effect.action == "delete":
+        return f"Предлагалось удалить {effect.uri}; файл оставлен на месте.", {}
+    if effect.action == "edit":
+        return _edit_words(effect.before, effect.after), _held_fields(effect.after)
+    return effect.after.content, _held_fields(effect.after)
+
+
+def _edit_words(before: MemoryFile, after: MemoryFile) -> str:
+    """piqnyx (PLAN-neraz): an edit as what was and what becomes, judged as `_holds_the_same`
+    judges it: the lines of the text, links aside, that change, and then every field but the
+    bookkeeping that changes. The text is split at line ends alone, so a change of any letter
+    shows; the lines that stay are not repeated. Every letter of the new is here."""
+    parts: list[str] = []
+    was = before.plain_content().strip().split("\n")
+    becomes = after.plain_content().strip().split("\n")
+    matcher = difflib.SequenceMatcher(None, was, becomes, autojunk=False)
+    for tag, was_from, was_to, becomes_from, becomes_to in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        parts.append(
+            f"Было:\n{_lines_words(was[was_from:was_to])}\n"
+            f"Стало:\n{_lines_words(becomes[becomes_from:becomes_to])}"
+        )
+    held_before, held_after = _held_fields(before), _held_fields(after)
+    for name in sorted(set(held_before) | set(held_after)):
+        if held_before.get(name) != held_after.get(name):
+            parts.append(
+                f"Поле {name}. Было: {_field_words(held_before, name)}. "
+                f"Стало: {_field_words(held_after, name)}."
+            )
+    return "\n\n".join(parts)
+
+
+def _lines_words(lines: list[str]) -> str:
+    return "\n".join(lines) if lines else "(ничего)"
+
+
+def _field_words(fields: dict[str, Any], name: str) -> str:
+    if name not in fields:
+        return "(нет)"
+    return json.dumps(fields[name], ensure_ascii=False, sort_keys=True, default=str)
 
 
 def _request_of_patch(

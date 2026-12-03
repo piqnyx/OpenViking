@@ -39,6 +39,8 @@ logger = get_logger(__name__)
 
 UNCLASSIFIED = "unclassified"
 _MEMORIES = "memories"
+# What was intended, in the words of the mark.
+_ACTION_WORDS = {"write": "новый файл", "edit": "правка файла", "delete": "удаление файла"}
 
 FOLDER_ABSTRACT = (
     "Неразобранное: то, что не удалось разложить по видам памяти, и то, что было спасено при "
@@ -59,7 +61,9 @@ class Unclassified:
     `content` is the thing as it is; `kind` names the path that lays it, in Latin letters, and
     starts the file's name; `step` and `why` are the path's own words for what was being done
     and what failed. The source, the intended place and `details` are whatever the path knows;
-    what it does not know it leaves empty.
+    what it does not know it leaves empty. `intended_action` says what was intended, and the
+    mark says it in words: `write` -- a new file (and anything to be written), `edit` -- an
+    edit of a file that is there, `delete` -- a delete of a file that is there.
     """
 
     content: str
@@ -127,10 +131,7 @@ def _mark_words(item: Unclassified) -> str:
         lines.append("Откуда: " + "; ".join(origin) + ".")
     intended = ", ".join(part for part in (item.intended_memory_type, item.intended_uri) if part)
     if intended:
-        if item.intended_action == "delete":
-            lines.append(f"Задумано: удалить {intended}; файл оставлен на месте.")
-        else:
-            lines.append(f"Задумано: {intended}.")
+        lines.append(f"Задумано: {_ACTION_WORDS[item.intended_action]} {intended}.")
     return "\n".join(lines)
 
 
@@ -207,6 +208,10 @@ async def put_unclassified(
     """
     if not items:
         return []
+    unknown = sorted({item.intended_action for item in items} - set(_ACTION_WORDS))
+    if unknown:
+        # Before anything is written: the mark would not say what was intended.
+        raise ValueError(f"[unclassified] intended actions not known: {unknown}")
     if viking_fs is None:
         raise RuntimeError("[unclassified] VikingFS is not available: nothing can be laid aside")
     at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

@@ -6,10 +6,13 @@ nothing, or with words that are not the operations asked for.
 Upstream's loop asks once more and then takes the answer for «no operations»: the step
 passes, the archive is closed, not one fact is written. In the merge the same swallows
 the patches of the whole group, for every commit in the batch. Here such an answer is an
-`UnusableAnswer`, and the step does with it what it does for the summary since
-PLAN-gorizont 3ж: a few repeats at once, then the part is cut down to the one message
-that earns it, and that message is left out with a record. An answer that can be read
-and holds no operations stays what it was: a success.
+`UnusableAnswer`. For the extraction the step does with it what it does for the summary
+since PLAN-gorizont 3ж: a few repeats at once, then the part is cut down to the one
+message that earns it, and that message is left out with a record. For the merge, since
+PLAN-neraz, the merge alone is asked again, as many times, and then the patches of its
+group go to the folder «unclassified» (`test_piqnyx_unclassified.py`): the extraction is
+not repeated. An answer that can be read and holds no operations stays what it was: a
+success.
 
 The seam: phase 2 of a real `Session` over the real compressor, loop and updater
 (`piqnyx_memory_stand`); the stands are the storage and the client of the door.
@@ -43,6 +46,7 @@ from openviking.service.task_tracker import TaskStatus
 from openviking.session.memory import StreamingMemoryUpdaterConfig
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.extract_loop import ExtractLoop
+from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.utils.piqnyx_persistence import UnusableAnswer, curable, refused_for_its_content
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
 
@@ -192,11 +196,11 @@ async def test_a_merge_answer_that_cannot_be_read_is_asked_again_and_the_patches
     await stand.close()
 
     assert stand.storage.memories() == [entity("anna"), entity("boris")]
+    # The merge alone is asked again (PLAN-neraz); the extraction is not repeated.
     assert [request.kind for request in stand.door.requests] == [
         EXTRACTION,
         MERGE,
         MERGE,
-        EXTRACTION,
         MERGE,
     ]
     assert done_ids(stand) == ["a1", "u1"]
@@ -208,8 +212,9 @@ async def test_a_merge_answer_that_cannot_be_read_is_asked_again_and_the_patches
 async def test_a_merge_that_never_answers_is_written_down_and_not_passed_in_silence(
     monkeypatch, tmp_path
 ):
-    # The merge answers with words every time. The patches cannot be laid, and that is
-    # said: the messages whose patches they were are left out with a record.
+    # The merge answers with words every time. The patches cannot be laid in their places,
+    # and they are not lost in silence: since PLAN-neraz each lies in «unclassified» with a
+    # mark of why and from where, and the archive is closed with no message left out.
     stand = SessionStand(monkeypatch, tmp_path, door=Door(merge=lambda request: GARBAGE))
     turns = [
         remember(1, "anna", "boris"),
@@ -220,18 +225,17 @@ async def test_a_merge_that_never_answers_is_written_down_and_not_passed_in_sile
     await stand.run(1, turns, "t1")
     await stand.close()
 
-    records = refused(stand)
-    assert [(record["step"], record["message_id"]) for record in records] == [
-        (STEP, "u1"),
-        (STEP, "u2"),
-    ]
-    assert all(record["reason"].startswith(MERGE_UNUSABLE) for record in records)
-    assert stand.storage.memories() == []
+    assert refused(stand) == []
+    laid_aside = [uri for uri in stand.storage.memories() if "/memories/unclassified/" in uri]
+    assert len(laid_aside) == 4
+    assert [uri for uri in stand.storage.memories() if uri not in laid_aside] == []
+    for uri in laid_aside:
+        mark = MemoryFileUtils.read(stand.storage.files[uri]).extra_fields["unclassified"]
+        assert mark["details"]["error"].startswith(MERGE_UNUSABLE)
     assert done_ids(stand) == ["a1", "a2", "u1", "u2"]
-    # Five parts end in a merge that cannot be read (all four, each turn, each question):
-    # one extraction and the merge's two asks, in each of the step's four runs. The two
-    # answers alone hold nothing to merge.
-    assert len(stand.door.requests) == 5 * RUNS_OF_A_STEP * (1 + ASKS_OF_A_MERGE) + 2
+    # One part, all four messages: one extraction, then the merge alone, its two asks in each
+    # of its four runs.
+    assert len(stand.door.requests) == 1 + RUNS_OF_A_STEP * ASKS_OF_A_MERGE
 
 
 async def _two_commits_in_one_batch(monkeypatch, tmp_path, door: Door):
@@ -261,18 +265,29 @@ async def test_two_commits_in_one_batch_are_merged_together(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_every_commit_of_a_batch_is_told_when_its_merge_cannot_be_read(monkeypatch, tmp_path):
-    # Upstream answers both commits with a success and writes nothing of either. Here
-    # both are told, so each repeats its own step; nothing is passed off as written.
+async def test_every_commit_of_a_batch_keeps_its_patches_when_its_merge_cannot_be_read(
+    monkeypatch, tmp_path
+):
+    # Upstream answers both commits with a success and writes nothing of either. Since
+    # PLAN-neraz the merge is asked again, and then each commit's patch lies in
+    # «unclassified»; nothing is passed off as written in its place.
+    real_sleep = asyncio.sleep
+
+    async def no_time(_seconds, *_args, **_kwargs):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_time)
     stand, outcomes = await _two_commits_in_one_batch(
         monkeypatch, tmp_path, Door(merge=lambda request: GARBAGE)
     )
 
     merges = stand.door.of(MERGE)
-    assert len(merges) == ASKS_OF_A_MERGE and sorted(merges[0].names) == ["anna", "boris"]
-    assert stand.storage.memories() == []
-    assert [type(outcome) for outcome in outcomes] == [UnusableAnswer, UnusableAnswer], outcomes
-    assert all(str(outcome).startswith(MERGE_UNUSABLE) for outcome in outcomes)
+    assert len(merges) == RUNS_OF_A_STEP * ASKS_OF_A_MERGE
+    assert sorted(merges[0].names) == ["anna", "boris"]
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    assert [uri for uri in stand.storage.memories() if "/unclassified/" not in uri] == []
+    laid_aside = [uri for uri in stand.storage.memories() if "/memories/unclassified/" in uri]
+    assert len(laid_aside) == 2
 
 
 @pytest.mark.asyncio
@@ -295,12 +310,19 @@ async def test_the_manual_extraction_says_so_too(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_manual_extraction_lays_the_patches_unmerged_when_the_merge_cannot_be_read(
+async def test_the_manual_extraction_lays_the_patches_aside_when_the_merge_cannot_be_read(
     monkeypatch, tmp_path
 ):
     # With `strict_extract_errors` off and one commit in the batch upstream has a way of
-    # its own for a merge that failed: the patches are laid as they came. An answer that
-    # cannot be read now takes that way too, where it used to lay nothing.
+    # its own for a merge that failed: the patches are laid as they came. For an answer
+    # that cannot be used, PLAN-neraz has one rule on both ways: the merge is asked again,
+    # then the patches go to «unclassified».
+    real_sleep = asyncio.sleep
+
+    async def no_time(_seconds, *_args, **_kwargs):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_time)
     stand = MemoryStand(monkeypatch, tmp_path, door=Door(merge=lambda request: GARBAGE))
     await stand.compressor.extract_long_term_memories(
         messages=[remember(1, "anna", "boris"), assistant(1)],
@@ -312,8 +334,12 @@ async def test_the_manual_extraction_lays_the_patches_unmerged_when_the_merge_ca
     )
     await stand.close()
 
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE, MERGE]
-    assert stand.storage.memories() == [entity("anna"), entity("boris")]
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] + [MERGE] * (
+        RUNS_OF_A_STEP * ASKS_OF_A_MERGE
+    )
+    assert [uri for uri in stand.storage.memories() if "/unclassified/" not in uri] == []
+    laid_aside = [uri for uri in stand.storage.memories() if "/memories/unclassified/" in uri]
+    assert len(laid_aside) == 2
 
 
 # --- the loop itself: upstream's way by default, ours only where it is asked for ---

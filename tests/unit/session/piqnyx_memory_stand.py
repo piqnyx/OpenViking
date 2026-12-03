@@ -109,6 +109,15 @@ class Storage:
     async def write_file(self, uri, content, ctx=None, lease_ref=None, **_kwargs):
         self.files[uri] = content
 
+    async def write_context(self, uri, content="", abstract="", overview="", ctx=None, **_kwargs):
+        """A folder with its descriptions, as `VikingFS.write_context` lays them."""
+        if content:
+            self.files[f"{uri}/content.md"] = content
+        if abstract:
+            self.files[f"{uri}/.abstract.md"] = abstract
+        if overview:
+            self.files[f"{uri}/.overview.md"] = overview
+
     async def rm(self, uri, recursive=False, ctx=None, lease_ref=None, **_kwargs):
         self.files.pop(uri, None)
 
@@ -310,19 +319,31 @@ class Door:
 class MemoryStand:
     """The real compressor over the stand storage and the stand door."""
 
-    def __init__(self, monkeypatch, tmp_path, *, door: Door, eager_prefetch: Optional[bool] = None):
+    def __init__(
+        self,
+        monkeypatch,
+        tmp_path,
+        *,
+        door: Door,
+        eager_prefetch: Optional[bool] = None,
+        vikingdb: Any = None,
+        write_the_config: bool = True,
+    ):
         config = tmp_path / "ov.conf"
         monkeypatch.setenv("OPENVIKING_CONFIG_FILE", str(config))
         # The price handle of the proxy is not asked: nothing of a test leaves the process.
         monkeypatch.setenv("OPENVIKING_PHASE2_PRICE_URL", "")
-        write_config(config, tmp_path / "data", eager_prefetch=eager_prefetch)
+        if write_the_config:
+            write_config(config, tmp_path / "data", eager_prefetch=eager_prefetch)
         self.storage = Storage()
         self.door = door
         monkeypatch.setattr(viking_fs_module, "_instance", self.storage)
         monkeypatch.setattr(OpenAIVLM, "get_async_client", lambda _vlm: door)
         # The updaters live for the process, one a user; a test gets its own.
         monkeypatch.setattr(streaming_module, "_streaming_memory_updater_registry", {})
-        self.compressor = SessionCompressorV3(vikingdb=None)
+        # The vector index: none by default, as upstream's manual path has it; a test that
+        # looks for what was indexed gives one of its own.
+        self.compressor = SessionCompressorV3(vikingdb=vikingdb)
         # The batch window of upstream is ten seconds; a test does not wait that long.
         self.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
             max_wait_seconds=0.05, timer_check_interval_seconds=0.01
@@ -352,8 +373,18 @@ class SessionStand(MemoryStand):
 
     POLICY = {"memory_types": ["entities"], "working_memory": {"enabled": False}}
 
-    def __init__(self, monkeypatch, tmp_path, *, door: Door, eager_prefetch: Optional[bool] = None):
-        super().__init__(monkeypatch, tmp_path, door=door, eager_prefetch=eager_prefetch)
+    def __init__(
+        self,
+        monkeypatch,
+        tmp_path,
+        *,
+        door: Door,
+        eager_prefetch: Optional[bool] = None,
+        vikingdb: Any = None,
+    ):
+        super().__init__(
+            monkeypatch, tmp_path, door=door, eager_prefetch=eager_prefetch, vikingdb=vikingdb
+        )
         self.storage.files[f"{URI}/.meta.json"] = json.dumps({"session_id": "s1"})
         self.session = Session(
             viking_fs=self.storage,

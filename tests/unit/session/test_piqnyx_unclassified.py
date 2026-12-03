@@ -913,6 +913,8 @@ class IndexStand(VikingVectorIndexBackend):
 
     def __init__(self):  # no engine behind it
         self.records: Dict[tuple, Dict[str, Any]] = {}
+        # The text each record's vector is made of, as the message hands it to the embedder.
+        self.vector_texts: Dict[tuple, Any] = {}
 
     @property
     def has_queue_manager(self) -> bool:
@@ -921,6 +923,7 @@ class IndexStand(VikingVectorIndexBackend):
     async def enqueue_embedding_msg(self, embedding_msg) -> bool:
         data = dict(embedding_msg.context_data)
         self.records[(data["uri"], int(data["level"]))] = data
+        self.vector_texts[(data["uri"], int(data["level"]))] = embedding_msg.message
         return True
 
     async def get_context_by_uri(self, uri, owner_space=None, level=None, limit=1, *, ctx=None):
@@ -948,6 +951,18 @@ class IndexStand(VikingVectorIndexBackend):
             dict(record, _score=0.9) for record in self.records.values() if _holds(filter, record)
         ]
         return hits[offset : offset + limit]
+
+
+def _index_texts(index: IndexStand, uri: str) -> tuple:
+    """The three texts a file's record carries for the search: the abstract the plugin shows and
+    ranks by, the text of the full-text field, and the text its vector is made of."""
+    record = index.records[(uri, 2)]
+    return record["abstract"], record["content"], index.vector_texts[(uri, 2)]
+
+
+def _content_of(storage, uri: str) -> str:
+    """What a file of the folder holds after its mark and the empty line under it."""
+    return MemoryFileUtils.read(storage.files[uri], uri=uri).content.split("\n\n", 1)[1]
 
 
 class _Embedder:
@@ -997,12 +1012,15 @@ async def test_what_was_laid_aside_is_found_by_the_search_and_only_by_its_own_pe
     mine = sorted(file.uri for file in laid_aside(stand.storage, USER_MEMORIES).values())
     peers = sorted(file.uri for file in laid_aside(stand.storage, PEER_MEMORIES).values())
     assert len(mine) == 2 and len(peers) == 2
-    # Every file as a leaf of the memory, the text of it as it is; each folder by its two
-    # descriptions, the way a search goes down into it.
+    # Every file as a leaf of the memory, found by its content alone: the mark is for whoever
+    # reads the file, not for what the search goes by. Each folder by its two descriptions, the
+    # way a search goes down into it.
     for uri in mine + peers:
         record = index.records[(uri, 2)]
         assert record["context_type"] == "memory"
-        assert "was spoken of." in record["abstract"]
+        content = _content_of(stand.storage, uri)
+        assert content.endswith("was spoken of.")
+        assert _index_texts(index, uri) == (content, content, content)
     for root in (USER_MEMORIES, PEER_MEMORIES):
         for level in (0, 1):
             assert index.records[(f"{root}/unclassified", level)]["context_type"] == "memory"
@@ -1018,6 +1036,46 @@ async def test_what_was_laid_aside_is_found_by_the_search_and_only_by_its_own_pe
             del index.records[(f"{root}/unclassified", level)]
     assert await _found(index, "main", RetrieverMode.THINKING) == []
     assert await _found(index, "main", None) == sorted(mine + peers)
+
+
+@pytest.mark.asyncio
+async def test_an_edit_is_found_by_what_it_changes_and_a_delete_is_not_in_the_index(
+    monkeypatch, tmp_path, no_waiting
+):
+    # The edit's record of the search carries the edit alone, what was and what becomes, and no
+    # word of the mark. The record of a delete holds no fact: it is not indexed, the search does
+    # not bring it up, and the file it speaks of stays and is found as it always was.
+    # The compressor, as the step calls it: a session's phase 2 would wait for the index to take
+    # its records (`wait_for_request`), and the stand of the index never does.
+    index = IndexStand()
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), vikingdb=index)
+    await stand.extract([remember(1, "anna", "boris"), assistant(1)], archive_index=1)
+    assert placed(stand.storage) == [entity("anna"), entity("boris")]
+    edits = _edits(anna="# anna\nanna moved to Berlin.")
+
+    def extraction(request: Request):
+        answer = json.loads(edits(request))
+        answer["delete_ids"] = [
+            {"delete_page_id": _page_ids(request)[entity("boris")], "replacement_page_id": None}
+        ]
+        return json.dumps(answer)
+
+    stand.door.extraction = extraction
+    stand.door.merge = lambda request: GARBAGE
+    await stand.extract([user(2, "anna moved, forget boris"), assistant(2)], archive_index=2)
+    await stand.close()
+
+    files = by_intended(stand.storage)
+    anna, boris = files[entity("anna")], files[entity("boris")]
+    edit = "Было:\nanna was spoken of.\nСтало:\nanna moved to Berlin."
+    assert _content_of(stand.storage, anna.uri) == edit
+    assert _index_texts(index, anna.uri) == (edit, edit, edit)
+    assert [key for key in index.records if key[0] == boris.uri] == []
+    for mode in (None, RetrieverMode.THINKING):
+        found = await _found(index, "main", mode)
+        assert anna.uri in found
+        assert boris.uri not in found
+    assert entity("boris") in await _found(index, "main", None)
 
 
 @pytest.mark.asyncio
@@ -1055,4 +1113,34 @@ async def test_any_path_lays_its_own_thing_aside_with_a_mark_and_an_index(monkey
     assert mark["kind"] == "topic" and mark["details"] == {"topic": "trip"}
     assert mark["intended"] == {"memory_type": None, "uri": None, "action": "write", "fields": {}}
     assert index.records[(uri, 2)]["context_type"] == "memory"
+    assert _index_texts(index, uri) == (topic.content, topic.content, topic.content)
     assert await _found(index, "main", RetrieverMode.THINKING) == [uri]
+
+
+@pytest.mark.asyncio
+async def test_any_path_s_record_of_a_delete_lies_in_the_folder_and_out_of_the_index(
+    monkeypatch, tmp_path
+):
+    # Through the same door: a delete that was proposed and not done is written down for whoever
+    # reads the folder, and stays out of the search -- there is no fact in it.
+    from openviking.session.memory.piqnyx_unclassified import Unclassified, put_unclassified
+
+    index = IndexStand()
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), vikingdb=index)
+    record = Unclassified(
+        content=f"Предлагалось удалить {entity('anna')}; файл оставлен на месте.",
+        kind="topic",
+        step="разбор по темам",
+        why="удаление не подтверждено",
+        memory_root=USER_MEMORIES,
+        intended_memory_type="entities",
+        intended_uri=entity("anna"),
+        intended_action="delete",
+    )
+    [uri] = await put_unclassified([record], ctx=stand.ctx, viking_fs=stand.storage, vikingdb=index)
+    await stand.close()
+
+    assert _content_of(stand.storage, uri) == record.content
+    assert f"Задумано: удаление файла entities, {entity('anna')}." in stand.storage.files[uri]
+    assert [key for key in index.records if key[0] == uri] == []
+    assert await _found(index, "main", None) == []

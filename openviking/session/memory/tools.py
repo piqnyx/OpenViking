@@ -10,6 +10,7 @@ import json
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+from openviking.session.memory.piqnyx_unclassified import is_unclassified_uri
 from openviking.session.memory.utils import add_line_numbers, line_count, slice_content_lines
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.telemetry import tracer
@@ -39,6 +40,9 @@ def optimize_search_result(result: Any, limit: int = 10) -> Any:
             if not (
                 item.get("uri", "").endswith(".abstract.md")
                 or item.get("uri", "").endswith(".overview.md")
+                # piqnyx (PLAN-neraz): what was laid aside is for Eva's search, not for the
+                # models that write memory: shown to them, it would be written over or into.
+                or is_unclassified_uri(item.get("uri", ""))
             )
         ]
         return [{"uri": item["uri"], "score": item["score"]} for item in filtered[:limit]]

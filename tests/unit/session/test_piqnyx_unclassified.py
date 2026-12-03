@@ -726,3 +726,41 @@ async def test_what_was_laid_aside_is_found_by_the_search_and_only_by_its_own_pe
             del index.records[(f"{root}/unclassified", level)]
     assert await _found(index, "main", RetrieverMode.THINKING) == []
     assert await _found(index, "main", None) == sorted(mine + peers)
+
+
+@pytest.mark.asyncio
+async def test_any_path_lays_its_own_thing_aside_with_a_mark_and_an_index(monkeypatch, tmp_path):
+    # The next pieces of the silent losses put their own here through the same door, with
+    # what they know of it and nothing else; the folder and the search do not care who.
+    from openviking.session.memory.piqnyx_unclassified import Unclassified, put_unclassified
+
+    index = IndexStand()
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), vikingdb=index)
+    topic = Unclassified(
+        content="anna and boris spoke of a trip, and nobody could say of what kind.",
+        kind="topic",
+        step="разбор по темам",
+        why="тему не удалось отнести ни к одному виду",
+        memory_root=PEER_MEMORIES,
+        archive_uri=archive(3),
+        message_ids=["u7"],
+        details={"topic": "trip"},
+    )
+    [uri] = await put_unclassified([topic], ctx=stand.ctx, viking_fs=stand.storage, vikingdb=index)
+    again = await put_unclassified([topic], ctx=stand.ctx, viking_fs=stand.storage, vikingdb=index)
+    await stand.close()
+
+    assert again == [uri] and re.match(r"^topic_[0-9a-f]{16}\.md$", uri.rsplit("/", 1)[-1])
+    assert list(laid_aside(stand.storage, PEER_MEMORIES)) == [uri]
+    file = MemoryFileUtils.read(stand.storage.files[uri], uri=uri)
+    assert file.content == (
+        "Неразобранное. Шаг: разбор по темам. Что не удалось: тему не удалось отнести ни к "
+        "одному виду.\n"
+        f"Откуда: архив {archive(3)}; сообщение u7.\n\n"
+        "anna and boris spoke of a trip, and nobody could say of what kind."
+    )
+    mark = file.extra_fields["unclassified"]
+    assert mark["kind"] == "topic" and mark["details"] == {"topic": "trip"}
+    assert mark["intended"] == {"memory_type": None, "uri": None, "action": "write", "fields": {}}
+    assert index.records[(uri, 2)]["context_type"] == "memory"
+    assert await _found(index, "main", RetrieverMode.THINKING) == [uri]

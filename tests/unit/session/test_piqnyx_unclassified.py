@@ -1118,6 +1118,38 @@ async def test_any_path_lays_its_own_thing_aside_with_a_mark_and_an_index(monkey
 
 
 @pytest.mark.asyncio
+async def test_the_folder_s_records_for_the_search_are_set_at_every_write_into_it(
+    monkeypatch, tmp_path
+):
+    # The records of levels 0 and 1 a search goes down by are set whenever something is laid
+    # into the folder, not only when the folder is made: one lost after that comes back with
+    # the next thing laid there.
+    from openviking.session.memory.piqnyx_unclassified import Unclassified, put_unclassified
+
+    index = IndexStand()
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), vikingdb=index)
+    folder = f"{PEER_MEMORIES}/unclassified"
+
+    def thing(text: str) -> Unclassified:
+        return Unclassified(
+            content=text, kind="topic", step="s", why="w", memory_root=PEER_MEMORIES
+        )
+
+    await put_unclassified([thing("first")], ctx=stand.ctx, viking_fs=stand.storage, vikingdb=index)
+    assert stand.storage.files[f"{folder}/.abstract.md"]
+    for level in (0, 1):
+        del index.records[(folder, level)]
+    [uri] = await put_unclassified(
+        [thing("second")], ctx=stand.ctx, viking_fs=stand.storage, vikingdb=index
+    )
+    await stand.close()
+
+    for level in (0, 1):
+        assert index.records[(folder, level)]["context_type"] == "memory"
+    assert uri in await _found(index, "main", RetrieverMode.THINKING)
+
+
+@pytest.mark.asyncio
 async def test_any_path_s_record_of_a_delete_lies_in_the_folder_and_out_of_the_index(
     monkeypatch, tmp_path
 ):

@@ -37,19 +37,35 @@ from openviking.session.memory.dataclass import (
     ResolvedOperations,
     StoredLink,
 )
-from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
+from openviking.session.memory.memory_isolation_handler import (
+    _SELF_PEER_ID,
+    MemoryIsolationHandler,
+)
 from openviking.session.memory.memory_type_registry import create_default_registry
 from openviking.session.memory.memory_updater import ExtractContext, write_stored_links
+from openviking.session.memory.piqnyx_answer_shape import (
+    EXTRACTION,
+    LossyAnswer,
+    NoPlace,
+    unclassified_of_loss,
+)
 from openviking.session.memory.session_extract_context_provider import (
     SessionExtractContextProvider,
 )
 from openviking.session.memory.streaming_memory_updater import (
     MemoryUpdateRequest,
+    _memory_root_of_group,
+    _the_steps_quick_repeats,
     get_streaming_memory_updater,
     make_streaming_memory_updater_key,
     merge_link_lists,
 )
-from openviking.session.memory.utils.json_parser import JsonUtils
+from openviking.session.memory.utils.json_parser import (
+    INVALID_ITEM,
+    ITEM_FOREIGN_KEY,
+    DroppedPart,
+    JsonUtils,
+)
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.session.memory.utils.uri import generate_uri
 from openviking.session.train import (
@@ -79,6 +95,7 @@ from openviking.session.train import (
 )
 from openviking.storage.viking_fs import get_viking_fs
 from openviking.telemetry import tracer
+from openviking.utils.model_retry import retry_async
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
@@ -554,24 +571,67 @@ class SessionCompressorV3:
                 allowed_memory_types=allowed_memory_types,
             )
 
-        extract_context = ExtractContext(messages)
-        isolation_handler = MemoryIsolationHandler(
-            ctx,
-            extract_context,
-            allowed_memory_types=allowed_memory_types,
-            allow_self=allow_self_memory,
-            allowed_peer_ids=allowed_peer_ids,
-        )
-        isolation_handler.prepare_messages()
+        # piqnyx (PLAN-forma, Ш4): an answer the parse read with losses is asked again, by the
+        # step's own numbers -- the main run and three more, a new loop each time (a run leaves
+        # state in its loop and its context). Only such an answer is asked again here: one that
+        # cannot be used, the door's trouble and our own errors go up at once, to the step, as
+        # they always went. The last attempt decides; nothing is written before `submit`, so
+        # asking again doubles no event.
+        retries, base_delay, max_delay = _the_steps_quick_repeats()
+        attempts = retries + 1
+        attempt = 0
+        isolation_handler: Optional[MemoryIsolationHandler] = None
 
-        orchestrator = self._get_or_create_react(
-            ctx=ctx,
-            messages=messages,
-            latest_archive_overview=latest_archive_overview,
-            isolation_handler=isolation_handler,
-            transaction_handle=None,
-        )
-        operations, _tools_used = await orchestrator.run()
+        async def one_attempt():
+            nonlocal attempt, isolation_handler
+            attempt += 1
+            extract_context = ExtractContext(messages)
+            isolation_handler = MemoryIsolationHandler(
+                ctx,
+                extract_context,
+                allowed_memory_types=allowed_memory_types,
+                allow_self=allow_self_memory,
+                allowed_peer_ids=allowed_peer_ids,
+            )
+            isolation_handler.prepare_messages()
+
+            orchestrator = self._get_or_create_react(
+                ctx=ctx,
+                messages=messages,
+                latest_archive_overview=latest_archive_overview,
+                isolation_handler=isolation_handler,
+                transaction_handle=None,
+            )
+            operations, _tools_used = await orchestrator.run()
+            # A loop made elsewhere (a test's) may hold no list of losses: none then. The loop
+            # keeps losses only of an answer it returns operations of (`ExtractLoop.run`).
+            dropped = getattr(orchestrator, "dropped_of_final_answer", None)
+            if not isinstance(dropped, list) or not dropped:
+                return operations
+            logger.warning(
+                "[v3_patch_merge] memory extraction, attempt %d of %d: the parse left %d part(s) "
+                "of the model's answer out (%s)",
+                attempt,
+                attempts,
+                len(dropped),
+                ", ".join(sorted({part.kind for part in dropped})),
+            )
+            raise LossyAnswer(EXTRACTION, operations, dropped)
+
+        losses: List[DroppedPart] = []
+        try:
+            operations = await retry_async(
+                one_attempt,
+                max_retries=retries,
+                base_delay=base_delay,
+                max_delay=max_delay,
+                is_retryable=lambda error: isinstance(error, LossyAnswer),
+            )
+        except LossyAnswer as lossy:
+            # The last attempt still lost parts of its answer: what it read goes to the memory,
+            # what it lost to the folder «unclassified».
+            operations = lossy.result
+            losses = lossy.dropped
         if operations is None:
             tracer.info("[v3_patch_merge] No memory operations generated")
             return _V3ExtractionResult()
@@ -584,6 +644,23 @@ class SessionCompressorV3:
             registry=registry,
             vikingdb=self.vikingdb,
             config=self.streaming_memory_updater_config,
+        )
+        # piqnyx (PLAN-forma, Ш4): laid before `submit` -- a failure here comes before anything
+        # of the memory is written, and the step's repeat starts clean.
+        laid = (
+            await _lay_the_losses_aside(
+                updater,
+                losses,
+                isolation_handler=isolation_handler,
+                attempts=attempts,
+                ctx=ctx,
+                archive_uri=archive_uri,
+                session_id=session_id,
+                messages=messages,
+                extraction_id=extraction_id,
+            )
+            if losses
+            else []
         )
         update_result = await updater.submit(
             MemoryUpdateRequest(
@@ -608,6 +685,11 @@ class SessionCompressorV3:
 
         result = update_result.apply_result
         patch_operations = update_result.operations
+        # piqnyx (PLAN-forma, Ш4): the archive is told of the files laid aside as of anything
+        # written (memory_diff.json, the count), as the merge tells of its own (`_process_batch`).
+        for uri in laid:
+            if uri not in result.written_uris:
+                result.add_written(uri)
 
         memory_diff = None
         if archive_uri and viking_fs and result is not None:
@@ -1132,6 +1214,62 @@ def _contexts_from_update_result(result: Any) -> list[Context]:
     for uri in result.deleted_uris:
         contexts.append(Context(uri=uri, category="memory_delete", context_type="memory"))
     return contexts
+
+
+async def _lay_the_losses_aside(
+    updater: Any,
+    losses: List[DroppedPart],
+    *,
+    isolation_handler: MemoryIsolationHandler,
+    attempts: int,
+    ctx: RequestContext,
+    archive_uri: Optional[str],
+    session_id: Optional[str],
+    messages: List[Message],
+    extraction_id: str,
+) -> list[str]:
+    """piqnyx (PLAN-forma, Ш4): what the parse threw away of the extraction's last answer goes to
+    the folder «unclassified», a file a loss, through the updater (`lay_unclassified`, under the
+    lock its writes of memory take). The place is found by the rule the loop places an item by
+    (`_resolve_operation_target_id`), from the peer the lost item names; a piece that is not an
+    item (another object of the answer, a key, a field) names none. Where the rule finds no
+    place, the loss lies in the user's own memory, and its mark says whom the model named
+    (fork Г). Gives back the address of each file, in the order of the losses."""
+    message_ids = [str(message.id) for message in messages]
+    trace_id = tracer.get_trace_id()
+    items = []
+    for part in losses:
+        named = (
+            part.raw.get("peer_id")
+            if part.kind in (INVALID_ITEM, ITEM_FOREIGN_KEY) and isinstance(part.raw, dict)
+            else None
+        )
+        target = isolation_handler._resolve_operation_target_id(named)
+        peer_id = None if target in (None, _SELF_PEER_ID) else target
+        items.append(
+            unclassified_of_loss(
+                part,
+                way=EXTRACTION,
+                attempts=attempts,
+                memory_root=_memory_root_of_group(ctx, peer_id),
+                archive_uri=archive_uri,
+                session_id=session_id,
+                message_ids=message_ids,
+                extraction_id=extraction_id,
+                trace_id=trace_id,
+                peer_id=peer_id,
+                no_place=NoPlace(named) if target is None else None,
+            )
+        )
+    uris = await updater.lay_unclassified(items, ctx=ctx)
+    logger.warning(
+        "[v3_patch_merge] memory extraction: after %d attempts the parse still left %d part(s) "
+        "of the answer out; laid in unclassified: %s",
+        attempts,
+        len(losses),
+        list(dict.fromkeys(uris)),
+    )
+    return uris
 
 
 def _training_case_from_first_message(

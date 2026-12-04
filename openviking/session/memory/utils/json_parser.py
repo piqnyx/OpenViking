@@ -399,8 +399,30 @@ def _raw_items(raw, items: list) -> list:
     return copy.deepcopy(items)
 
 
+def _carries_no_memory(path: str, field_name, index, raw_item) -> bool:
+    """piqnyx (PLAN-forma, Ш7): a key of an item that only repeats the bookkeeping our code shows
+    the model of every memory -- the file read by the tool (`MemoryFile.to_metadata`) and the
+    field diffs of the merge carry `memory_type` and `version`, the item's schema has neither.
+    Vit 05.12: a key of an item of a list itself (not deeper) -- `memory_type` equal to the name
+    of the list, `version` a whole number as our code writes it (not `true`) -- is not a loss;
+    another value of either is. A key of the item itself has its bare name for a path (deeper
+    keys have `a.b`, `a[0]`), so `raw_item` is the dict that holds it."""
+    if index is None:
+        return False
+    if path == "memory_type":
+        return raw_item.get("memory_type") == field_name
+    if path == "version":
+        version = raw_item.get("version")
+        return isinstance(version, int) and not isinstance(version, bool)
+    return False
+
+
 def _note_item_keys(dropped: list, field_name, index, validated_item, raw_item) -> None:
-    keys = _unknown_keys(validated_item, raw_item)
+    keys = [
+        path
+        for path in _unknown_keys(validated_item, raw_item)
+        if not _carries_no_memory(path, field_name, index, raw_item)
+    ]
     if keys:
         dropped.append(
             DroppedPart(ITEM_FOREIGN_KEY, raw_item, field=field_name, index=index, keys=tuple(keys))

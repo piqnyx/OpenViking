@@ -22,11 +22,21 @@ answer the loop replaced by the next one -- a file read for the model, a patch t
 final one. The loop does not ask again for a loss and raises nothing for it: what `run()` returns
 and the number of requests stay as they were. That seam: the real compressor, loop and updater over
 the stand (`piqnyx_memory_stand`), the loop caught by a wrapper of `ExtractLoop.run`.
+
+Step Ш3 makes what the next steps lay aside with: a loss of the parse becomes a file of the folder
+«unclassified» (the piece as the model sent it, under a mark of what the parse threw away and after
+how many attempts), and the updater lays such files under the lock its writes of memory take. The
+mark of a loss the rule of isolation found no place for (fork Г) says whom the model named. A lossy
+answer is `LossyAnswer`, a mark for the ready repeats, in our words alone; nobody raises it yet. That
+seam: the losses of the real parse, laid by the real updater into the stand's storage and index.
 """
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
+import re
 from types import SimpleNamespace
 from typing import Any, List, Optional
 from unittest.mock import patch
@@ -38,6 +48,7 @@ from piqnyx_memory_stand import (
     MERGE,
     Door,
     MemoryStand,
+    archive,
     assistant,
     entities,
     honest,
@@ -48,14 +59,22 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
 from openviking.session.compressor_v3 import SessionCompressorV3
+from openviking.session.memory import streaming_memory_updater as streaming_module
 from openviking.session.memory.extract_loop import ExtractLoop
 from openviking.session.memory.memory_type_registry import create_default_registry
 from openviking.session.memory.schema_model_generator import SchemaModelGenerator
+from openviking.session.memory.streaming_memory_updater import StreamingMemoryUpdater
 from openviking.session.memory.utils.json_parser import (
     parse_json_with_stability,
     parse_value_with_tolerance,
 )
-from openviking.utils.piqnyx_persistence import UnusableAnswer
+from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
+from openviking.utils.model_retry import retry_async
+from openviking.utils.piqnyx_persistence import (
+    UnusableAnswer,
+    curable,
+    refused_for_its_content,
+)
 from openviking_cli.utils.config.memory_config import MemoryConfig
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
 
@@ -934,3 +953,460 @@ async def test_the_merge_loop_keeps_the_loss_of_its_answer(stands, loops):
     assert merge.unusable_answer_as == "memory merge"
     assert extraction.dropped_of_final_answer == []
     assert brief(merge.dropped_of_final_answer) == LOSS
+
+
+# ---- step Ш3: a loss laid aside, through the updater, under its lock ----
+
+USER_ROOT = "viking://user/default/memories"
+SHAPE_FILE = re.compile(r"^memory_(extraction|merge)_answer_[0-9a-f]{16}\.md$")
+SOURCE = {
+    "archive_uri": archive(1),
+    "session_id": "s1",
+    "message_ids": ["u1", "a1"],
+    "extraction_id": "ex1",
+    "trace_id": "tr1",
+}
+FROM_WHERE = f"Откуда: архив {archive(1)}; сессия s1; сообщения u1…a1 (2)."
+
+
+def answer_shape():
+    """The module of step Ш3, imported where it is used: the tests of Ш1 and Ш2 do not need it."""
+    from openviking.session.memory import piqnyx_answer_shape
+
+    return piqnyx_answer_shape
+
+
+@pytest.fixture
+def laying(monkeypatch, tmp_path):
+    """The stand's storage and the index of the tests of the folder (stage 9), under a real
+    updater with that index, as the compressor gets one."""
+    from test_piqnyx_unclassified import IndexStand
+
+    index = IndexStand()
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door(), vikingdb=index)
+    yield SimpleNamespace(
+        stand=stand,
+        storage=stand.storage,
+        index=index,
+        updater=StreamingMemoryUpdater(vikingdb=index),
+    )
+    OpenVikingConfigSingleton.reset_instance()
+
+
+def the_only_loss(answer: str, model_and_fields=FULL):
+    result, dropped = parse(answer, model_and_fields)
+    assert result[1] is None and len(dropped) == 1, brief(dropped)
+    return dropped[0]
+
+
+async def lay(laying, part, *, way: Optional[str] = None, no_place=None, peer_id=None):
+    shape = answer_shape()
+    item = shape.unclassified_of_loss(
+        part,
+        way=way or shape.EXTRACTION,
+        attempts=4,
+        memory_root=USER_ROOT,
+        peer_id=peer_id,
+        no_place=no_place,
+        **SOURCE,
+    )
+    [uri] = await laying.updater.lay_unclassified([item], ctx=laying.stand.ctx)
+    return uri, MemoryFileUtils.read(laying.storage.files[uri], uri=uri)
+
+
+def as_laid(value) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+FACTS = [{"text": "Вит живёт в Берлине"}]
+NO_PAGE = {"category": "people", "name": "Эва", "content": "помощница"}
+NOTED = dict(ENT2, note="важная деталь")
+NOTED_TWICE = dict(ENT2, note="важная деталь", why="сказал сам")
+DELETE = {"delete_page_id": 4, "replacement_page_id": None}
+
+# kind -> (answer, model, what the parse threw away in the words of the mark, the piece as laid)
+LAID_OF = {
+    "list_extra": (
+        d([{"entities": [ENT]}, {"preferences": [PREF]}]),
+        FULL,
+        "лишний объект списка №2",
+        {"preferences": [PREF]},
+    ),
+    "foreign_key": (
+        d({"entities": [ENT], "facts": FACTS}),
+        FULL,
+        "ключ «facts» вне схемы",
+        {"facts": FACTS},
+    ),
+    "invalid_item": (
+        d({"entities": [ENT, NO_PAGE]}),
+        FULL,
+        "негодный элемент entities[1]",
+        NO_PAGE,
+    ),
+    "invalid_field": (
+        d({"entities": 5, "preferences": [PREF]}),
+        FULL,
+        "негодное поле entities",
+        {"entities": 5},
+    ),
+    "item_foreign_key": (
+        d({"entities": [NOTED]}),
+        FULL,
+        "ключ вне схемы в элементе entities[0]: note",
+        NOTED,
+    ),
+    "item_foreign_keys": (
+        d({"entities": [ENT, NOTED_TWICE]}),
+        FULL,
+        "ключи вне схемы в элементе entities[1]: note, why",
+        NOTED_TWICE,
+    ),
+}
+
+# A loss in `delete_ids` is a record of a delete: no fact in it, kept out of the index.
+DELETE_OF = {
+    "invalid_item": (
+        d({"entities": [ENT], "delete_ids": [{"page": 3}, DELETE]}),
+        FULL,
+        "негодный элемент delete_ids[0]",
+        {"page": 3},
+    ),
+    "item_foreign_key": (
+        d({"entities": [ENT], "delete_ids": [dict(DELETE, reason="дубль")]}),
+        FULL,
+        "ключ вне схемы в элементе delete_ids[0]: reason",
+        dict(DELETE, reason="дубль"),
+    ),
+    "invalid_field": (
+        d({"entities": [ENT], "delete_ids": 5}),
+        FULL,
+        "негодное поле delete_ids",
+        {"delete_ids": 5},
+    ),
+    "foreign_key": (
+        d({"events": [], "delete_ids": [DELETE]}),
+        EVENTS_ONLY,
+        "ключ «delete_ids» вне схемы",
+        {"delete_ids": [DELETE]},
+    ),
+}
+
+
+def the_details(part, **more) -> dict:
+    return {
+        "loss": part.kind,
+        "field": part.field,
+        "index": part.index,
+        "keys": list(part.keys),
+        "error": part.error,
+        "attempts": 4,
+        "extraction_id": "ex1",
+        "trace_id": "tr1",
+        "peer_id": None,
+        **more,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(LAID_OF))
+async def test_every_loss_is_laid_aside_as_it_was_sent_under_its_mark(laying, case):
+    answer, model, words, piece = LAID_OF[case]
+    part = the_only_loss(answer, model)
+    uri, file = await lay(laying, part)
+
+    folder, name = uri.rsplit("/", 1)
+    assert folder == f"{USER_ROOT}/unclassified" and SHAPE_FILE.match(name)
+    assert name.startswith("memory_extraction_answer_")
+    # The body: the mark, an empty line, the piece as the model sent it.
+    assert file.content == (
+        "Неразобранное. Шаг: вытаскивание памяти. Что не удалось: разбор ответа модели "
+        f"выбросил {words}; попыток: 4.\n{FROM_WHERE}\n\n{as_laid(piece)}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert mark["kind"] == "memory_extraction_answer"
+    assert mark["step"] == "вытаскивание памяти"
+    assert mark["why"] == f"разбор ответа модели выбросил {words}; попыток: 4"
+    assert (mark["archive_uri"], mark["session_id"], mark["message_ids"]) == (
+        archive(1),
+        "s1",
+        ["u1", "a1"],
+    )
+    # Where it was going is not known: nothing of it is said.
+    assert mark["intended"] == {"memory_type": None, "uri": None, "action": "write", "fields": {}}
+    assert mark["details"] == the_details(part)
+    # Found by the search by the piece alone.
+    from test_piqnyx_unclassified import _index_texts
+
+    assert _index_texts(laying.index, uri) == (as_laid(piece),) * 3
+
+
+def test_the_piece_of_a_foreign_key_is_laid_in_the_very_words_sent():
+    # Not through the same json.dumps alone: the text a reader sees, written out.
+    part = the_only_loss('{"entities": [], "facts": [{"text": "Вит живёт в Берлине", "n": 1}]}')
+    item = answer_shape().unclassified_of_loss(
+        part, way=answer_shape().EXTRACTION, attempts=4, memory_root=USER_ROOT
+    )
+    assert item.content == (
+        '{\n  "facts": [\n    {\n      "text": "Вит живёт в Берлине",\n      "n": 1\n    }\n  ]\n}'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(DELETE_OF))
+async def test_a_loss_in_the_deletes_is_a_record_out_of_the_index(laying, case):
+    answer, model, words, piece = DELETE_OF[case]
+    part = the_only_loss(answer, model)
+    assert part.field == "delete_ids"
+    uri, file = await lay(laying, part)
+
+    assert file.content == (
+        "Неразобранное. Шаг: вытаскивание памяти. Что не удалось: разбор ответа модели "
+        f"выбросил {words}; попыток: 4.\n{FROM_WHERE}\n\n{as_laid(piece)}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert mark["intended"] == {"memory_type": None, "uri": None, "action": "delete", "fields": {}}
+    assert mark["details"] == the_details(part)
+    assert [key for key in laying.index.records if key[0] == uri] == []
+
+
+@pytest.mark.asyncio
+async def test_a_loss_of_the_merge_is_laid_aside_as_the_merge_s(laying):
+    second = {"entities": [dict(ENT, page_id=101, name="Эва")]}
+    part = the_only_loss(d([{"entities": [ENT]}, second]), MERGE_ENTITIES)
+    shape = answer_shape()
+    uri, file = await lay(laying, part, way=shape.MERGE, peer_id="main")
+
+    assert uri.rsplit("/", 1)[-1].startswith("memory_merge_answer_")
+    assert file.content == (
+        "Неразобранное. Шаг: слияние памяти. Что не удалось: разбор ответа модели выбросил "
+        f"лишний объект списка №2; попыток: 4.\n{FROM_WHERE}\n\n{as_laid(second)}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert (mark["kind"], mark["step"]) == ("memory_merge_answer", "слияние памяти")
+    assert mark["details"] == the_details(part, peer_id="main")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "named, words",
+    [
+        ("bob", "модель указала собеседника «bob»"),
+        (None, "модель собеседника не указала"),
+        ("", "модель собеседника не указала"),
+    ],
+)
+async def test_a_loss_with_no_place_says_whom_the_model_named(laying, named, words):
+    # Fork Г: the rule of isolation found no place; the loss lies in the user's own memory,
+    # and its mark says so.
+    shape = answer_shape()
+    part = the_only_loss(d({"entities": [ENT], "facts": FACTS}))
+    uri, file = await lay(laying, part, no_place=shape.NoPlace(named))
+
+    why = (
+        "разбор ответа модели выбросил ключ «facts» вне схемы; место в памяти не "
+        f"определилось: {words}; попыток: 4"
+    )
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {why}.\n{FROM_WHERE}\n\n"
+        f"{as_laid({'facts': FACTS})}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert mark["why"] == why
+    assert mark["details"] == the_details(part, place="not determined", named_peer=named)
+
+
+def test_a_way_not_known_is_refused():
+    shape = answer_shape()
+    part = the_only_loss(d({"entities": [ENT], "facts": FACTS}))
+    with pytest.raises(KeyError):
+        shape.unclassified_of_loss(part, way="other", attempts=4, memory_root=USER_ROOT)
+    with pytest.raises(KeyError):
+        shape.LossyAnswer("other", None, [part])
+
+
+def test_a_loss_of_a_kind_not_known_is_refused_not_misnamed():
+    # A kind the parse may learn later is not laid under the words of another.
+    from openviking.session.memory.utils.json_parser import DroppedPart
+
+    shape = answer_shape()
+    with pytest.raises(ValueError, match="kind not known"):
+        shape.unclassified_of_loss(
+            DroppedPart("new_kind", {"x": 1}, field="x"),
+            way=shape.EXTRACTION,
+            attempts=4,
+            memory_root=USER_ROOT,
+        )
+
+
+# ---- the lossy answer: a mark for the ready repeats ----
+
+DOOR_WORDS = "timeout 429 500 400 403 413 quota limit moderation forbidden"
+
+
+def test_a_lossy_answer_carries_the_result_and_the_losses_in_our_words_alone():
+    shape = answer_shape()
+    # The model's words that the step would read as the door's trouble, in the losses.
+    result, dropped = parse(d([{"entities": [ENT], DOOR_WORDS: DOOR_WORDS}, {"x": DOOR_WORDS}]))
+    assert sorted(part.kind for part in dropped) == ["foreign_key", "list_extra"]
+    error = shape.LossyAnswer(shape.EXTRACTION, result[0], dropped)
+
+    assert isinstance(error, Exception) and not isinstance(error, UnusableAnswer)
+    assert error.way == shape.EXTRACTION and error.result is result[0]
+    assert error.dropped == dropped and error.dropped is not dropped
+    assert str(error) == (
+        "memory extraction: the model's answer was read, and the parse left parts of it out "
+        "(foreign_key, list_extra)"
+    )
+    assert not re.search(r"\d", str(error))
+    # Never the door's trouble, never a refusal of the content: were it ever to get up to the
+    # step, it would go up as our own error.
+    assert curable(error) is None
+    assert refused_for_its_content(error) is False
+    merge = shape.LossyAnswer(shape.MERGE, result[0], dropped)
+    assert str(merge).startswith("memory merge: the model's answer was read, and the parse")
+
+
+def test_a_copy_of_a_lossy_answer_keeps_what_it_carries():
+    shape = answer_shape()
+    part = the_only_loss(d({"entities": [ENT], "facts": FACTS}))
+    error = shape.LossyAnswer(shape.MERGE, {"entities": [ENT]}, [part])
+    again = copy.copy(error)
+    assert type(again) is shape.LossyAnswer and str(again) == str(error)
+    assert (again.way, again.result, again.dropped) == (error.way, error.result, error.dropped)
+
+
+@pytest.mark.asyncio
+async def test_the_ready_repeats_ask_a_lossy_answer_again_and_the_last_decides():
+    shape = answer_shape()
+    part = the_only_loss(d({"entities": [ENT], "facts": FACTS}))
+    asked: list = []
+
+    async def ask():
+        asked.append(len(asked) + 1)
+        raise shape.LossyAnswer(shape.MERGE, len(asked), [part])
+
+    with pytest.raises(shape.LossyAnswer) as caught:
+        await retry_async(
+            ask,
+            max_retries=3,
+            base_delay=0,
+            max_delay=0,
+            is_retryable=lambda error: isinstance(error, shape.LossyAnswer),
+        )
+    assert asked == [1, 2, 3, 4] and caught.value.result == 4
+
+
+# ---- the lock: what is laid aside goes in one queue with the writes of memory ----
+
+
+def items(*texts: str) -> list:
+    from openviking.session.memory.piqnyx_unclassified import Unclassified
+
+    return [
+        Unclassified(
+            content=text, kind="memory_extraction_answer", step="s", why="w", memory_root=USER_ROOT
+        )
+        for text in texts
+    ]
+
+
+@pytest.mark.asyncio
+async def test_laying_aside_waits_while_the_memory_is_written(laying):
+    updater = laying.updater
+    await updater._apply_lock.acquire()
+    task = asyncio.create_task(updater.lay_unclassified(items("anna"), ctx=laying.stand.ctx))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()
+    assert [key for key in laying.storage.files if "/unclassified/" in key] == []
+    updater._apply_lock.release()
+    [uri] = await task
+    assert _content_after_mark(laying.storage, uri) == "anna"
+
+
+def _content_after_mark(storage, uri: str) -> str:
+    return MemoryFileUtils.read(storage.files[uri], uri=uri).content.split("\n\n", 1)[1]
+
+
+@pytest.mark.asyncio
+async def test_two_layings_at_once_do_not_cross(laying, monkeypatch):
+    # Every call of the storage gives way once, as a real one does on its road: without the
+    # lock, the two layings would both find no folder and make it twice, writes interleaved.
+    storage = laying.storage
+    calls: list = []
+
+    def giving_way(name):
+        real = getattr(storage, name)
+
+        async def call(uri, *args, **kwargs):
+            calls.append((name, uri.rsplit("/", 1)[-1]))
+            await asyncio.sleep(0)
+            return await real(uri, *args, **kwargs)
+
+        return call
+
+    for name in ("exists", "write_context", "write_file"):
+        monkeypatch.setattr(storage, name, giving_way(name))
+    laying.updater.vikingdb = None
+    first, second = await asyncio.gather(
+        laying.updater.lay_unclassified(items("anna"), ctx=laying.stand.ctx),
+        laying.updater.lay_unclassified(items("boris"), ctx=laying.stand.ctx),
+    )
+
+    assert calls == [
+        ("exists", ".abstract.md"),
+        ("write_context", "unclassified"),
+        ("write_file", first[0].rsplit("/", 1)[-1]),
+        ("exists", ".abstract.md"),
+        ("write_file", second[0].rsplit("/", 1)[-1]),
+    ]
+    assert _content_after_mark(storage, first[0]) == "anna"
+    assert _content_after_mark(storage, second[0]) == "boris"
+
+
+@pytest.mark.asyncio
+async def test_the_merge_that_gave_up_lays_its_patches_aside_through_the_updater(
+    stands, monkeypatch
+):
+    # Stage 9's laying aside goes through the same method, so under the same lock: the folder
+    # is written by one road only.
+    real_sleep = asyncio.sleep
+
+    async def no_time(_seconds, *_args, **_kwargs):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_time)
+    through: list = []
+    method = StreamingMemoryUpdater.lay_unclassified
+
+    async def written_down(self, laid, *, ctx):
+        uris = await method(self, laid, ctx=ctx)
+        through.append(uris)
+        return uris
+
+    monkeypatch.setattr(StreamingMemoryUpdater, "lay_unclassified", written_down)
+    locked: list = []
+    put = streaming_module.put_unclassified
+
+    async def under_the_lock(*args, **kwargs):
+        [updater] = streaming_module._streaming_memory_updater_registry.values()
+        locked.append(updater._apply_lock.locked())
+        return await put(*args, **kwargs)
+
+    monkeypatch.setattr(streaming_module, "put_unclassified", under_the_lock)
+    stand = stands(Door(merge=lambda request: GARBAGE))
+    await stand.compressor.extract_long_term_memories(
+        messages=[remember(1, "anna", "bob"), assistant(1)],
+        ctx=stand.ctx,
+        session_id="s1",
+        archive_uri=f"{archive(1)}/manual_extract",
+        allowed_memory_types={"entities"},
+        agent_evolution_enabled=False,
+    )
+    await stand.close()
+
+    laid = sorted(uri for uri in stand.storage.memories() if "/unclassified/" in uri)
+    assert len(laid) == 2
+    assert [sorted(uris) for uris in through] == [laid]
+    assert locked == [True]

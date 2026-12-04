@@ -15,6 +15,13 @@ loop builds them (`extract_loop.py:205-210`: the default schemas, `expected_fiel
 model's fields); the merge's model has one kind, as the merge's provider gives it. The cases
 are those of the probes of the reading step (`~/.cache/openviking-forma/probe1.py`, `probe2.py`,
 `probe4.py`).
+
+The extract loop (step Ш2) gives the parse a list of its own for every answer of the model and keeps
+what was thrown away of the answer it ended with operations on, in `dropped_of_final_answer`. An
+answer the loop replaced by the next one -- a file read for the model, a patch to mend -- is not the
+final one. The loop does not ask again for a loss and raises nothing for it: what `run()` returns
+and the number of requests stay as they were. That seam: the real compressor, loop and updater over
+the stand (`piqnyx_memory_stand`), the loop caught by a wrapper of `ExtractLoop.run`.
 """
 
 from __future__ import annotations
@@ -25,17 +32,32 @@ from typing import Any, List, Optional
 from unittest.mock import patch
 
 import pytest
+from piqnyx_memory_stand import (
+    EXTRACTION,
+    GARBAGE,
+    MERGE,
+    Door,
+    MemoryStand,
+    assistant,
+    entities,
+    honest,
+    remember,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
+from openviking.session.compressor_v3 import SessionCompressorV3
+from openviking.session.memory.extract_loop import ExtractLoop
 from openviking.session.memory.memory_type_registry import create_default_registry
 from openviking.session.memory.schema_model_generator import SchemaModelGenerator
 from openviking.session.memory.utils.json_parser import (
     parse_json_with_stability,
     parse_value_with_tolerance,
 )
+from openviking.utils.piqnyx_persistence import UnusableAnswer
 from openviking_cli.utils.config.memory_config import MemoryConfig
+from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
 
 ENT = {"page_id": 100, "category": "people", "name": "Вит", "content": "любит чай"}
 ENT2 = {"page_id": 101, "category": "people", "name": "Эва", "content": "помощница"}
@@ -660,3 +682,255 @@ def test_deep_value_parse_tells_and_returns_the_same(depth):
         ("invalid_item", "entities", 1, ())
     ]
     assert unnested(dropped[0].raw) == (depth, "x")
+
+
+# ---- the loop keeps what the parse threw away of its final answer (Ш2) ----
+
+ANNA = "viking://user/default/memories/entities/person/anna.md"
+BOB = "viking://user/default/memories/entities/person/bob.md"
+REASONING = "anna was spoken of"
+READ_FOR_THE_MODEL = "Note: The files above were automatically read because"
+MEND_THE_PATCH = "Regenerate the complete operations JSON"
+
+
+def with_a_foreign_key(answer: str) -> str:
+    """The same answer with a key the schema does not keep, at the top."""
+    body = json.loads(answer)
+    body["reasoning"] = REASONING
+    return json.dumps(body)
+
+
+def as_a_list_of_two(answer: str) -> str:
+    """The same answer sent as a list, another object after it."""
+    return json.dumps([json.loads(answer), json.loads(entities("bob"))])
+
+
+LOSS_OF = {
+    "foreign_key": (with_a_foreign_key, [("foreign_key", "reasoning", None, (), REASONING)]),
+    "list_of_two": (as_a_list_of_two, [("list_extra", None, 1, (), json.loads(entities("bob")))]),
+}
+LOSS = LOSS_OF["foreign_key"][1]
+
+
+def lossy(request) -> str:
+    """The honest answer with a loss."""
+    return with_a_foreign_key(honest(request))
+
+
+def patching(request) -> str:
+    """The honest answer, but anna's card patched with words the card does not have."""
+    body = json.loads(honest(request))
+    body["entities"][0]["content"] = {
+        "blocks": [{"search": "words the card does not have", "replace": "new words"}]
+    }
+    return json.dumps(body)
+
+
+def patching_lossy(request) -> str:
+    return with_a_foreign_key(patching(request))
+
+
+def second_extraction(*answers) -> Door:
+    """A door that answers the first extraction honestly and the next ones as given, the last
+    of them for ever after."""
+    asked: list = []
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) == 1:
+            return honest(request)
+        return answers[min(len(asked) - 2, len(answers) - 1)](request)
+
+    return Door(extraction=answer)
+
+
+@pytest.fixture
+def stands(monkeypatch, tmp_path):
+    """Stands of the test's own, each in its own folder with its own config."""
+
+    def make(door: Door, place: str = "stand") -> MemoryStand:
+        where = tmp_path / place
+        where.mkdir()
+        return MemoryStand(monkeypatch, where, door=door)
+
+    yield make
+    OpenVikingConfigSingleton.reset_instance()
+
+
+@pytest.fixture
+def loops(monkeypatch):
+    """Every extract loop run, in the order the runs began, and what each run that returned
+    gave back, dumped as it was returned (the compressor stamps its ids and time into the
+    operations afterwards). The wrapper only writes down: the run is the real one."""
+    seen = SimpleNamespace(runs=[], operations=[])
+    run = ExtractLoop.run
+
+    async def written_down(self):
+        seen.runs.append(self)
+        operations, tools_used = await run(self)
+        seen.operations.append(operations.model_dump())
+        return operations, tools_used
+
+    monkeypatch.setattr(ExtractLoop, "run", written_down)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(LOSS_OF))
+async def test_the_loop_keeps_the_loss_of_its_final_answer(stands, loops, shape):
+    spoil, loss = LOSS_OF[shape]
+    clean = stands(Door(), "clean")
+    await clean.extract([remember(1, "anna"), assistant(1)])
+    await clean.close()
+    spoiled = stands(Door(extraction=lambda request: spoil(honest(request))), "spoiled")
+    await spoiled.extract([remember(1, "anna"), assistant(1)])
+    await spoiled.close()
+
+    # The loop does not ask again for it: one request, the same operations, the same memory.
+    assert [request.kind for request in spoiled.door.requests] == [EXTRACTION]
+    assert spoiled.storage.memories() == clean.storage.memories() == [ANNA]
+    of_clean, of_spoiled = loops.operations
+    assert of_spoiled == of_clean
+    loop_of_clean, loop_of_spoiled = loops.runs
+    assert brief(loop_of_spoiled.dropped_of_final_answer) == loss
+    assert loop_of_clean.dropped_of_final_answer == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss_in", ["replaced", "final"])
+async def test_an_answer_replaced_after_a_file_was_read_for_the_model_is_not_the_final(
+    stands, loops, loss_in
+):
+    answers = (lossy, honest) if loss_in == "replaced" else (honest, lossy)
+    stand = stands(second_extraction(*answers))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    stand.storage.hidden_from_search.add(ANNA)
+    await stand.extract([remember(2, "anna"), assistant(2)], archive_index=2)
+    await stand.close()
+
+    _first, replaced, final = stand.door.requests
+    assert READ_FOR_THE_MODEL not in replaced.text and READ_FOR_THE_MODEL in final.text
+    assert stand.storage.memories() == [ANNA]
+    expected = [] if loss_in == "replaced" else LOSS
+    assert brief(loops.runs[-1].dropped_of_final_answer) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss_in", ["replaced", "final"])
+async def test_an_answer_replaced_to_mend_a_patch_is_not_the_final(stands, loops, loss_in):
+    answers = (patching_lossy, honest) if loss_in == "replaced" else (patching, lossy)
+    stand = stands(second_extraction(*answers))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.extract([remember(2, "anna"), assistant(2)], archive_index=2)
+    await stand.close()
+
+    _first, replaced, final = stand.door.requests
+    assert MEND_THE_PATCH not in replaced.text and MEND_THE_PATCH in final.text
+    assert stand.storage.memories() == [ANNA]
+    expected = [] if loss_in == "replaced" else LOSS
+    assert brief(loops.runs[-1].dropped_of_final_answer) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_cannot_be_read_is_unusable_as_before_and_tells_no_loss(stands, loops):
+    stand = stands(Door(extraction=lambda request: GARBAGE))
+    with pytest.raises(UnusableAnswer):
+        await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    # Three rounds and one more for the format, as before.
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 4
+    assert loops.runs[-1].dropped_of_final_answer == []
+
+
+@pytest.mark.asyncio
+async def test_a_lossy_answer_replaced_by_ones_that_cannot_be_read_leaves_no_loss(stands, loops):
+    # The lossy answer writes to a file the model has not read: the loop reads it and asks
+    # again; every answer after that cannot be read. The final answer is none of them.
+    stand = stands(second_extraction(lossy, lambda request: GARBAGE))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    stand.storage.hidden_from_search.add(ANNA)
+    with pytest.raises(UnusableAnswer):
+        await stand.extract([remember(2, "anna"), assistant(2)], archive_index=2)
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 5
+    assert READ_FOR_THE_MODEL in stand.door.requests[2].text
+    assert loops.runs[-1].dropped_of_final_answer == []
+
+
+@pytest.fixture
+def upstream_loops(monkeypatch):
+    """The extraction's loop made as upstream makes its loops: without `unusable_answer_as`.
+    What each holds before its run is written down."""
+    before_run: list = []
+    make = SessionCompressorV3._get_or_create_react
+
+    def upstreams(self, *args, **kwargs):
+        loop = make(self, *args, **kwargs)
+        loop.unusable_answer_as = None
+        before_run.append(getattr(loop, "dropped_of_final_answer", "no such attribute"))
+        return loop
+
+    monkeypatch.setattr(SessionCompressorV3, "_get_or_create_react", upstreams)
+    return before_run
+
+
+@pytest.mark.asyncio
+async def test_upstreams_loop_keeps_the_loss_and_asks_as_often_as_before(
+    stands, loops, upstream_loops
+):
+    stand = stands(Door(extraction=lossy))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION]
+    assert stand.storage.memories() == [ANNA]
+    assert upstream_loops == [[]]
+    assert brief(loops.runs[-1].dropped_of_final_answer) == LOSS
+
+
+@pytest.mark.asyncio
+async def test_upstreams_loop_takes_an_answer_it_cannot_read_for_none_as_before(
+    stands, loops, upstream_loops
+):
+    stand = stands(Door(extraction=lambda request: GARBAGE))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 4
+    assert stand.storage.memories() == []
+    (operations,) = loops.operations
+    assert operations["upsert_operations"] == [] and len(operations["errors"]) == 1
+    assert upstream_loops == [[]]
+    assert loops.runs[-1].dropped_of_final_answer == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_run_of_the_same_loop_keeps_no_loss_of_the_first(stands, loops):
+    stand = stands(Door(extraction=lossy))
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    (loop,) = loops.runs
+    assert brief(loop.dropped_of_final_answer) == LOSS
+
+    stand.door.extraction = lambda request: GARBAGE
+    with pytest.raises(UnusableAnswer):
+        await loop.run()
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 5
+    assert loop.dropped_of_final_answer == []
+
+
+@pytest.mark.asyncio
+async def test_the_merge_loop_keeps_the_loss_of_its_answer(stands, loops):
+    stand = stands(Door(merge=lossy))
+    await stand.extract([remember(1, "anna", "bob"), assistant(1)])
+    await stand.close()
+
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE]
+    assert stand.storage.memories() == [ANNA, BOB]
+    extraction, merge = loops.runs
+    assert merge.unusable_answer_as == "memory merge"
+    assert extraction.dropped_of_final_answer == []
+    assert brief(merge.dropped_of_final_answer) == LOSS

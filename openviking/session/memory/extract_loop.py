@@ -31,7 +31,7 @@ from openviking.session.memory.utils import (
     parse_json_with_stability,
     pretty_print_messages,
 )
-from openviking.session.memory.utils.json_parser import JsonUtils
+from openviking.session.memory.utils.json_parser import DroppedPart, JsonUtils
 from openviking.storage.viking_fs import VikingFS, get_viking_fs
 from openviking.telemetry import bind_telemetry_stage, tracer
 from openviking.utils.piqnyx_persistence import UnusableAnswer
@@ -132,6 +132,13 @@ class ExtractLoop:
         self._format_retry_count = 0
         self._last_llm_failure_kind: Optional[str] = None
         self._last_llm_failure_content: str = ""
+        # piqnyx (PLAN-forma, Ш2): what the parse threw away of the answer the last run ended
+        # with operations on; empty until a run ends so. An answer the run replaced by the
+        # next one (a file read for the model, a patch to mend) is not that answer. The loop
+        # itself neither asks again for it nor raises: the step over it decides.
+        self.dropped_of_final_answer: List[DroppedPart] = []
+        # What the parse threw away of the last answer `_call_llm` parsed into operations.
+        self._dropped_of_last_answer: List[DroppedPart] = []
 
         # Schema 生成器（在 run() 中初始化）
         self.schema_model_generator = None
@@ -163,6 +170,9 @@ class ExtractLoop:
         # Reset format retry counter for each run
         self._format_retry_count = 0
         patch_repair_count = 0
+        # piqnyx (PLAN-forma, Ш2): no loss of an earlier run stays.
+        self.dropped_of_final_answer = []
+        self._dropped_of_last_answer = []
 
         # 从 provider 获取 schemas（内部自动加载 registry）
         schemas = self.context_provider.get_memory_schemas(self.ctx)
@@ -351,6 +361,8 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         console=True,
                     )
                     continue
+                # piqnyx (PLAN-forma, Ш2): the run ends with this answer's operations.
+                self.dropped_of_final_answer = list(self._dropped_of_last_answer)
                 break
             # If no tool calls either, continue to next iteration (don't break!)
             failure_kind = self._last_llm_failure_kind or "unknown"
@@ -688,6 +700,10 @@ The final output of the model must strictly follow the JSON Schema format shown 
         Returns:
             Tuple of (tool_calls, operations) - one will be None, the other set
         """
+        # piqnyx (PLAN-forma, Ш2): a list of its own for every answer; the parse adds to it
+        # only when the answer parses, so it stays empty on every return without operations.
+        dropped: List[DroppedPart] = []
+        self._dropped_of_last_answer = dropped
         # Call LLM with tools - use tools from strategy
         tools = None
         tool_choice = None
@@ -761,6 +777,7 @@ The final output of the model must strictly follow the JSON Schema format shown 
                     content=content,
                     model_class=self._operations_model,
                     expected_fields=self._expected_fields,
+                    dropped=dropped,
                 )
 
                 if error is not None:

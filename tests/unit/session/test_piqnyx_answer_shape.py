@@ -451,6 +451,153 @@ def test_empty_foreign_key_inside_an_item_is_not_a_loss():
     assert dropped == []
 
 
+# ---- the bookkeeping fields of a memory, inside an item (step Ш7) ----
+#
+# Our code shows the model every memory with two fields of its own bookkeeping, `memory_type` and
+# `version`: the file read by the tool (`MemoryFile.to_metadata`) and the field diffs the merge is
+# given. The schema of an item has neither. Vit 05.12: inside an item of a list, `memory_type` equal
+# to the name of the list the item lies in, and `version` with a number as our code shows it (a whole
+# number, never `true`), carry nothing -- not a loss. Another `memory_type`, a `version` that is not
+# such a number -- a loss, as before. The keys of the item itself only, not deeper. What the parse
+# returns does not change (`parse` checks it on every case).
+
+SERVED = {"memory_type": "entities", "version": 1}
+
+
+@pytest.mark.parametrize("model_and_fields", [FULL, MERGE_ENTITIES])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        SERVED,
+        {"memory_type": "entities", "version": 7},
+        {"memory_type": "entities"},
+        {"version": 2},
+        {"version": 0},
+        {"version": -3},
+    ],
+)
+def test_bookkeeping_of_the_item_s_own_list_is_not_a_loss(model_and_fields, fields):
+    item = dict(ENT2, **fields)
+    result, dropped = parse(d({"entities": [ENT, item]}), model_and_fields)
+    assert kept(result, "entities") == [ENT, ENT2]
+    assert dropped == []
+
+
+@pytest.mark.parametrize("model_and_fields", [FULL, MERGE_ENTITIES])
+@pytest.mark.parametrize("memory_type", ["events", "Entities", "entity", ["entities"], 5, True])
+def test_memory_type_of_another_list_is_a_loss(model_and_fields, memory_type):
+    item = dict(ENT2, memory_type=memory_type, version=1)
+    result, dropped = parse(d({"entities": [item]}), model_and_fields)
+    assert kept(result, "entities") == [ENT2]
+    assert brief(dropped) == [("item_foreign_key", "entities", 0, ("memory_type",), item)]
+
+
+@pytest.mark.parametrize("model_and_fields", [FULL, MERGE_ENTITIES])
+@pytest.mark.parametrize("version", ["2", 2.0, 2.5, True, False, [2], {"n": 2}])
+def test_version_that_is_not_a_whole_number_is_a_loss(model_and_fields, version):
+    item = dict(ENT2, memory_type="entities", version=version)
+    result, dropped = parse(d({"entities": [item]}), model_and_fields)
+    assert kept(result, "entities") == [ENT2]
+    assert brief(dropped) == [("item_foreign_key", "entities", 0, ("version",), item)]
+
+
+@pytest.mark.parametrize("model_and_fields", [FULL, MERGE_ENTITIES])
+def test_bookkeeping_beside_another_foreign_key_leaves_only_it_told(model_and_fields):
+    item = dict(ENT2, memory_type="entities", version=3, note="важная деталь")
+    result, dropped = parse(d({"entities": [item]}), model_and_fields)
+    assert kept(result, "entities") == [ENT2]
+    # The item as sent, whole; the keys -- only the one that carries something.
+    assert brief(dropped) == [("item_foreign_key", "entities", 0, ("note",), item)]
+    other = dict(ENT2, memory_type="events", version="3", note="важная деталь")
+    result, dropped = parse(d({"entities": [other]}), model_and_fields)
+    assert brief(dropped) == [
+        ("item_foreign_key", "entities", 0, ("memory_type", "version", "note"), other)
+    ]
+
+
+def test_bookkeeping_on_the_tolerant_path_goes_by_the_list_too():
+    # Another item fails, so the parse goes the tolerant way: an item at a time in `entities`,
+    # the field whole in `preferences`.
+    item = dict(ENT2, **SERVED)
+    own = dict(PREF, memory_type="preferences", version=2)
+    alien = dict(PREF, page_id=103, memory_type="entities", version=2)
+    result, dropped = parse(d({"entities": [item, "строка"], "preferences": [own, alien]}))
+    assert kept(result, "entities") == [ENT2]
+    assert kept(result, "preferences") == [PREF, dict(PREF, page_id=103)]
+    assert brief(dropped) == [
+        ("invalid_item", "entities", 1, (), "строка"),
+        ("item_foreign_key", "preferences", 1, ("memory_type",), alien),
+    ]
+
+
+def test_bookkeeping_of_a_single_object_sent_for_the_list_is_not_a_loss():
+    # The tolerance makes the lone object a list of one: it is an item of the list.
+    item = dict(ENT2, **SERVED)
+    result, dropped = parse(d({"entities": item}))
+    assert kept(result, "entities") == [ENT2]
+    assert dropped == []
+
+
+def test_bookkeeping_deeper_than_the_item_is_a_loss_as_before():
+    # The item itself carries them too: those are not a loss, the deeper ones are.
+    content = {"blocks": [{"search": "a", "replace": "b", **SERVED}], **SERVED}
+    item = dict(ENT, content=content, **SERVED)
+    result, dropped = parse(d({"entities": [item]}))
+    assert brief(dropped) == [
+        (
+            "item_foreign_key",
+            "entities",
+            0,
+            (
+                "content.blocks[0].memory_type",
+                "content.blocks[0].version",
+                "content.memory_type",
+                "content.version",
+            ),
+            item,
+        )
+    ]
+
+
+def test_bookkeeping_in_links_and_deletes_goes_by_their_own_list():
+    link = {"f": 100, "t": 101, "match_text": None, "memory_type": "links", "version": 1}
+    delete = {"delete_page_id": 4, "replacement_page_id": None, **SERVED}
+    result, dropped = parse(
+        d({"entities": [ENT, ENT2], "links": [link], "delete_ids": [delete]}), WITH_LINKS
+    )
+    assert brief(dropped) == [("item_foreign_key", "delete_ids", 0, ("memory_type",), delete)]
+
+
+def test_bookkeeping_of_a_field_holding_one_object_is_a_loss():
+    # Not an item of a list: there is no list to name. The operations model has no such field.
+    class Entity(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+        page_id: int
+        name: str
+
+    class One(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+        entities: Entity
+
+    item = {"page_id": 1, "name": "Вит", **SERVED}
+    result, dropped = parse(d({"entities": item}), (One, ["entities"]))
+    assert result[1] is None
+    assert brief(dropped) == [
+        ("item_foreign_key", "entities", None, ("memory_type", "version"), item)
+    ]
+
+
+def test_value_parse_without_a_name_takes_memory_type_for_a_loss():
+    annotation = FULL[0].model_fields["entities"].annotation
+    item = dict(ENT2, **SERVED)
+    dropped: list = []
+    parse_value_with_tolerance(json.loads(d([item])), annotation, dropped=dropped)
+    assert brief(dropped) == [("item_foreign_key", None, 0, ("memory_type",), item)]
+    dropped = []
+    parse_value_with_tolerance(json.loads(d([item])), annotation, dropped=dropped, where="entities")
+    assert dropped == []
+
+
 # ---- what loses nothing ----
 
 
@@ -597,6 +744,15 @@ ALL_CASES = [
     "",
     "это не json",
     d(["текст", {"entities": [ENT]}]),
+    d({"entities": [dict(ENT2, memory_type="entities", version=1)]}),
+    d({"entities": [dict(ENT2, memory_type="events", version="1", note="x")]}),
+    d(
+        {
+            "entities": [dict(ENT2, memory_type="entities", version=1), "строка"],
+            "preferences": [dict(PREF, memory_type="entities", version=2.0)],
+        }
+    ),
+    d({"entities": dict(ENT2, memory_type="entities", version=1)}),
 ]
 
 
@@ -1639,6 +1795,53 @@ async def test_a_clean_answer_is_asked_once(sessions, journal):
     assert shape_lines(journal) == []
 
 
+def with_the_bookkeeping(answer: str, memory_type: Any = "entities") -> str:
+    """The same answer, every item carrying the bookkeeping fields our code shows the model of
+    every memory (step Ш7): `memory_type` (as given) and `version`."""
+    body = json.loads(answer)
+    for item in body["entities"]:
+        item["memory_type"] = memory_type
+        item["version"] = 1
+    return json.dumps(body)
+
+
+def served(request) -> str:
+    """The honest answer, its items repeating the bookkeeping of their own list."""
+    return with_the_bookkeeping(honest(request))
+
+
+def served_wrong(request) -> str:
+    """The honest answer, its items naming another kind of memory."""
+    return with_the_bookkeeping(honest(request), "events")
+
+
+@pytest.mark.asyncio
+async def test_an_answer_repeating_the_bookkeeping_of_its_list_is_asked_once(sessions, journal):
+    stand = sessions(Door(extraction=served))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION]
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_naming_another_kind_in_an_item_is_asked_again(sessions, journal):
+    stand = sessions(Door(extraction=by_script(served_wrong)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * 2
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == [attempt_line(1, "item_foreign_key")]
+
+
 @pytest.mark.asyncio
 async def test_an_event_is_written_once_however_often_the_extraction_is_asked(sessions):
     # Events are written at once, in `submit`; the extraction is asked again before it, so the
@@ -2054,6 +2257,43 @@ async def test_a_clean_merge_answer_is_asked_once(sessions, merge_journal):
     assert everything_laid(stand.storage) == []
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
     assert merge_shape_lines(merge_journal) == []
+    assert repeat_lines(merge_journal) == []
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answer_repeating_the_bookkeeping_of_its_list_is_asked_once(
+    sessions, merge_journal
+):
+    # The merge is shown `memory_type` and `version` in the field diffs of the patches.
+    stand = sessions(Door(merge=served))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    shown_to_the_merge = stand.door.of(MERGE)[0].text
+    assert "\n  memory_type:\n" in shown_to_the_merge and "\n  version:\n" in shown_to_the_merge
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (BOB, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert merge_shape_lines(merge_journal) == []
+    assert repeat_lines(merge_journal) == []
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answer_naming_another_kind_in_an_item_is_asked_again(
+    sessions, merge_journal
+):
+    stand = sessions(Door(merge=by_script(served_wrong)))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * 2
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    # Both items, anna's and bob's, name another kind: two losses.
+    assert merge_shape_lines(merge_journal) == [merge_attempt_line(1, "item_foreign_key", count=2)]
     assert repeat_lines(merge_journal) == []
 
 

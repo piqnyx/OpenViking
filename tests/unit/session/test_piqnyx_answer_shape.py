@@ -66,7 +66,10 @@ from openviking.session.memory import streaming_memory_updater as streaming_modu
 from openviking.session.memory.extract_loop import ExtractLoop
 from openviking.session.memory.memory_type_registry import create_default_registry
 from openviking.session.memory.schema_model_generator import SchemaModelGenerator
-from openviking.session.memory.streaming_memory_updater import StreamingMemoryUpdater
+from openviking.session.memory.streaming_memory_updater import (
+    StreamingMemoryUpdater,
+    StreamingMemoryUpdaterConfig,
+)
 from openviking.session.memory.utils.json_parser import (
     parse_json_with_stability,
     parse_value_with_tolerance,
@@ -974,17 +977,19 @@ async def test_a_second_run_of_the_same_loop_keeps_no_loss_of_the_first(stands, 
 
 
 @pytest.mark.asyncio
-async def test_the_merge_loop_keeps_the_loss_of_its_answer(stands, loops):
+async def test_the_merge_loop_keeps_the_loss_of_its_answer(stands, loops, no_waiting):
     stand = stands(Door(merge=lossy))
     await stand.extract([remember(1, "anna", "bob"), assistant(1)])
     await stand.close()
 
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE]
-    assert stand.storage.memories() == [ANNA, BOB]
-    extraction, merge = loops.runs
-    assert merge.unusable_answer_as == "memory merge"
+    # The loop of the merge does not ask again for it: one request a run. The merge is asked
+    # again (step Ш5), a new loop each time; the extraction is not.
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] + [MERGE] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA, BOB]
+    extraction, *merges = loops.runs
+    assert [merge.unusable_answer_as for merge in merges] == ["memory merge"] * ATTEMPTS
     assert extraction.dropped_of_final_answer == []
-    assert brief(merge.dropped_of_final_answer) == LOSS
+    assert [brief(merge.dropped_of_final_answer) for merge in merges] == [LOSS] * ATTEMPTS
 
 
 # ---- step Ш3: a loss laid aside, through the updater, under its lock ----
@@ -1887,3 +1892,320 @@ async def test_each_attempt_starts_with_a_loop_of_its_own(sessions):
     assert third.tools == first.tools
     assert placed(stand.storage) == [ANNA]
     assert everything_laid(stand.storage) == []
+
+
+# ---- step Ш5: the merge asked again for a loss; what its last answer loses is laid aside ----
+
+MERGE_LINE = "[streaming_memory_updater] memory merge of entities"
+# The line `retry_async` writes for a repeat of a merge answer that cannot be used (stage 9).
+REPEAT_LINE = "memory merge of entities failed with retryable error"
+EMPTY_MERGE = (
+    "memory merge: the model's answer laid none of the patches, and they change the memory"
+)
+MERGE_ANSWER_FILE = re.compile(r"^memory_merge_answer_[0-9a-f]{16}\.md$")
+# The file of a patch the merge that gave up laid aside whole (stage 9).
+GIVEN_UP_FILE = re.compile(r"^memory_merge_[0-9a-f]{16}\.md$")
+PEER_VERA = f"{PEER_ROOT}/entities/person/vera.md"
+PEER_GLEB = f"{PEER_ROOT}/entities/person/gleb.md"
+
+
+def merge_attempt_line(
+    number: int, kinds: str = "foreign_key", peer: str = "self", count: int = 1
+) -> tuple:
+    return (
+        "WARNING",
+        f"{MERGE_LINE} (peer={peer}), attempt {number} of {ATTEMPTS}: the parse left {count} "
+        f"part(s) of the model's answer out ({kinds})",
+    )
+
+
+def merge_laid_line(uris: List[str], peer: str = "self", count: int = 1) -> tuple:
+    return (
+        "WARNING",
+        f"{MERGE_LINE} (peer={peer}): after {ATTEMPTS} attempts the parse still left {count} "
+        f"part(s) of the answer out; laid in unclassified: {uris}",
+    )
+
+
+@pytest.fixture
+def merge_journal(monkeypatch):
+    """The warnings the updater writes to its log, as written (wrapped as `journal` is)."""
+    lines: list = []
+    real = streaming_module.logger
+
+    class Written:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def warning(self, message, *args, **kwargs):
+            lines.append(("WARNING", message % args))
+            return real.warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(streaming_module, "logger", Written())
+    return lines
+
+
+def merge_shape_lines(journal: list) -> list:
+    return [line for line in journal if line[1].startswith(MERGE_LINE) and "the parse" in line[1]]
+
+
+def repeat_lines(journal: list) -> list:
+    """The repeat lines of `retry_async`, without the pause (it is drawn at random)."""
+    return [
+        line[1].rsplit("; retrying in ", 1)[0]
+        for line in journal
+        if line[1].startswith(REPEAT_LINE)
+    ]
+
+
+def merge_lossy_as_a_list(request) -> str:
+    return as_a_list_of_two(honest(request))
+
+
+# kind -> (the merge's answer, what the parse threw away in the words of the mark, the piece)
+MERGE_LOSS_OF = {
+    "foreign_key": (lossy, "ключ «reasoning» вне схемы", {"reasoning": REASONING}),
+    "list_extra": (merge_lossy_as_a_list, "лишний объект списка №2", json.loads(entities("bob"))),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", list(MERGE_LOSS_OF))
+async def test_a_merge_answer_that_always_loses_is_asked_four_times_and_the_loss_is_laid_aside(
+    sessions, merge_journal, monkeypatch, kind
+):
+    answer, what, piece = MERGE_LOSS_OF[kind]
+    # The merge's answer comes in the batch's own trace: the loss names that one.
+    monkeypatch.setattr(streaming_module, "get_trace_id", lambda: "trace-of-the-batch")
+    stand = sessions(Door(merge=answer))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    # One extraction, never repeated; the merge alone is asked again, its last answer decides:
+    # what it read goes to the memory, what it lost to the folder «unclassified».
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA, BOB]
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert everything_laid(stand.storage) == [uri]
+    # The loss of an answer, not a patch of a merge that gave up.
+    assert MERGE_ANSWER_FILE.match(uri.rsplit("/", 1)[-1])
+    why = f"разбор ответа модели выбросил {what}; попыток: 4"
+    assert file.content == (
+        f"Неразобранное. Шаг: слияние памяти. Что не удалось: {why}.\n{FROM_WHERE}\n\n"
+        f"{as_laid(piece)}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert (mark["kind"], mark["step"], mark["why"]) == (
+        "memory_merge_answer",
+        "слияние памяти",
+        why,
+    )
+    assert (mark["archive_uri"], mark["session_id"], mark["message_ids"]) == (
+        archive(1),
+        "s1",
+        ["u1", "a1"],
+    )
+    assert mark["intended"] == {"memory_type": None, "uri": None, "action": "write", "fields": {}}
+    details = mark["details"]
+    assert (details["loss"], details["attempts"], details["peer_id"]) == (kind, ATTEMPTS, None)
+    assert EXTRACTION_ID.match(details["extraction_id"])
+    assert details["trace_id"] == "trace-of-the-batch"
+    # The archive is told of the file as of anything written.
+    assert diff_adds(stand.storage, archive(1)) == [
+        (ANNA, "entities"),
+        (BOB, "entities"),
+        (uri, "unclassified"),
+    ]
+    assert done_ids(stand) == ["a1", "u1"]
+    assert refused(stand) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    # A line an attempt and one after the laying; not a second line for the same attempt.
+    assert merge_shape_lines(merge_journal) == [
+        merge_attempt_line(n, kind) for n in range(1, ATTEMPTS + 1)
+    ] + [merge_laid_line([uri])]
+    assert repeat_lines(merge_journal) == []
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answer_that_loses_once_is_asked_again_and_nothing_is_laid_aside(
+    sessions, merge_journal
+):
+    stand = sessions(Door(merge=by_script(lossy)))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * 2
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (BOB, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert merge_shape_lines(merge_journal) == [merge_attempt_line(1)]
+    assert repeat_lines(merge_journal) == []
+
+
+@pytest.mark.asyncio
+async def test_a_clean_merge_answer_is_asked_once(sessions, merge_journal):
+    stand = sessions(Door())
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert merge_shape_lines(merge_journal) == []
+    assert repeat_lines(merge_journal) == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_merge_answer_with_a_loss_goes_the_way_of_stage_9(sessions, merge_journal):
+    # An answer that lays none of the patches that change the memory cannot be used, a loss in
+    # it or not: the patches are laid aside whole after the repeats (stage 9), the loss is not.
+    empty_with_a_loss = json.dumps({"entities": [], "delete_ids": [], "reasoning": REASONING})
+    stand = sessions(Door(merge=lambda request: empty_with_a_loss))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * ATTEMPTS
+    assert placed(stand.storage) == []
+    laid = laid_in(stand.storage)
+    assert all(GIVEN_UP_FILE.match(uri.rsplit("/", 1)[-1]) for uri in laid), list(laid)
+    assert sorted(
+        file.extra_fields["unclassified"]["intended"]["uri"] for file in laid.values()
+    ) == [
+        ANNA,
+        BOB,
+    ]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert merge_shape_lines(merge_journal) == []
+    # The repeats of an answer that cannot be used are written down as they always were.
+    assert repeat_lines(merge_journal) == [
+        f"{REPEAT_LINE} (retry {n}/3): {EMPTY_MERGE}" for n in range(1, ATTEMPTS)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_every_commit_of_a_batch_is_told_of_the_loss_of_its_merge(
+    stands, no_waiting, merge_journal
+):
+    stand = stands(Door(merge=lossy))
+    stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+        max_wait_seconds=0.3, timer_check_interval_seconds=0.01
+    )
+    outcomes = await asyncio.gather(
+        stand.extract([remember(1, "anna"), assistant(1)], archive_index=1, session_id="s1"),
+        stand.extract([remember(2, "bob"), assistant(2)], archive_index=2, session_id="s2"),
+        return_exceptions=True,
+    )
+    await stand.close()
+
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    # Both commits' patches in one batch, one group, one merge asked four times.
+    assert kinds(stand).count(EXTRACTION) == 2
+    merges = stand.door.of(MERGE)
+    assert len(merges) == ATTEMPTS and sorted(merges[0].names) == ["anna", "bob"]
+    assert placed(stand.storage) == [ANNA, BOB]
+    [(uri, file)] = laid_in(stand.storage).items()
+    # The answer of the merge speaks for both commits: the messages of both, and no archive or
+    # session of one of them.
+    mark = file.extra_fields["unclassified"]
+    assert (mark["archive_uri"], mark["session_id"]) == (None, None)
+    assert sorted(mark["message_ids"]) == ["a1", "a2", "u1", "u2"]
+    assert mark["details"]["extraction_id"] is None
+    assert file.content.split("\n")[1].startswith("Откуда: сообщения ")
+    # Each commit is told of the file, as of anything written.
+    for index, outcome in ((1, outcomes[0]), (2, outcomes[1])):
+        assert [
+            add for add in diff_adds(stand.storage, archive(index)) if add[1] == "unclassified"
+        ] == [(uri, "unclassified")]
+        assert uri in [context.uri for context in outcome]
+    assert merge_shape_lines(merge_journal)[-1] == merge_laid_line([uri])
+
+
+def _self_and_peer(request) -> str:
+    """Two entities of the user's own memory and two of the memory about the peer `main`."""
+    answer = json.loads(entities("anna", "bob", "vera", "gleb"))
+    for item in answer["entities"][2:]:
+        item["peer_id"] = "main"
+    return json.dumps(answer)
+
+
+@pytest.mark.asyncio
+async def test_the_loss_of_a_peer_s_merge_lies_in_the_peer_s_memory(
+    stands, no_waiting, merge_journal
+):
+    stand = stands(Door(extraction=_self_and_peer, merge=lossy))
+    outcome = await stand.compressor.extract_long_term_memories(
+        messages=[remember(1, "anna", "bob", "vera", "gleb"), assistant(1)],
+        ctx=stand.ctx,
+        session_id="s1",
+        strict_extract_errors=True,
+        archive_uri=archive(1),
+        allowed_memory_types={"entities"},
+        agent_evolution_enabled=False,
+        allowed_peer_ids={"main"},
+    )
+    await stand.close()
+
+    # Two groups, the user's and the peer's, each asked again on its own.
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * (2 * ATTEMPTS)
+    assert sorted(placed(stand.storage)) == sorted([ANNA, BOB, PEER_GLEB, PEER_VERA])
+    [(mine, my_file)] = laid_in(stand.storage, USER_ROOT).items()
+    [(peers, peers_file)] = laid_in(stand.storage, PEER_ROOT).items()
+    assert my_file.extra_fields["unclassified"]["details"]["peer_id"] is None
+    assert peers_file.extra_fields["unclassified"]["details"]["peer_id"] == "main"
+    assert my_file.content.split("\n\n", 1)[1] == as_laid({"reasoning": REASONING})
+    assert peers_file.content.split("\n\n", 1)[1] == as_laid({"reasoning": REASONING})
+    assert {mine, peers} <= {context.uri for context in outcome}
+    adds = diff_adds(stand.storage, archive(1))
+    assert (mine, "unclassified") in adds and (peers, "unclassified") in adds
+    assert sorted(
+        line for line in merge_shape_lines(merge_journal) if "laid in" in line[1]
+    ) == sorted([merge_laid_line([mine]), merge_laid_line([peers], peer="main")])
+
+
+@pytest.mark.asyncio
+async def test_a_merge_loop_that_holds_no_list_of_losses_is_taken_for_losing_nothing(
+    stands, monkeypatch
+):
+    # A wrapper of the loop's run (a test's) reaches the merge's loop too, and may leave
+    # something else under that name (a Mock, say): no loss.
+    run = ExtractLoop.run
+
+    async def holding_no_list(self):
+        returned = await run(self)
+        self.dropped_of_final_answer = Mock()
+        return returned
+
+    monkeypatch.setattr(ExtractLoop, "run", holding_no_list)
+    stand = stands(Door())
+    await stand.extract([remember(1, "anna", "bob"), assistant(1)])
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+
+
+@pytest.mark.asyncio
+async def test_two_equal_losses_of_a_merge_make_one_file_told_once(sessions, merge_journal):
+    # Two objects after the merge's answer, equal: one file (its name goes by what it holds), and
+    # the archive and the log are told of it once.
+    extra = {"facts": "bob is anna's brother"}
+    stand = sessions(
+        Door(merge=lambda request: json.dumps([json.loads(honest(request)), extra, extra]))
+    )
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [MERGE] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA, BOB]
+    [uri] = everything_laid(stand.storage)
+    assert diff_adds(stand.storage, archive(1)) == [
+        (ANNA, "entities"),
+        (BOB, "entities"),
+        (uri, "unclassified"),
+    ]
+    assert merge_shape_lines(merge_journal) == [
+        merge_attempt_line(n, "list_extra", count=2) for n in range(1, ATTEMPTS + 1)
+    ] + [merge_laid_line([uri], count=2)]

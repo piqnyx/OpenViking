@@ -557,3 +557,106 @@ ALL_CASES = [
 @pytest.mark.parametrize("content", ALL_CASES)
 def test_the_list_changes_nothing_of_the_return(content, model_and_fields):
     parse(content, model_and_fields)
+
+
+# ---- a piece nested deep: the list changes nothing there either (Ш1, fixed 04.12) ----
+#
+# The check whether a piece carries nothing and the copy of the piece as sent went down by
+# recursion, two frames a level: given the list, the parse raised RecursionError from some 494-496
+# levels on (recursion limit 1000), where without the list the same answer parsed. The depths here
+# are above that and as deep as the parse without a list was seen to go (the probes of step Ш2,
+# `~/.cache/openviking-forma/sh2/probe_depth.py`). The pieces are built and read without recursion:
+# `json.dumps`, `==` and `repr` of such a piece would go down by recursion themselves.
+
+DEPTHS = [600, 900]
+
+
+def nested(depth: int, leaf: str = '"x"') -> str:
+    """A piece of JSON: `depth` lists, one in another, with `leaf` at the bottom."""
+    return "[" * depth + leaf + "]" * depth
+
+
+def unnested(value) -> tuple:
+    """How many lists of one, one in another, a piece is, and what lies at the bottom."""
+    depth = 0
+    while isinstance(value, list) and len(value) == 1:
+        value = value[0]
+        depth += 1
+    return depth, value
+
+
+def deep_value(depth: int, leaf: Any = "x"):
+    value = leaf
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_foreign_key_is_told(depth):
+    result, dropped = parse('{"entities": [' + d(ENT) + '], "facts": ' + nested(depth) + "}")
+    assert kept(result, "entities") == [ENT]
+    assert [(p.kind, p.field, p.index, p.keys) for p in dropped] == [
+        ("foreign_key", "facts", None, ())
+    ]
+    assert unnested(dropped[0].raw) == (depth, "x")
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_second_object_is_told(depth):
+    result, dropped = parse("[" + d({"entities": [ENT]}) + ", " + nested(depth) + "]")
+    assert kept(result, "entities") == [ENT]
+    assert [(p.kind, p.field, p.index, p.keys) for p in dropped] == [("list_extra", None, 1, ())]
+    assert unnested(dropped[0].raw) == (depth, "x")
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_key_inside_an_item_is_told(depth):
+    item = d(ENT2)[:-1] + ', "note": ' + nested(depth) + "}"
+    result, dropped = parse('{"entities": [' + item + "]}")
+    assert kept(result, "entities") == [ENT2]
+    assert [(p.kind, p.field, p.index, p.keys) for p in dropped] == [
+        ("item_foreign_key", "entities", 0, ("note",))
+    ]
+    raw = dropped[0].raw
+    assert {key: raw[key] for key in ENT2} == ENT2
+    assert unnested(raw["note"]) == (depth, "x")
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_invalid_item_is_told(depth):
+    result, dropped = parse('{"entities": [' + d(ENT) + ", " + nested(depth) + "]}")
+    assert kept(result, "entities") == [ENT]
+    assert [(p.kind, p.field, p.index, p.keys) for p in dropped] == [
+        ("invalid_item", "entities", 1, ())
+    ]
+    assert unnested(dropped[0].raw) == (depth, "x")
+    errors_are_pydantics(dropped)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_empty_pieces_are_not_a_loss(depth):
+    item = d(ENT2)[:-1] + ', "note": ' + nested(depth, "") + "}"
+    content = (
+        '{"entities": [' + item + "], "
+        '"facts": ' + nested(depth, '"  "') + ", "
+        '"more": ' + nested(depth, "{}") + "}"
+    )
+    result, dropped = parse(content)
+    assert kept(result, "entities") == [ENT2]
+    assert dropped == []
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_value_parse_tells_and_returns_the_same(depth):
+    annotation = FULL[0].model_fields["entities"].annotation
+    dropped: list = []
+    told = parse_value_with_tolerance(
+        [dict(ENT), deep_value(depth)], annotation, dropped=dropped, where="entities"
+    )
+    silent = parse_value_with_tolerance([dict(ENT), deep_value(depth)], annotation)
+    assert [i.model_dump(mode="json") for i in told] == [i.model_dump(mode="json") for i in silent]
+    assert [(p.kind, p.field, p.index, p.keys) for p in dropped] == [
+        ("invalid_item", "entities", 1, ())
+    ]
+    assert unnested(dropped[0].raw) == (depth, "x")

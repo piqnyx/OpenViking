@@ -50,12 +50,18 @@ from openviking.session.memory.patch_merge_context_provider import (
     PatchMergeContextProvider,
     PatchMergePatch,
 )
+from openviking.session.memory.piqnyx_answer_shape import (
+    MERGE,
+    LossyAnswer,
+    unclassified_of_loss,
+)
 from openviking.session.memory.piqnyx_unclassified import (
     Unclassified,
     memory_root_of,
     put_unclassified,
 )
 from openviking.session.memory.session_extract_context_provider import SessionExtractContextProvider
+from openviking.session.memory.utils.json_parser import DroppedPart
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils, next_memory_version
 from openviking.session.memory.utils.streaming_batcher import (
     StreamingBatcher,
@@ -143,6 +149,21 @@ class MergeGivenUp:
     operations: list[ResolvedOperation]
     delete_files: list[MemoryFile]
     error: BaseException
+    attempts: int
+
+
+@dataclass(slots=True)
+class MergeLostParts:
+    """piqnyx (PLAN-forma, Ш5): a group whose merge answer the parse still read with losses after
+    the main run and the step's quick repeats. What the last answer held went into the merge as
+    a good answer; what the parse threw away of it (`dropped`) goes to the folder
+    «unclassified». The group's patches tell whose answer it was."""
+
+    peer_id: str | None
+    memory_type: str
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
+    dropped: list[DroppedPart]
     attempts: int
 
 
@@ -434,7 +455,10 @@ class StreamingMemoryUpdater:
             console=self.config.trace_console,
         )
         given_up: list[MergeGivenUp] = []
-        merged_operations = await self._merge_requests(requests, given_up=given_up)
+        shape_losses: list[MergeLostParts] = []
+        merged_operations = await self._merge_requests(
+            requests, given_up=given_up, shape_losses=shape_losses
+        )
         first_request = requests[0]
         apply_result = await self._apply_operations(
             operations=merged_operations,
@@ -445,6 +469,9 @@ class StreamingMemoryUpdater:
         # each submitter is told of its own files as of anything written (memory_diff.json of
         # its archive, the count of what was extracted).
         laid_aside = await self._lay_aside(given_up, requests) if given_up else []
+        # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
+        if shape_losses:
+            laid_aside += await self._lay_the_losses_aside(shape_losses, requests)
         for entry in laid_aside:
             if entry["uri"] not in apply_result.written_uris:
                 apply_result.add_written(entry["uri"])
@@ -606,10 +633,82 @@ class StreamingMemoryUpdater:
         )
         return entries
 
+    async def _lay_the_losses_aside(
+        self,
+        shape_losses: list[MergeLostParts],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-forma, Ш5): what the parse threw away of a merge's last answer goes to the
+        folder «unclassified» of the group's memory, a file a loss (`unclassified_of_loss`). An
+        answer of the merge speaks for its whole group: its source is every request whose
+        patches were in the group (none found -- every request of the batch); the mark names
+        their messages together, and an archive, a session, an extraction only when all of them
+        share it. Each of these requests is told of each file, as of its own patches laid aside.
+        Gives back, for every file and request, the file's address and the request's source."""
+        ctx = requests[0].ctx
+        # The merge's answer came in the batch's own trace (`StreamingBatcher.flush`).
+        trace_id = get_trace_id() or None
+        entries: list[dict[str, Any]] = []
+        for group in shape_losses:
+            sources: list[MemoryUpdateRequest] = []
+            for patch in [*group.operations, *group.delete_files]:
+                request = _request_of_patch(patch, requests)
+                if request is not None and not any(request is known for known in sources):
+                    sources.append(request)
+            sources = sources or list(requests)
+            scopes = [_memory_submitter_scope_from_request(request) for request in sources]
+
+            def shared(name: str, scopes=scopes) -> str | None:
+                values = {getattr(scope, name) for scope in scopes}
+                return values.pop() if len(values) == 1 else None
+
+            message_ids = list(
+                dict.fromkeys(
+                    str(message.id) for request in sources for message in request.messages or []
+                )
+            )
+            items = [
+                unclassified_of_loss(
+                    part,
+                    way=MERGE,
+                    attempts=group.attempts,
+                    memory_root=_memory_root_of_group(ctx, group.peer_id),
+                    archive_uri=shared("archive_uri"),
+                    session_id=shared("session_id"),
+                    message_ids=message_ids,
+                    extraction_id=shared("extraction_id"),
+                    trace_id=trace_id,
+                    peer_id=group.peer_id,
+                )
+                for part in group.dropped
+            ]
+            uris = list(dict.fromkeys(await self.lay_unclassified(items, ctx=ctx)))
+            for uri in uris:
+                for scope in scopes:
+                    entries.append(
+                        {
+                            "extraction_id": scope.extraction_id,
+                            "archive_uri": scope.archive_uri,
+                            "session_id": scope.session_id,
+                            "uri": uri,
+                        }
+                    )
+            logger.warning(
+                "[streaming_memory_updater] memory merge of %s (%s): after %d attempts the parse "
+                "still left %d part(s) of the answer out; laid in unclassified: %s",
+                group.memory_type,
+                f"peer={group.peer_id}" if group.peer_id else "peer=self",
+                group.attempts,
+                len(group.dropped),
+                uris,
+            )
+        return entries
+
     async def _merge_requests(
         self,
         requests: list[MemoryUpdateRequest],
         given_up: list[MergeGivenUp] | None = None,
+        shape_losses: list[MergeLostParts] | None = None,
     ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
@@ -633,6 +732,7 @@ class StreamingMemoryUpdater:
             strict_extract_errors=any(request.strict_extract_errors for request in requests),
             trace_console=self.config.trace_console,
             given_up=given_up,
+            shape_losses=shape_losses,
         )
 
 
@@ -732,6 +832,7 @@ async def merge_memory_operations(
     strict_extract_errors: bool = False,
     trace_console: bool = False,
     given_up: list[MergeGivenUp] | None = None,
+    shape_losses: list[MergeLostParts] | None = None,
 ) -> ResolvedOperations:
     """Merge resolved memory operations by memory type/URI using patch context.
 
@@ -739,6 +840,11 @@ async def merge_memory_operations(
     alone (`_merge_asking_again`). If it still cannot be used and the caller gave `given_up`,
     the group goes there and none of it into the result: the caller lays its patches aside.
     Without `given_up` such a group goes upstream's way, as any failed merge.
+
+    piqnyx (PLAN-forma, Ш5): so is a group whose merge answer the parse read with losses. If
+    the last attempt still lost parts of it, what it read goes into the result as a good
+    answer, and the group with what was lost goes to `shape_losses`: the caller lays the
+    losses aside. Without `shape_losses` the losses are not kept, as before.
     """
 
     if operations.has_errors():
@@ -810,6 +916,12 @@ async def merge_memory_operations(
         all_group_keys, all_group_keys, merge_results, strict=True
     ):
         ops_list = upsert_groups.get(group_key, [])
+        lost: list[DroppedPart] = []
+        if isinstance(merge_result, LossyAnswer):
+            # piqnyx (PLAN-forma, Ш5): the last attempt was read with losses (the earlier ones
+            # are not kept: the last decides). What it read is merged as a good answer.
+            lost = merge_result.dropped
+            merge_result = merge_result.result
         if not isinstance(merge_result, Exception):
             merged = merge_result
             enforce_merge_group_peer_id(
@@ -829,6 +941,19 @@ async def merge_memory_operations(
                 merged_links,
                 list(getattr(merged, "resolved_links", []) or []),
             )
+            if lost and shape_losses is not None:
+                # piqnyx (PLAN-forma, Ш5): the caller lays what was lost aside; the group's
+                # patches tell whose answer it was.
+                shape_losses.append(
+                    MergeLostParts(
+                        peer_id=peer_id,
+                        memory_type=memory_type,
+                        operations=list(ops_list),
+                        delete_files=list(delete_groups.get(group_key, [])),
+                        dropped=list(lost),
+                        attempts=_the_steps_quick_repeats()[0] + 1,
+                    )
+                )
             continue
 
         peer_label = f"peer={peer_id}" if peer_id else "peer=self"
@@ -1117,23 +1242,68 @@ async def merge_one_memory_type_operations(
                 "memory merge: the model's answer laid none of the patches, "
                 "and they change the memory"
             )
+    # piqnyx (PLAN-forma, Ш5): an answer the parse read with losses is asked again -- after the
+    # check above, which comes first: an answer that lays none of the patches that change the
+    # memory cannot be used, losses or not. A wrapper of the loop's run (a test's) may leave
+    # something else under that name: no loss then.
+    dropped = getattr(orchestrator, "dropped_of_final_answer", None)
+    if isinstance(dropped, list) and dropped:
+        raise LossyAnswer(MERGE, merged, dropped)
     return merged
+
+
+class _RepeatLines:
+    """The log `retry_async` writes the repeats of a merge to: its line for an answer that
+    cannot be used, as it always was. An attempt read with losses has a line of its own
+    (`_merge_asking_again`) and is not told of twice."""
+
+    @staticmethod
+    def warning(message: str, *args: Any) -> None:
+        if not any(isinstance(arg, LossyAnswer) for arg in args):
+            logger.warning(message, *args)
 
 
 async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     """piqnyx (PLAN-neraz): a merge whose answer cannot be used is asked again, the merge
     alone, the way the session's step asks its extraction again: the main run and the step's
     quick repeats, by the step's own numbers. Only such an answer is asked again here; the
-    door's, the storage's and our own errors go up at once, as they always went."""
+    door's, the storage's and our own errors go up at once, as they always went.
+
+    piqnyx (PLAN-forma, Ш5): so is one the parse read with losses (`LossyAnswer`), a line of
+    the log an attempt. The last attempt decides; if it still lost parts of its answer, the
+    error goes up to `merge_memory_operations`, which takes what was read."""
     retries, base_delay, max_delay = _the_steps_quick_repeats()
+    attempts = retries + 1
+    attempt = 0
+    memory_type = kwargs.get("memory_type")
+    peer_id = kwargs.get("peer_id")
+
+    async def one_attempt() -> ResolvedOperations:
+        nonlocal attempt
+        attempt += 1
+        try:
+            return await merge_one_memory_type_operations(**kwargs)
+        except LossyAnswer as lossy:
+            logger.warning(
+                "[streaming_memory_updater] memory merge of %s (%s), attempt %d of %d: the parse "
+                "left %d part(s) of the model's answer out (%s)",
+                memory_type,
+                f"peer={peer_id}" if peer_id else "peer=self",
+                attempt,
+                attempts,
+                len(lossy.dropped),
+                ", ".join(sorted({part.kind for part in lossy.dropped})),
+            )
+            raise
+
     return await retry_async(
-        lambda: merge_one_memory_type_operations(**kwargs),
+        one_attempt,
         max_retries=retries,
         base_delay=base_delay,
         max_delay=max_delay,
-        is_retryable=lambda error: isinstance(error, UnusableAnswer),
-        logger=logger,
-        operation_name=f"memory merge of {kwargs.get('memory_type')}",
+        is_retryable=lambda error: isinstance(error, (UnusableAnswer, LossyAnswer)),
+        logger=_RepeatLines(),
+        operation_name=f"memory merge of {memory_type}",
     )
 
 

@@ -305,16 +305,51 @@ class DroppedPart:
 
 
 def _carries_nothing(value) -> bool:
-    """None, an empty or blank string, an empty list or object, and what is made only of such."""
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return not value.strip()
-    if isinstance(value, (list, tuple)):
-        return all(_carries_nothing(item) for item in value)
-    if isinstance(value, dict):
-        return all(_carries_nothing(item) for item in value.values())
-    return False
+    """None, an empty or blank string, an empty list or object, and what is made only of such.
+
+    Walked without recursion, as `_copy_sent`: a piece nested some five hundred levels deep
+    would exhaust the recursion and fail a parse that goes through without the list."""
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        if value is None:
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                return False
+            continue
+        if isinstance(value, (list, tuple)):
+            pending.extend(value)
+            continue
+        if isinstance(value, dict):
+            pending.extend(value.values())
+            continue
+        return False
+    return True
+
+
+def _copy_sent(value):
+    """A copy of a piece of the answer as parsed, as deep as `copy.deepcopy` makes it, but with
+    no recursion through its dicts and lists: a piece nested some five hundred levels deep would
+    exhaust it (two frames a level) and fail a parse that goes through without the list. What is
+    not a plain dict or list is copied by `copy.deepcopy`, as before."""
+    if type(value) not in (dict, list):
+        return copy.deepcopy(value)
+    copied = {} if type(value) is dict else []
+    pending = [(value, copied)]
+    while pending:
+        source, target = pending.pop()
+        for key, item in source.items() if type(source) is dict else enumerate(source):
+            if type(item) in (dict, list):
+                child = {} if type(item) is dict else []
+                pending.append((item, child))
+            else:
+                child = copy.deepcopy(item)
+            if type(target) is dict:
+                target[key] = child
+            else:
+                target.append(child)
+    return copied
 
 
 def _keys_of(model) -> Tuple[Dict[str, str], bool]:
@@ -393,7 +428,7 @@ def _note_foreign_keys(dropped: list, data: dict, model_class, expected_fields) 
         filtered_out = bool(expected_fields) and key not in expected_fields
         not_kept = not keeps_any and key not in names
         if (filtered_out or not_kept) and not _carries_nothing(value):
-            dropped.append(DroppedPart(FOREIGN_KEY, copy.deepcopy(value), field=key))
+            dropped.append(DroppedPart(FOREIGN_KEY, _copy_sent(value), field=key))
 
 
 def parse_value_with_tolerance(
@@ -422,7 +457,7 @@ def parse_value_with_tolerance(
         Exception: If parsing fails even after tolerance attempts
     """
     if dropped is not None and raw is _AS_GIVEN:
-        raw = copy.deepcopy(value)
+        raw = _copy_sent(value)
 
     # Handle None string from json_repair
     if annotation is str or annotation is Optional[str]:
@@ -595,7 +630,7 @@ def _parse_json_with_stability(
         if found is not None:
             for index, extra in enumerate(parsed_data[1:], start=1):
                 if not _carries_nothing(extra):
-                    found.append(DroppedPart(LIST_EXTRA, copy.deepcopy(extra), index=index))
+                    found.append(DroppedPart(LIST_EXTRA, _copy_sent(extra), index=index))
         parsed_data = parsed_data[0]
         tracer.info("Extracted first item from list response")
     elif (
@@ -629,7 +664,7 @@ def _parse_json_with_stability(
         return parsed_data, None
 
     # piqnyx (PLAN-forma, Ш1): the answer as sent; the validation below rewrites it in place.
-    sent = copy.deepcopy(parsed_data) if found is not None else None
+    sent = _copy_sent(parsed_data) if found is not None else None
 
     # Layer 4 & 5: Validate with model
     try:

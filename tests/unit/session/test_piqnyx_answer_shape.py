@@ -39,7 +39,7 @@ import json
 import re
 from types import SimpleNamespace
 from typing import Any, List, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from piqnyx_memory_stand import (
@@ -48,6 +48,7 @@ from piqnyx_memory_stand import (
     MERGE,
     Door,
     MemoryStand,
+    SessionStand,
     archive,
     assistant,
     entities,
@@ -58,6 +59,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
+from openviking.message import Message, TextPart
+from openviking.service.task_tracker import TaskStatus
 from openviking.session.compressor_v3 import SessionCompressorV3
 from openviking.session.memory import streaming_memory_updater as streaming_module
 from openviking.session.memory.extract_loop import ExtractLoop
@@ -710,6 +713,14 @@ BOB = "viking://user/default/memories/entities/person/bob.md"
 REASONING = "anna was spoken of"
 READ_FOR_THE_MODEL = "Note: The files above were automatically read because"
 MEND_THE_PATCH = "Regenerate the complete operations JSON"
+# Step Ш4: an extraction whose answer loses a part is asked again, a new loop each time -- the
+# main run and the step's three quick repeats.
+ATTEMPTS = 4
+
+
+def placed(storage) -> List[str]:
+    """The memory files written, without the folder «unclassified» (step Ш4 lays losses there)."""
+    return [uri for uri in storage.memories() if "/unclassified/" not in uri]
 
 
 def with_a_foreign_key(answer: str) -> str:
@@ -777,6 +788,17 @@ def stands(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def no_waiting(monkeypatch):
+    """The pauses between the quick repeats pass at once for a stand without a session."""
+    real_sleep = asyncio.sleep
+
+    async def no_time(_seconds, *_args, **_kwargs):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_time)
+
+
+@pytest.fixture
 def loops(monkeypatch):
     """Every extract loop run, in the order the runs began, and what each run that returned
     gave back, dumped as it was returned (the compressor stamps its ids and time into the
@@ -796,7 +818,7 @@ def loops(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", list(LOSS_OF))
-async def test_the_loop_keeps_the_loss_of_its_final_answer(stands, loops, shape):
+async def test_the_loop_keeps_the_loss_of_its_final_answer(stands, loops, no_waiting, shape):
     spoil, loss = LOSS_OF[shape]
     clean = stands(Door(), "clean")
     await clean.extract([remember(1, "anna"), assistant(1)])
@@ -805,20 +827,21 @@ async def test_the_loop_keeps_the_loss_of_its_final_answer(stands, loops, shape)
     await spoiled.extract([remember(1, "anna"), assistant(1)])
     await spoiled.close()
 
-    # The loop does not ask again for it: one request, the same operations, the same memory.
-    assert [request.kind for request in spoiled.door.requests] == [EXTRACTION]
-    assert spoiled.storage.memories() == clean.storage.memories() == [ANNA]
-    of_clean, of_spoiled = loops.operations
-    assert of_spoiled == of_clean
-    loop_of_clean, loop_of_spoiled = loops.runs
-    assert brief(loop_of_spoiled.dropped_of_final_answer) == loss
+    # The loop does not ask again for it: one request a run, the same operations, the same
+    # memory. The compressor asks again (step Ш4), a new loop each time.
+    assert [request.kind for request in spoiled.door.requests] == [EXTRACTION] * ATTEMPTS
+    assert placed(spoiled.storage) == placed(clean.storage) == [ANNA]
+    of_clean, *of_spoiled = loops.operations
+    assert of_spoiled == [of_clean] * ATTEMPTS
+    loop_of_clean, *loops_of_spoiled = loops.runs
+    assert [brief(loop.dropped_of_final_answer) for loop in loops_of_spoiled] == [loss] * ATTEMPTS
     assert loop_of_clean.dropped_of_final_answer == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loss_in", ["replaced", "final"])
 async def test_an_answer_replaced_after_a_file_was_read_for_the_model_is_not_the_final(
-    stands, loops, loss_in
+    stands, loops, no_waiting, loss_in
 ):
     answers = (lossy, honest) if loss_in == "replaced" else (honest, lossy)
     stand = stands(second_extraction(*answers))
@@ -827,27 +850,32 @@ async def test_an_answer_replaced_after_a_file_was_read_for_the_model_is_not_the
     await stand.extract([remember(2, "anna"), assistant(2)], archive_index=2)
     await stand.close()
 
-    _first, replaced, final = stand.door.requests
+    # The first run of the second extraction; a final answer with a loss is asked again after
+    # it (step Ш4).
+    _first, replaced, final = stand.door.requests[:3]
     assert READ_FOR_THE_MODEL not in replaced.text and READ_FOR_THE_MODEL in final.text
-    assert stand.storage.memories() == [ANNA]
+    assert placed(stand.storage) == [ANNA]
     expected = [] if loss_in == "replaced" else LOSS
-    assert brief(loops.runs[-1].dropped_of_final_answer) == expected
+    assert brief(loops.runs[1].dropped_of_final_answer) == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loss_in", ["replaced", "final"])
-async def test_an_answer_replaced_to_mend_a_patch_is_not_the_final(stands, loops, loss_in):
+async def test_an_answer_replaced_to_mend_a_patch_is_not_the_final(
+    stands, loops, no_waiting, loss_in
+):
     answers = (patching_lossy, honest) if loss_in == "replaced" else (patching, lossy)
     stand = stands(second_extraction(*answers))
     await stand.extract([remember(1, "anna"), assistant(1)])
     await stand.extract([remember(2, "anna"), assistant(2)], archive_index=2)
     await stand.close()
 
-    _first, replaced, final = stand.door.requests
+    # The first run of the second extraction, as in the test above.
+    _first, replaced, final = stand.door.requests[:3]
     assert MEND_THE_PATCH not in replaced.text and MEND_THE_PATCH in final.text
-    assert stand.storage.memories() == [ANNA]
+    assert placed(stand.storage) == [ANNA]
     expected = [] if loss_in == "replaced" else LOSS
-    assert brief(loops.runs[-1].dropped_of_final_answer) == expected
+    assert brief(loops.runs[1].dropped_of_final_answer) == expected
 
 
 @pytest.mark.asyncio
@@ -897,16 +925,18 @@ def upstream_loops(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_upstreams_loop_keeps_the_loss_and_asks_as_often_as_before(
-    stands, loops, upstream_loops
+    stands, loops, upstream_loops, no_waiting
 ):
     stand = stands(Door(extraction=lossy))
     await stand.extract([remember(1, "anna"), assistant(1)])
     await stand.close()
 
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION]
-    assert stand.storage.memories() == [ANNA]
-    assert upstream_loops == [[]]
-    assert brief(loops.runs[-1].dropped_of_final_answer) == LOSS
+    # The loop asks once a run, as before. The compressor asks the extraction again for the
+    # loss (step Ш4), whatever way its loop is made.
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    assert upstream_loops == [[]] * ATTEMPTS
+    assert [brief(loop.dropped_of_final_answer) for loop in loops.runs] == [LOSS] * ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -926,10 +956,12 @@ async def test_upstreams_loop_takes_an_answer_it_cannot_read_for_none_as_before(
 
 
 @pytest.mark.asyncio
-async def test_a_second_run_of_the_same_loop_keeps_no_loss_of_the_first(stands, loops):
+async def test_a_second_run_of_the_same_loop_keeps_no_loss_of_the_first(stands, loops, no_waiting):
     stand = stands(Door(extraction=lossy))
     await stand.extract([remember(1, "anna"), assistant(1)])
-    (loop,) = loops.runs
+    # The compressor's own runs: a new loop for each (step Ш4); the last one is run again.
+    assert len(loops.runs) == ATTEMPTS
+    loop = loops.runs[-1]
     assert brief(loop.dropped_of_final_answer) == LOSS
 
     stand.door.extraction = lambda request: GARBAGE
@@ -937,7 +969,7 @@ async def test_a_second_run_of_the_same_loop_keeps_no_loss_of_the_first(stands, 
         await loop.run()
     await stand.close()
 
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 5
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * (ATTEMPTS + 4)
     assert loop.dropped_of_final_answer == []
 
 
@@ -1410,3 +1442,448 @@ async def test_the_merge_that_gave_up_lays_its_patches_aside_through_the_updater
     assert len(laid) == 2
     assert [sorted(uris) for uris in through] == [laid]
     assert locked == [True]
+
+
+# ---- step Ш4: the extraction asked again for a loss; what the last answer loses is laid aside ----
+
+PEER_ROOT = "viking://user/default/peers/main/memories"
+PEER_ANNA = f"{PEER_ROOT}/entities/person/anna.md"
+EXTRACTION_ID = re.compile(r"^[0-9a-f]{32}$")
+SHAPE_LINE = "[v3_patch_merge] memory extraction"
+# A loop asks an answer that cannot be read four times: three rounds and one more for the format.
+ASKS_OF_A_LOOP = 4
+
+
+def attempt_line(number: int, kinds: str = "foreign_key", count: int = 1) -> tuple:
+    return (
+        "WARNING",
+        f"{SHAPE_LINE}, attempt {number} of {ATTEMPTS}: the parse left {count} part(s) of the "
+        f"model's answer out ({kinds})",
+    )
+
+
+def laid_line(uris: List[str], count: int = 1) -> tuple:
+    return (
+        "WARNING",
+        f"{SHAPE_LINE}: after {ATTEMPTS} attempts the parse still left {count} part(s) of the "
+        f"answer out; laid in unclassified: {uris}",
+    )
+
+
+class EventsStand(SessionStand):
+    POLICY = {"memory_types": ["entities", "events"], "working_memory": {"enabled": False}}
+
+
+@pytest.fixture
+def sessions(monkeypatch, tmp_path):
+    """A session stand of the test's own, with its own config."""
+
+    def make(door: Door, kind=SessionStand, **more) -> SessionStand:
+        return kind(monkeypatch, tmp_path, door=door, **more)
+
+    yield make
+    OpenVikingConfigSingleton.reset_instance()
+
+
+@pytest.fixture
+def journal(monkeypatch):
+    """The warnings the compressor writes to its log, as written. Its logger is wrapped, not
+    given a handler: reading the config sets the package's loggers anew and drops handlers."""
+    from openviking.session import compressor_v3
+
+    lines: list = []
+    real = compressor_v3.logger
+
+    class Written:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def warning(self, message, *args, **kwargs):
+            lines.append(("WARNING", message % args))
+            return real.warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(compressor_v3, "logger", Written())
+    return lines
+
+
+def shape_lines(journal: list) -> list:
+    return [line for line in journal if line[1].startswith(SHAPE_LINE)]
+
+
+def laid_in(storage, root: str = USER_ROOT) -> dict:
+    """The files of the folder «unclassified» under one memory root, read as memory files."""
+    prefix = f"{root}/unclassified/"
+    return {
+        uri: MemoryFileUtils.read(text, uri=uri)
+        for uri, text in sorted(storage.files.items())
+        if uri.startswith(prefix) and not uri.rsplit("/", 1)[-1].startswith(".")
+    }
+
+
+def everything_laid(storage) -> List[str]:
+    """Every file of every folder «unclassified», without the folders' descriptions."""
+    return [uri for uri in storage.memories() if "/unclassified/" in uri]
+
+
+def diff_adds(storage, archive_uri: str) -> list:
+    adds = json.loads(storage.files[f"{archive_uri}/memory_diff.json"])["operations"]["adds"]
+    return sorted((add["uri"], add["memory_type"]) for add in adds)
+
+
+def done_ids(stand: SessionStand):
+    done = stand.storage.marker(archive(1), ".done")
+    return None if done is None else done["completed_memory_steps"].get("long_term")
+
+
+def refused(stand: SessionStand):
+    return (stand.storage.marker(archive(1), ".meta.json") or {}).get("refused_messages") or []
+
+
+def kinds(stand) -> List[str]:
+    return [request.kind for request in stand.door.requests]
+
+
+def by_script(*answers):
+    """A door that answers the extraction as given, one by one, and honestly after them."""
+    left = list(answers)
+
+    def answer(request):
+        return left.pop(0)(request) if left else honest(request)
+
+    return answer
+
+
+def garbage(request) -> str:
+    return GARBAGE
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_always_loses_is_asked_four_times_and_the_loss_is_laid_aside(
+    sessions, journal
+):
+    stand = sessions(Door(extraction=lossy))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    # The main run and three more, a request each; the last answer decides.
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert everything_laid(stand.storage) == [uri]
+    assert SHAPE_FILE.match(uri.rsplit("/", 1)[-1])
+    why = "разбор ответа модели выбросил ключ «reasoning» вне схемы; попыток: 4"
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {why}.\n{FROM_WHERE}\n\n"
+        f"{as_laid({'reasoning': REASONING})}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert (mark["kind"], mark["why"]) == ("memory_extraction_answer", why)
+    assert (mark["archive_uri"], mark["session_id"], mark["message_ids"]) == (
+        archive(1),
+        "s1",
+        ["u1", "a1"],
+    )
+    details = mark["details"]
+    assert (details["loss"], details["field"], details["attempts"], details["peer_id"]) == (
+        "foreign_key",
+        "reasoning",
+        ATTEMPTS,
+        None,
+    )
+    assert EXTRACTION_ID.match(details["extraction_id"]) and "trace_id" in details
+    assert "place" not in details
+    # The archive is told of the file as of anything written.
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (uri, "unclassified")]
+    assert done_ids(stand) == ["a1", "u1"]
+    assert refused(stand) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == [attempt_line(n) for n in range(1, ATTEMPTS + 1)] + [
+        laid_line([uri])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_loses_once_is_asked_again_and_nothing_is_laid_aside(
+    sessions, journal
+):
+    stand = sessions(Door(extraction=by_script(lossy)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * 2
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities")]
+    assert done_ids(stand) == ["a1", "u1"]
+    assert refused(stand) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == [attempt_line(1)]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_answer_is_asked_once(sessions, journal):
+    stand = sessions(Door())
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION]
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == []
+
+
+@pytest.mark.asyncio
+async def test_an_event_is_written_once_however_often_the_extraction_is_asked(sessions):
+    # Events are written at once, in `submit`; the extraction is asked again before it, so the
+    # event of the last answer is the one written, whatever name the model gave it each time.
+    names = iter(["alpha", "beta", "gamma", "delta", "epsilon", "zeta"])
+
+    def extraction(request):
+        answer = json.loads(entities("anna"))
+        answer["events"] = [
+            {
+                "page_id": 300,
+                "event_name": f"meeting_{next(names)}",
+                "goal": "meet",
+                "summary": "anna was met.",
+                "ranges": "0-1",
+            }
+        ]
+        answer["reasoning"] = REASONING
+        return json.dumps(answer)
+
+    stand = sessions(Door(extraction=extraction), kind=EventsStand)
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    events = [uri for uri in placed(stand.storage) if "/memories/events/" in uri]
+    assert len(events) == 1 and events[0].endswith("/meeting_delta.md"), events
+    assert ANNA in placed(stand.storage)
+    assert len(everything_laid(stand.storage)) == 1
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+def peer_message(i: int, text: str) -> Message:
+    return Message(id=f"u{i}", role="user", parts=[TextPart(text)], peer_id="main")
+
+
+ANNA_ITEM = json.loads(entities("anna"))["entities"][0]
+# Of the peer, with a key the schema does not have.
+NOTED_ANNA_OF_THE_PEER = dict(ANNA_ITEM, peer_id="main", note="anna is main's sister")
+# Of the peer, with no `page_id`: not a valid item.
+BORIS_OF_THE_PEER = {"category": "person", "name": "boris", "content": "# boris", "peer_id": "main"}
+
+# kind -> (answer, what lies in the peer's memory, the piece laid aside)
+PEER_LOSS = {
+    "item_foreign_key": (
+        {"entities": [NOTED_ANNA_OF_THE_PEER]},
+        [PEER_ANNA],
+        NOTED_ANNA_OF_THE_PEER,
+    ),
+    "invalid_item": ({"entities": [ANNA_ITEM, BORIS_OF_THE_PEER]}, [], BORIS_OF_THE_PEER),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(PEER_LOSS))
+async def test_a_loss_of_an_item_of_the_peer_lies_in_the_peer_s_memory(sessions, case):
+    answer, in_peers_memory, piece = PEER_LOSS[case]
+    stand = sessions(Door(extraction=lambda request: json.dumps(answer)))
+    await stand.run(1, [peer_message(1, "remember anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert [uri for uri in placed(stand.storage) if uri.startswith(PEER_ROOT)] == in_peers_memory
+    assert laid_in(stand.storage, USER_ROOT) == {}
+    [(uri, file)] = laid_in(stand.storage, PEER_ROOT).items()
+    assert file.content.split("\n\n", 1)[1] == as_laid(piece)
+    details = file.extra_fields["unclassified"]["details"]
+    assert (details["loss"], details["peer_id"]) == (case, "main")
+    assert "place" not in details
+    assert (uri, "unclassified") in diff_adds(stand.storage, archive(1))
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_loss_naming_a_peer_with_no_place_lies_in_the_user_s_memory_marked(sessions):
+    # Fork Г: the model names a peer the session has no place for. The item is written to the
+    # user's own memory without it; the loss lies there too, and its mark says whom the model
+    # named and that the place was not found.
+    item = dict(ANNA_ITEM, peer_id="stranger")
+    stand = sessions(Door(extraction=lambda request: json.dumps({"entities": [item]})))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert everything_laid(stand.storage) == [uri]
+    why = (
+        "разбор ответа модели выбросил ключ вне схемы в элементе entities[0]: peer_id; место в "
+        "памяти не определилось: модель указала собеседника «stranger»; попыток: 4"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert mark["why"] == why
+    assert file.content.split("\n\n", 1)[1] == as_laid(item)
+    details = mark["details"]
+    assert (details["place"], details["named_peer"], details["peer_id"]) == (
+        "not determined",
+        "stranger",
+        None,
+    )
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_the_manual_extraction_asks_again_and_lays_the_loss_aside_too(
+    stands, no_waiting, journal
+):
+    # `POST /sessions/{id}/extract`: no step around, `strict_extract_errors` off. The same place.
+    stand = stands(Door(extraction=lossy))
+    where = f"{archive(1)}/manual_extract"
+    outcome = await stand.compressor.extract_long_term_memories(
+        messages=[remember(1, "anna"), assistant(1)],
+        ctx=stand.ctx,
+        session_id="s1",
+        archive_uri=where,
+        allowed_memory_types={"entities"},
+        agent_evolution_enabled=False,
+    )
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    [uri] = everything_laid(stand.storage)
+    assert uri.startswith(f"{USER_ROOT}/unclassified/")
+    assert sorted(context.uri for context in outcome) == sorted([ANNA, uri])
+    assert diff_adds(stand.storage, where) == [(ANNA, "entities"), (uri, "unclassified")]
+    assert shape_lines(journal) == [attempt_line(n) for n in range(1, ATTEMPTS + 1)] + [
+        laid_line([uri])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_loss_then_an_answer_that_cannot_be_read_goes_the_way_of_stage_8(sessions, journal):
+    # The first answer loses a part; the second cannot be read at all. The last attempt decides
+    # (fork Б): the extraction gives up at once with `UnusableAnswer`, the step repeats it, and
+    # the repeat's clean answer is all that is written. The lossy answer is not kept anywhere.
+    stand = sessions(Door(extraction=by_script(lossy, *[garbage] * ASKS_OF_A_LOOP)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    # One request for the lossy answer, the loop's four for the one that cannot be read, one
+    # for the step's repeat.
+    assert len(stand.door.requests) == 1 + ASKS_OF_A_LOOP + 1
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+    assert done_ids(stand) == ["a1", "u1"]
+    assert refused(stand) == []
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == [attempt_line(1)]
+
+
+# kind -> the answer in a session with a peer; the piece lost names no peer of its own
+NO_PEER_OF_ITS_OWN = {
+    "string_item": {"entities": [ANNA_ITEM, "boris is main's brother"]},
+    "foreign_key": {
+        "entities": [ANNA_ITEM],
+        "facts": {"peer_id": "main", "text": "boris is main's brother"},
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(NO_PEER_OF_ITS_OWN))
+async def test_a_loss_that_is_no_item_lies_where_an_item_naming_no_peer_would(sessions, case):
+    # A piece that is not an item -- a string in the list, the value of a key the schema does
+    # not have -- names no peer, whatever it holds: it lies where an item that names none would,
+    # in the user's own memory.
+    answer = NO_PEER_OF_ITS_OWN[case]
+    stand = sessions(Door(extraction=lambda request: json.dumps(answer)))
+    await stand.run(1, [peer_message(1, "remember anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    assert laid_in(stand.storage, PEER_ROOT) == {}
+    [(uri, file)] = laid_in(stand.storage).items()
+    details = file.extra_fields["unclassified"]["details"]
+    assert details["peer_id"] is None and "place" not in details
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_two_equal_losses_make_one_file_told_once(sessions, journal):
+    # Two objects after the answer, equal: one file (its name goes by what it holds), and the
+    # archive is told of it once.
+    extra = {"facts": "boris is anna's brother"}
+    answer = [json.loads(entities("anna")), extra, extra]
+    stand = sessions(Door(extraction=lambda request: json.dumps(answer)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    [uri] = everything_laid(stand.storage)
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (uri, "unclassified")]
+    assert shape_lines(journal) == [
+        attempt_line(n, "list_extra", 2) for n in range(1, ATTEMPTS + 1)
+    ] + [laid_line([uri], 2)]
+
+
+@pytest.mark.asyncio
+async def test_laying_aside_fails_before_anything_of_the_memory_is_written(
+    stands, no_waiting, monkeypatch
+):
+    # The losses are laid before `submit`: if laying fails, nothing of the memory is written yet,
+    # and the step's repeat of the extraction starts clean (no event written twice).
+    async def broken(self, items, *, ctx):
+        raise RuntimeError("the storage is gone")
+
+    monkeypatch.setattr(StreamingMemoryUpdater, "lay_unclassified", broken)
+    stand = stands(Door(extraction=lossy))
+    with pytest.raises(RuntimeError, match="the storage is gone"):
+        await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert stand.storage.memories() == []
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_holds_no_list_of_losses_is_taken_for_losing_nothing(stands, monkeypatch):
+    # A loop made elsewhere may hold something else under that name (a Mock, say): no loss.
+    run = ExtractLoop.run
+
+    async def holding_no_list(self):
+        returned = await run(self)
+        self.dropped_of_final_answer = Mock()
+        return returned
+
+    monkeypatch.setattr(ExtractLoop, "run", holding_no_list)
+    stand = stands(Door())
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION]
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []
+
+
+@pytest.mark.asyncio
+async def test_each_attempt_starts_with_a_loop_of_its_own(sessions):
+    # A run leaves state in its loop: an answer it could not read takes the tools away for the
+    # rest of the run (`_disable_tools_for_iteration`, which `run` does not reset). The next
+    # attempt is a new loop: its first request carries the tools again.
+    # Tools are given when the files are not read for the model ahead.
+    stand = sessions(Door(extraction=by_script(garbage, lossy)), eager_prefetch=False)
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    first, second, third = stand.door.requests
+    assert first.tools and not second.tools
+    assert third.tools == first.tools
+    assert placed(stand.storage) == [ANNA]
+    assert everything_laid(stand.storage) == []

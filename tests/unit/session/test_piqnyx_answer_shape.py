@@ -2449,3 +2449,173 @@ async def test_two_equal_losses_of_a_merge_make_one_file_told_once(sessions, mer
     assert merge_shape_lines(merge_journal) == [
         merge_attempt_line(n, "list_extra", count=2) for n in range(1, ATTEMPTS + 1)
     ] + [merge_laid_line([uri], count=2)]
+
+
+# ---- step Ш8: the end of the hidden fields is where the writer puts it ----
+#
+# The writer of a memory file puts its hidden fields last, as JSON in a comment that ends on a line
+# of its own: `\n\n<!-- MEMORY_FIELDS\n{json}\n-->` (`memory_file_utils.py`). The JSON cannot hold a
+# line break (it is escaped), so `\n-->` cannot come from inside it, while `-->` can: the model's
+# words in a field, pydantic's text of a loss. The reader took the comment up to the FIRST `-->`:
+# a field was cut there and the rest of the JSON went into the text everybody reads. Now the reader
+# looks first for the comment as the writer writes it; a comment of another shape (on one line, as
+# the reader of upstream takes it on purpose) is read by the old rule, as before.
+
+OLD_FIELDS = r"<!--\s*MEMORY_FIELDS\s*([\s\S]*?)\s*-->"
+
+
+def read_the_old_way(content: str) -> dict:
+    """`parse_memory_file_with_fields` as it was before step Ш8 (its warning on bad JSON left out)."""
+    import json_repair
+
+    if not content:
+        return {"content": ""}
+    match = re.search(OLD_FIELDS, content)
+    result = {}
+    if match:
+        fields_json_str = match.group(1).strip()
+        if fields_json_str:
+            try:
+                fields = json_repair.loads(fields_json_str)
+                if isinstance(fields, list) and len(fields) > 0:
+                    fields = fields[0]
+                if isinstance(fields, dict):
+                    result.update(fields)
+            except Exception:
+                pass
+    result["content"] = re.sub(OLD_FIELDS, "", content).strip()
+    return result
+
+
+def read_now(content: str) -> dict:
+    from openviking.session.memory.utils.messages import parse_memory_file_with_fields
+
+    return parse_memory_file_with_fields(content)
+
+
+EVENT = "viking://user/default/memories/events/2026/12/05/build.md"
+ARROWS = {
+    "an arrow in the words": "сборка --> выкат",
+    "the end of a comment alone": "-->",
+    "a line break before the arrow": "строка\n-->\nещё",
+    "pydantic's text": "Field required [type=missing, input_value={'name': 'a --> b'}, input_type=dict]",
+}
+
+
+def written(content: str, fields: dict, **more) -> str:
+    from openviking.session.memory.dataclass import MemoryFile
+
+    return MemoryFileUtils.write(
+        MemoryFile(uri=EVENT, content=content, memory_type="events", extra_fields=fields, **more)
+    )
+
+
+@pytest.mark.parametrize("value", list(ARROWS.values()), ids=list(ARROWS))
+@pytest.mark.parametrize("body", ["Событие.\n\nвторая строка", ""], ids=["body", "no body"])
+def test_an_arrow_in_a_field_leaves_the_fields_whole_and_the_text_clean(value, body):
+    fields = {"event_name": value, "nested": {"list": [value, {"deeper": value}]}, "version": 3}
+    raw = written(body, fields)
+    assert raw.endswith("\n-->") and raw.count("\n-->") == 1
+
+    file = MemoryFileUtils.read(raw, uri=EVENT)
+
+    assert file.content == body
+    assert file.memory_type == "events"
+    assert file.extra_fields == fields
+
+
+def test_an_arrow_in_the_name_of_a_field_leaves_the_fields_whole():
+    fields = {"note -->": "x", "version": 2}
+    file = MemoryFileUtils.read(written("Тело.", fields), uri=EVENT)
+
+    assert (file.content, file.memory_type, file.extra_fields) == ("Тело.", "events", fields)
+
+
+ARROW_LOSSES = {
+    # pydantic's text of an item without its page_id holds the item as the model sent it
+    "invalid_item": d({"entities": [ENT, dict(NO_PAGE, content="сборка --> выкат")]}),
+    # the name of a key the schema does not have goes into the mark's words and keys
+    "item_foreign_key": d({"entities": [dict(ENT2, **{"note -->": "важное"})]}),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(ARROW_LOSSES))
+async def test_a_loss_with_an_arrow_in_the_models_words_is_read_back_whole(laying, case):
+    part = the_only_loss(ARROW_LOSSES[case])
+    assert "-->" in (part.error or "") + "".join(part.keys)
+    uri, file = await lay(laying, part)
+
+    mark = file.extra_fields["unclassified"]
+    assert mark["details"] == the_details(part)
+    assert "-->" in mark["why"] or "-->" in (mark["details"]["error"] or "")
+    assert file.content.endswith(as_laid(part.raw))
+    assert "MEMORY_FIELDS" not in file.content and '"version"' not in file.content
+    assert file.extra_fields["version"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(ARROW_LOSSES))
+async def test_reading_the_content_of_such_a_file_gives_its_text_alone(laying, monkeypatch, case):
+    from openviking.server.identity import RequestContext, Role
+    from openviking.server.routers import content as content_router
+    from openviking_cli.session.user_id import UserIdentifier
+
+    part = the_only_loss(ARROW_LOSSES[case])
+    uri, file = await lay(laying, part)
+    asked = []
+
+    class Files:
+        async def read(self, uri, ctx=None, offset=0, limit=-1):
+            asked.append((uri, offset, limit))
+            return laying.storage.files[uri]
+
+    monkeypatch.setattr(content_router, "get_service", lambda: SimpleNamespace(fs=Files()))
+    ctx = RequestContext(
+        user=UserIdentifier(account_id="default", user_id="default"), role=Role.ROOT
+    )
+
+    response = await content_router.read(uri=uri, offset=0, limit=-1, raw=False, _ctx=ctx)
+
+    assert asked == [(uri, 0, -1)]
+    assert response.result == file.content
+    assert response.result.startswith("Неразобранное.")
+    assert response.result.endswith(as_laid(part.raw))
+    assert "MEMORY_FIELDS" not in response.result and '"version"' not in response.result
+
+
+def test_a_mention_on_one_line_in_the_text_leaves_the_text_and_takes_the_writers_fields():
+    body = 'Формат: <!-- MEMORY_FIELDS {"x": 1} --> вот так.'
+    fields = {"event_name": "сборка", "version": 3}
+    file = MemoryFileUtils.read(written(body, fields), uri=EVENT)
+
+    assert (file.content, file.memory_type, file.extra_fields) == (body, "events", fields)
+
+
+SAME_AS_BEFORE = {
+    "fields and text": written("Событие.\n\nвторая", {"event_name": "сборка", "version": 1}),
+    "fields alone": written("", {"event_name": "сборка", "version": 1}),
+    "an arrow in the text above": written("a --> b\n-->\nc", {"event_name": "x", "version": 1}),
+    "links, a date, nesting": written(
+        "Событие.",
+        {"created_at": "2026-12-05T01:02:03", "deep": {"a": [1, -2, 3.5, None, True]}},
+        links=[{"to_uri": EVENT, "link_type": "related_to"}],
+    ),
+    "no fields": "Просто текст\nбез полей",
+    "empty": "",
+    "fields first, text after": '<!-- MEMORY_FIELDS\n{\n  "tool_name": "web_search"\n}\n-->\nТекст.',
+    "fields first, an arrow line below": '<!-- MEMORY_FIELDS\n{"a": 1}\n-->\nтекст\n-->\nещё',
+    "one line": '<!-- MEMORY_FIELDS {"tool_name": "test", "value": 42} -->\nContent',
+    "one line in the middle": 'Before\n<!-- MEMORY_FIELDS {"test": "value"} -->\nAfter',
+    "one line at the end of the text": 'Watermelon. <!-- MEMORY_FIELDS { "user": "user" } -->',
+    "one line with an arrow inside": 'Тело. <!-- MEMORY_FIELDS {"e": "a --> b", "version": 1} -->',
+    "an indented end": '<!-- MEMORY_FIELDS\n{"a": 1}\n -->',
+    "line ends of windows": 'Тело\r\n\r\n<!-- MEMORY_FIELDS\r\n{"a": 1}\r\n-->',
+    "no end at all": 'Тело\n\n<!-- MEMORY_FIELDS\n{\n  "version": 3\n}',
+    "not json": "<!-- MEMORY_FIELDS\nnot json at all\n-->\nFile content",
+}
+
+
+@pytest.mark.parametrize("raw", list(SAME_AS_BEFORE.values()), ids=list(SAME_AS_BEFORE))
+def test_a_file_without_an_arrow_in_its_fields_is_read_as_before(raw):
+    assert read_now(raw) == read_the_old_way(raw)

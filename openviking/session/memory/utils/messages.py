@@ -95,6 +95,13 @@ def parse_memory_file_with_fields(content: str) -> Dict[str, Any]:
     # Pattern to match: <!-- MEMORY_FIELDS ... -->
     # Matches multi-line JSON inside the comment
     pattern = r"<!--\s*MEMORY_FIELDS\s*([\s\S]*?)\s*-->"
+    # piqnyx (PLAN-forma, Ш8): the comment as the writer puts it (`memory_file_utils.py`) -- a line
+    # break right after the name, the end `-->` on a line of its own -- is taken first: its JSON
+    # cannot hold a line break, while `-->` in a value (the model's words) cut the fields at the
+    # first `-->` and left the rest of the JSON in the text. Any other shape: the old rule.
+    written = r"<!--\s*MEMORY_FIELDS\n([\s\S]*?)\n-->"
+    if re.search(written, content):
+        pattern = written
 
     match = re.search(pattern, content)
 

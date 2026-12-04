@@ -493,6 +493,20 @@ class StreamingMemoryUpdater:
                 isolation_handler=isolation_handler,
             )
 
+    async def lay_unclassified(self, items: list[Unclassified], *, ctx: Any) -> list[str]:
+        """piqnyx (PLAN-forma, Ш3): lay things into the folder «unclassified» of their memory
+        (`put_unclassified`), under the lock the writes of memory take: a folder and its records
+        for the search are never written by two at once. Every path of ours lays through here.
+        Gives back the address of each thing's file, in the order of the things."""
+        async with self._apply_lock:
+            return await put_unclassified(
+                items,
+                ctx=ctx,
+                viking_fs=safe_get_viking_fs(),
+                vikingdb=self.vikingdb,
+                registry=self.registry,
+            )
+
     async def _lay_aside(
         self,
         given_up: list[MergeGivenUp],
@@ -582,14 +596,7 @@ class StreamingMemoryUpdater:
                 )
         if not items:
             return []
-        async with self._apply_lock:
-            uris = await put_unclassified(
-                items,
-                ctx=ctx,
-                viking_fs=safe_get_viking_fs(),
-                vikingdb=self.vikingdb,
-                registry=self.registry,
-            )
+        uris = await self.lay_unclassified(items, ctx=ctx)
         for entry, uri in zip(entries, uris, strict=True):
             entry["uri"] = uri
         logger.warning(

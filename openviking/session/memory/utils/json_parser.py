@@ -10,11 +10,13 @@ Layer 4: Value Tolerance  - value_fault_tolerance()
 Layer 5: Validation Tolerance - TypeAdapter(strict=False) + list item filtering
 """
 
+import copy
 import json
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from types import UnionType
 from typing import (
     Any,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -44,6 +46,7 @@ __all__ = [
     "_get_arg_type",
     "_any_to_str",
     "JsonUtils",
+    "DroppedPart",
 ]
 
 
@@ -263,7 +266,139 @@ def value_fault_tolerance(field_type, value):
     return value
 
 
-def parse_value_with_tolerance(value, annotation):
+# piqnyx (PLAN-forma, Ш1): what the parse threw away.
+#
+# The parse keeps what it can of the model's answer and drops the rest without a word. Given a
+# list, it writes into it every piece it dropped, as the model sent it, so that the steps after
+# it can ask the model again and lay aside what is still lost. What carries nothing is not a
+# loss: the loop's last request itself asks for `"delete_ids": []`, where the schema may have
+# no such field (`extract_loop.py`, `_build_final_operations_skeleton`).
+
+LIST_EXTRA = "list_extra"  # an object of an answer sent as a list, past the first
+FOREIGN_KEY = "foreign_key"  # a top-level key the schema does not keep
+INVALID_ITEM = "invalid_item"  # an item of a list field that does not validate
+INVALID_FIELD = "invalid_field"  # a field that does not validate at all
+ITEM_FOREIGN_KEY = "item_foreign_key"  # keys the schema does not keep, inside a kept item
+
+_AS_GIVEN = object()
+
+
+@dataclass
+class DroppedPart:
+    """One piece of the model's answer the parse threw away.
+
+    `raw` is the piece as the model sent it, taken before the model's own validation rewrote
+    the parsed dict in place (it wraps a string into a list): for LIST_EXTRA the object; for
+    FOREIGN_KEY and INVALID_FIELD the value under `field`; for INVALID_ITEM the item; for
+    ITEM_FOREIGN_KEY the whole item, with the paths of the keys it lost in `keys` (`note`,
+    `content.search`, `content.blocks[0].why`). `index` is the place in the answer's list
+    (LIST_EXTRA) or in the field's list (the items; None for a field holding one object).
+    `error` is pydantic's text, for the two kinds born of a failed validation.
+    """
+
+    kind: str
+    raw: Any
+    field: Optional[str] = None
+    index: Optional[int] = None
+    keys: Tuple[str, ...] = ()
+    error: Optional[str] = None
+
+
+def _carries_nothing(value) -> bool:
+    """None, an empty or blank string, an empty list or object, and what is made only of such."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple)):
+        return all(_carries_nothing(item) for item in value)
+    if isinstance(value, dict):
+        return all(_carries_nothing(item) for item in value.values())
+    return False
+
+
+def _keys_of(model) -> Tuple[Dict[str, str], bool]:
+    """The keys a pydantic model takes (its fields' names and string aliases), each to its
+    field's name, and whether it keeps any other key too (`extra="allow"`). Not a pydantic
+    model: nothing is known of it, it is taken as keeping every key."""
+    fields = getattr(model, "model_fields", None)
+    if not isinstance(fields, dict):
+        return {}, True
+    names: Dict[str, str] = {}
+    for name, info in fields.items():
+        names[name] = name
+        for alias in (info.alias, info.validation_alias):
+            if isinstance(alias, str):
+                names[alias] = name
+    keeps_any = (getattr(model, "model_config", None) or {}).get("extra") == "allow"
+    return names, keeps_any
+
+
+def _unknown_keys(validated, raw, path: str = "") -> List[str]:
+    """Paths of the keys of `raw` that carry something and that `validated` -- what the
+    validation made of `raw` -- did not keep: a model against its own fields (so the branch of
+    a union that was taken is the one asked), a list item by item."""
+    found: List[str] = []
+    if isinstance(validated, BaseModel) and isinstance(raw, dict):
+        names, keeps_any = _keys_of(type(validated))
+        for key, value in raw.items():
+            where = f"{path}.{key}" if path else str(key)
+            if key in names:
+                found.extend(_unknown_keys(getattr(validated, names[key], None), value, where))
+            elif not keeps_any and not _carries_nothing(value):
+                found.append(where)
+    elif isinstance(validated, list) and isinstance(raw, list) and len(validated) == len(raw):
+        for index, (item, raw_item) in enumerate(zip(validated, raw, strict=True)):
+            found.extend(_unknown_keys(item, raw_item, f"{path}[{index}]"))
+    return found
+
+
+def _raw_items(raw, items: list) -> list:
+    """The items of a list field as the model sent them. The tolerance turns a lone string or
+    object into a list of one and keeps the length of a list, so `raw` pairs with the items;
+    were it ever not so, the items as they are now are the nearest there is."""
+    if isinstance(raw, list) and len(raw) == len(items):
+        return raw
+    if not isinstance(raw, list) and len(items) == 1:
+        return [raw]
+    return copy.deepcopy(items)
+
+
+def _note_item_keys(dropped: list, field_name, index, validated_item, raw_item) -> None:
+    keys = _unknown_keys(validated_item, raw_item)
+    if keys:
+        dropped.append(
+            DroppedPart(ITEM_FOREIGN_KEY, raw_item, field=field_name, index=index, keys=tuple(keys))
+        )
+
+
+def _note_kept_keys(dropped: list, field_name, validated, raw) -> None:
+    """For a field that validated: the keys its items lost (one record per item)."""
+    if isinstance(validated, list):
+        raw_items = _raw_items(raw, validated)
+        for index, item in enumerate(validated):
+            _note_item_keys(dropped, field_name, index, item, raw_items[index])
+    else:
+        _note_item_keys(dropped, field_name, None, validated, raw)
+
+
+def _note_foreign_keys(dropped: list, data: dict, model_class, expected_fields) -> None:
+    """Top-level keys the parse drops: those out of `expected_fields` (when given, as the
+    filter below has it), and those the model does not keep (pydantic drops them silently)."""
+    if model_class is None:
+        names, keeps_any = {}, True
+    else:
+        names, keeps_any = _keys_of(model_class)
+    for key, value in data.items():
+        filtered_out = bool(expected_fields) and key not in expected_fields
+        not_kept = not keeps_any and key not in names
+        if (filtered_out or not_kept) and not _carries_nothing(value):
+            dropped.append(DroppedPart(FOREIGN_KEY, copy.deepcopy(value), field=key))
+
+
+def parse_value_with_tolerance(
+    value, annotation, *, dropped: Optional[list] = None, where=None, raw=_AS_GIVEN
+):
     """
     Layer 4 & 5: Parse value with tolerance and validation.
 
@@ -272,6 +407,13 @@ def parse_value_with_tolerance(value, annotation):
     Args:
         value: Raw value
         annotation: Target type annotation
+        dropped: piqnyx (PLAN-forma, Ш1) -- when given, every list item the tolerance drops
+            and the keys a kept item lost are added to it as `DroppedPart`s. What the
+            function returns or raises does not change.
+        where: The field's name, for those records.
+        raw: The value as the model sent it, when `value` has been rewritten in place since
+            (the model's validation wraps a string into a list); by default a copy of
+            `value` taken on entry.
 
     Returns:
         Parsed and validated value
@@ -279,6 +421,9 @@ def parse_value_with_tolerance(value, annotation):
     Raises:
         Exception: If parsing fails even after tolerance attempts
     """
+    if dropped is not None and raw is _AS_GIVEN:
+        raw = copy.deepcopy(value)
+
     # Handle None string from json_repair
     if annotation is str or annotation is Optional[str]:
         if value is None:
@@ -335,7 +480,7 @@ def parse_value_with_tolerance(value, annotation):
 
     # Try validation with TypeAdapter
     try:
-        return TypeAdapter(annotation).validate_python(parsed_value, strict=False)
+        validated = TypeAdapter(annotation).validate_python(parsed_value, strict=False)
     except Exception as e:
         tracer.info(f"TypeAdapter validation failed (recoverable): {e}")
 
@@ -344,13 +489,26 @@ def parse_value_with_tolerance(value, annotation):
             filtered_items = []
             item_type = _get_arg_type(annotation)
             if item_type is not None:
-                for item in parsed_value:
+                raw_items = _raw_items(raw, parsed_value) if dropped is not None else None
+                for index, item in enumerate(parsed_value):
                     try:
                         validated_item = TypeAdapter(item_type).validate_python(item, strict=False)
-                        filtered_items.append(validated_item)
-                    except Exception:
+                    except Exception as item_error:
                         tracer.info(f"Skipping invalid list item: {item}")
+                        if dropped is not None and not _carries_nothing(raw_items[index]):
+                            dropped.append(
+                                DroppedPart(
+                                    INVALID_ITEM,
+                                    raw_items[index],
+                                    field=where,
+                                    index=index,
+                                    error=str(item_error),
+                                )
+                            )
                         continue
+                    filtered_items.append(validated_item)
+                    if dropped is not None:
+                        _note_item_keys(dropped, where, index, validated_item, raw_items[index])
 
             if filtered_items:
                 return filtered_items
@@ -360,12 +518,17 @@ def parse_value_with_tolerance(value, annotation):
 
         # Re-raise for non-list types
         raise e
+    if dropped is not None:
+        _note_kept_keys(dropped, where, validated, raw)
+    return validated
 
 
 def parse_json_with_stability(
     content: str,
     model_class: Optional[Type] = None,
     expected_fields: Optional[List[str]] = None,
+    *,
+    dropped: Optional[list] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """
     Five-layer JSON parsing with maximum stability.
@@ -380,10 +543,28 @@ def parse_json_with_stability(
         content: Raw LLM response string
         model_class: Optional Pydantic model class to validate against
         expected_fields: Optional list of field names to keep (filter out extra fields)
+        dropped: piqnyx (PLAN-forma, Ш1) -- when given, every piece of the answer the parse
+            threw away is added to it as a `DroppedPart`, and only when the parse succeeds:
+            an answer it fails on is lost whole, and the error says so. What the function
+            returns does not change.
 
     Returns:
         Tuple of (parsed_data, error_message). error_message is None on success.
     """
+    found: Optional[List[DroppedPart]] = [] if dropped is not None else None
+    result = _parse_json_with_stability(content, model_class, expected_fields, found)
+    if found and result[1] is None:
+        dropped.extend(found)
+    return result
+
+
+def _parse_json_with_stability(
+    content: str,
+    model_class: Optional[Type],
+    expected_fields: Optional[List[str]],
+    found: Optional[List[DroppedPart]],
+) -> Tuple[Optional[Any], Optional[str]]:
+    """The body of `parse_json_with_stability`; `found` is None, or the list it writes into."""
     if not content:
         return None, "Empty content"
 
@@ -411,6 +592,10 @@ def parse_json_with_stability(
     # Layer 3: Structure tolerance
     # Handle case where model returns [{"xxx": ...}] instead of {"xxx": ...}
     if isinstance(parsed_data, list) and len(parsed_data) > 0:
+        if found is not None:
+            for index, extra in enumerate(parsed_data[1:], start=1):
+                if not _carries_nothing(extra):
+                    found.append(DroppedPart(LIST_EXTRA, copy.deepcopy(extra), index=index))
         parsed_data = parsed_data[0]
         tracer.info("Extracted first item from list response")
     elif (
@@ -428,6 +613,9 @@ def parse_json_with_stability(
     if not isinstance(parsed_data, dict):
         return None, f"Expected dict after parsing, got {parsed_data}"
 
+    if found is not None:
+        _note_foreign_keys(found, parsed_data, model_class, expected_fields)
+
     # Filter to only expected fields if provided
     if expected_fields:
         filtered_data = {}
@@ -440,10 +628,13 @@ def parse_json_with_stability(
     if model_class is None:
         return parsed_data, None
 
+    # piqnyx (PLAN-forma, Ш1): the answer as sent; the validation below rewrites it in place.
+    sent = copy.deepcopy(parsed_data) if found is not None else None
+
     # Layer 4 & 5: Validate with model
     try:
         # First try direct model validation
-        return model_class.model_validate(parsed_data, strict=False), None
+        validated = model_class.model_validate(parsed_data, strict=False)
     except Exception as e:
         tracer.info(f"Direct model validation failed, trying parse_value_with_tolerance: {e}")
         tracer.info(f"content={content}")
@@ -453,12 +644,23 @@ def parse_json_with_stability(
             tolerant_data = {}
             for field_name, field_value in parsed_data.items():
                 if field_name in field_types:
+                    field_raw = sent.get(field_name, field_value) if sent is not None else _AS_GIVEN
                     try:
                         tolerant_data[field_name] = parse_value_with_tolerance(
-                            field_value, field_types[field_name]
+                            field_value,
+                            field_types[field_name],
+                            dropped=found,
+                            where=field_name,
+                            raw=field_raw,
                         )
                     except Exception as field_e:
                         tracer.error(f"Field {field_name} parsing failed: {field_e}")
+                        if found is not None and not _carries_nothing(field_raw):
+                            found.append(
+                                DroppedPart(
+                                    INVALID_FIELD, field_raw, field=field_name, error=str(field_e)
+                                )
+                            )
                         # Skip this field rather than failing the whole parse
                         continue
 
@@ -466,3 +668,9 @@ def parse_json_with_stability(
             return model_class.model_validate(tolerant_data, strict=False), None
         except Exception as e2:
             return None, f"Model validation failed even after tolerance: {e} (fallback: {e2})"
+    if found is not None:
+        names, _ = _keys_of(model_class)
+        for key, value in sent.items():
+            if key in names:
+                _note_kept_keys(found, key, getattr(validated, names[key], None), value)
+    return validated, None

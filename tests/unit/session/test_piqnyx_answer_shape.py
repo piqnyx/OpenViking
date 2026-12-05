@@ -93,6 +93,21 @@ def d(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+class Repeated(list):
+    """An object of JSON as its (key, value) pairs, in order: a key may come more than once (Ш9)."""
+
+
+def jtext(value: Any) -> str:
+    """JSON text of a value whose objects may be `Repeated` -- a key written as often as given."""
+    if isinstance(value, Repeated):
+        return "{" + ", ".join(f"{d(key)}: {jtext(item)}" for key, item in value) + "}"
+    if isinstance(value, dict):
+        return jtext(Repeated(value.items()))
+    if isinstance(value, list):
+        return "[" + ", ".join(jtext(item) for item in value) + "]"
+    return d(value)
+
+
 def operations_model(kinds: Optional[List[str]] = None, *, links: bool = False):
     """The operations model and its fields, as `ExtractLoop.run` makes them. The config is
     the memory section's own defaults (no file is needed), links switched as asked."""
@@ -161,10 +176,17 @@ def kept(result, field: str) -> list:
 # ---- the second object of an answer sent as a list ----
 
 
-def test_list_of_two_objects_tells_the_second():
+def test_list_of_two_objects_is_one_object():  # Ш9: was «tells the second»
     result, dropped = parse(d([{"entities": [ENT]}, {"preferences": [PREF]}]))
     assert kept(result, "entities") == [ENT]
-    assert brief(dropped) == [("list_extra", None, 1, (), {"preferences": [PREF]})]
+    assert kept(result, "preferences") == [PREF]
+    assert dropped == []
+
+
+def test_an_element_of_a_list_that_is_no_object_is_told():  # Ш9: the way of «list_extra»
+    result, dropped = parse(d([{"entities": [ENT]}, "Вит любит зелёный чай"]))
+    assert kept(result, "entities") == [ENT]
+    assert brief(dropped) == [("list_extra", None, 1, (), "Вит любит зелёный чай")]
     errors_are_pydantics(dropped)
 
 
@@ -174,17 +196,17 @@ def test_two_json_objects_in_a_row_tell_the_second():
     assert brief(dropped) == [("list_extra", None, 1, (), {"preferences": [PREF]})]
 
 
-def test_list_whose_first_object_is_empty_tells_the_second():
+def test_list_whose_first_object_is_empty_is_the_second():  # Ш9: was «tells the second»
     result, dropped = parse(d([{}, {"entities": [ENT]}]))
-    assert kept(result, "entities") == []
-    assert brief(dropped) == [("list_extra", None, 1, (), {"entities": [ENT]})]
+    assert kept(result, "entities") == [ENT]
+    assert dropped == []
 
 
-def test_merge_answer_of_two_objects_tells_the_second():
+def test_merge_answer_of_two_objects_is_one_object():  # Ш9: was «tells the second»
     second = {"entities": [dict(ENT, page_id=101, name="Эва")]}
     result, dropped = parse(d([{"entities": [ENT]}, second]), MERGE_ENTITIES)
-    assert kept(result, "entities") == [ENT]
-    assert brief(dropped) == [("list_extra", None, 1, (), second)]
+    assert kept(result, "entities") == [ENT] + second["entities"]
+    assert dropped == []
 
 
 def test_one_object_in_a_list_loses_nothing():
@@ -663,15 +685,16 @@ def test_list_given_is_only_added_to():
 
 
 def test_parse_without_a_model_tells_list_and_foreign_keys():
+    # Ш9: the element after the object is no object (an object would be merged in).
     dropped: list = []
     data, error = parse_json_with_stability(
-        d([{"entities": [ENT], "facts": ["x"]}, {"b": 1}]),
+        d([{"entities": [ENT], "facts": ["x"]}, ["b", 1]]),
         expected_fields=["entities"],
         dropped=dropped,
     )
     assert error is None and data == {"entities": [ENT]}
     assert brief(dropped) == [
-        ("list_extra", None, 1, (), {"b": 1}),
+        ("list_extra", None, 1, (), ["b", 1]),
         ("foreign_key", "facts", None, (), ["x"]),
     ]
 
@@ -889,14 +912,35 @@ def with_a_foreign_key(answer: str) -> str:
     return json.dumps(body)
 
 
-def as_a_list_of_two(answer: str) -> str:
-    """The same answer sent as a list, another object after it."""
-    return json.dumps([json.loads(answer), json.loads(entities("bob"))])
+WORDS_AFTER = "bob was spoken of too"
+OTHER_WORDS = "anna was not spoken of"
+
+
+def with_words_after(answer: str) -> str:
+    """The same answer sent as a list, words after it (Ш9: an object after it would be merged in)."""
+    return json.dumps([json.loads(answer), WORDS_AFTER])
+
+
+def with_a_repeated_key(answer: str) -> str:
+    """The same answer, the `content` of its first item given twice (Ш9): other words first, its
+    own last -- the last of them is kept."""
+    body = json.loads(answer)
+    pairs = []
+    for key, value in body["entities"][0].items():
+        if key == "content":
+            pairs.append((key, OTHER_WORDS))
+        pairs.append((key, value))
+    body["entities"][0] = Repeated(pairs)
+    return jtext(body)
 
 
 LOSS_OF = {
     "foreign_key": (with_a_foreign_key, [("foreign_key", "reasoning", None, (), REASONING)]),
-    "list_of_two": (as_a_list_of_two, [("list_extra", None, 1, (), json.loads(entities("bob")))]),
+    "list_extra": (with_words_after, [("list_extra", None, 1, (), WORDS_AFTER)]),
+    "duplicate_key": (
+        with_a_repeated_key,
+        [("duplicate_key", "entities", None, ("entities[0].content",), OTHER_WORDS)],
+    ),
 }
 LOSS = LOSS_OF["foreign_key"][1]
 
@@ -1219,11 +1263,23 @@ DELETE = {"delete_page_id": 4, "replacement_page_id": None}
 
 # kind -> (answer, model, what the parse threw away in the words of the mark, the piece as laid)
 LAID_OF = {
-    "list_extra": (
-        d([{"entities": [ENT]}, {"preferences": [PREF]}]),
+    "list_extra": (  # Ш9: an object after the first would be merged in; words are not
+        d([{"entities": [ENT]}, "Вит любит зелёный чай"]),
         FULL,
         "лишний объект списка №2",
-        {"preferences": [PREF]},
+        "Вит любит зелёный чай",
+    ),
+    "duplicate_key": (  # Ш9
+        jtext({"entities": [Repeated([*ENT.items(), ("content", "любит кофе")])]}),
+        FULL,
+        "иное значение повторённого ключа «entities[0].content»",
+        "любит чай",
+    ),
+    "duplicate_key of an object of a list": (  # Ш9
+        d([{"entities": ENT}, {"entities": ENT2}]),
+        FULL,
+        "иное значение повторённого ключа «entities» из объекта списка №2",
+        ENT2,
     ),
     "foreign_key": (
         d({"entities": [ENT], "facts": FACTS}),
@@ -1282,6 +1338,17 @@ DELETE_OF = {
         EVENTS_ONLY,
         "ключ «delete_ids» вне схемы",
         {"delete_ids": [DELETE]},
+    ),
+    "duplicate_key": (  # Ш9
+        jtext(
+            {
+                "entities": [ENT],
+                "delete_ids": [Repeated([("delete_page_id", 3), *DELETE.items()])],
+            }
+        ),
+        FULL,
+        "иное значение повторённого ключа «delete_ids[0].delete_page_id»",
+        3,
     ),
 }
 
@@ -1365,7 +1432,8 @@ async def test_a_loss_in_the_deletes_is_a_record_out_of_the_index(laying, case):
 
 @pytest.mark.asyncio
 async def test_a_loss_of_the_merge_is_laid_aside_as_the_merge_s(laying):
-    second = {"entities": [dict(ENT, page_id=101, name="Эва")]}
+    # Ш9: words after the object (an object after it would be merged in).
+    second = "Эва -- помощница"
     part = the_only_loss(d([{"entities": [ENT]}, second]), MERGE_ENTITIES)
     shape = answer_shape()
     uri, file = await lay(laying, part, way=shape.MERGE, peer_id="main")
@@ -1440,7 +1508,8 @@ DOOR_WORDS = "timeout 429 500 400 403 413 quota limit moderation forbidden"
 def test_a_lossy_answer_carries_the_result_and_the_losses_in_our_words_alone():
     shape = answer_shape()
     # The model's words that the step would read as the door's trouble, in the losses.
-    result, dropped = parse(d([{"entities": [ENT], DOOR_WORDS: DOOR_WORDS}, {"x": DOOR_WORDS}]))
+    # Ш9: words after the object, not an object (it would be merged in).
+    result, dropped = parse(d([{"entities": [ENT], DOOR_WORDS: DOOR_WORDS}, DOOR_WORDS]))
     assert sorted(part.kind for part in dropped) == ["foreign_key", "list_extra"]
     error = shape.LossyAnswer(shape.EXTRACTION, result[0], dropped)
 
@@ -2025,9 +2094,9 @@ async def test_a_loss_that_is_no_item_lies_where_an_item_naming_no_peer_would(se
 
 @pytest.mark.asyncio
 async def test_two_equal_losses_make_one_file_told_once(sessions, journal):
-    # Two objects after the answer, equal: one file (its name goes by what it holds), and the
-    # archive is told of it once.
-    extra = {"facts": "boris is anna's brother"}
+    # Two pieces after the answer, equal: one file (its name goes by what it holds), and the
+    # archive is told of it once. Ш9: words, not objects (objects would be merged in).
+    extra = "boris is anna's brother"
     answer = [json.loads(entities("anna")), extra, extra]
     stand = sessions(Door(extraction=lambda request: json.dumps(answer)))
     await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
@@ -2162,13 +2231,22 @@ def repeat_lines(journal: list) -> list:
 
 
 def merge_lossy_as_a_list(request) -> str:
-    return as_a_list_of_two(honest(request))
+    return with_words_after(honest(request))  # Ш9: an object after it would be merged in
+
+
+def merge_with_a_repeated_key(request) -> str:
+    return with_a_repeated_key(honest(request))
 
 
 # kind -> (the merge's answer, what the parse threw away in the words of the mark, the piece)
 MERGE_LOSS_OF = {
     "foreign_key": (lossy, "ключ «reasoning» вне схемы", {"reasoning": REASONING}),
-    "list_extra": (merge_lossy_as_a_list, "лишний объект списка №2", json.loads(entities("bob"))),
+    "list_extra": (merge_lossy_as_a_list, "лишний объект списка №2", WORDS_AFTER),
+    "duplicate_key": (  # Ш9
+        merge_with_a_repeated_key,
+        "иное значение повторённого ключа «entities[0].content»",
+        OTHER_WORDS,
+    ),
 }
 
 
@@ -2429,9 +2507,9 @@ async def test_a_merge_loop_that_holds_no_list_of_losses_is_taken_for_losing_not
 
 @pytest.mark.asyncio
 async def test_two_equal_losses_of_a_merge_make_one_file_told_once(sessions, merge_journal):
-    # Two objects after the merge's answer, equal: one file (its name goes by what it holds), and
-    # the archive and the log are told of it once.
-    extra = {"facts": "bob is anna's brother"}
+    # Two pieces after the merge's answer, equal: one file (its name goes by what it holds), and
+    # the archive and the log are told of it once. Ш9: words, not objects (they would be merged).
+    extra = "bob is anna's brother"
     stand = sessions(
         Door(merge=lambda request: json.dumps([json.loads(honest(request)), extra, extra]))
     )
@@ -2619,3 +2697,566 @@ SAME_AS_BEFORE = {
 @pytest.mark.parametrize("raw", list(SAME_AS_BEFORE.values()), ids=list(SAME_AS_BEFORE))
 def test_a_file_without_an_arrow_in_its_fields_is_read_as_before(raw):
     assert read_now(raw) == read_the_old_way(raw)
+
+
+# ---- step Ш9: a key given more than once, an answer sent as a list of objects ----
+#
+# Vit 05.12: a key may come again, as often as the model writes it, on any level. Lists under it are
+# put together, in order: nothing is lost, nothing is asked again. Values of another kind that differ
+# are a loss of a kind of its own, `duplicate_key` (asked again, then laid aside); equal values are no
+# loss. The objects of an answer sent as a list are merged by the same rule. Every pair is seen only in
+# an answer `json.loads` reads: one that needs `json_repair` goes as it went (the repair keeps the last
+# value without a word). What carries nothing does not push out what carries something: it is no loss
+# (the rule of Ш1). A repeat keeps the last of the values, as `json.loads` kept it; the merge of a list
+# keeps the first, as the parse kept the first object. Paths go by the answer as merged.
+
+ENT3 = dict(ENT, page_id=103, name="Анна", content="сестра")
+BLOCK = {"search": "чай", "replace": "кофе"}
+BLOCK2 = {"search": "зелёный", "replace": "чёрный"}
+
+
+def told(dropped) -> list:
+    return [(p.kind, p.field, p.index, tuple(p.keys)) for p in dropped]
+
+
+def with_contents(*contents) -> Repeated:
+    """ENT, its `content` given once for every value, in order."""
+    return Repeated(
+        [*((k, v) for k, v in ENT.items() if k != "content"), *(("content", c) for c in contents)]
+    )
+
+
+@pytest.mark.parametrize("times", [2, 3])
+def test_a_list_given_again_is_one_list_in_order(times):
+    lists = [[ENT], [ENT2], [ENT3]][:times]
+    pairs = [("entities", lists[0]), ("delete_ids", [])] + [("entities", x) for x in lists[1:]]
+    result, dropped = parse(jtext(Repeated(pairs)))
+    assert kept(result, "entities") == [ENT, ENT2, ENT3][:times]
+    assert dropped == []
+
+
+def test_lists_given_again_keep_their_order_with_empty_ones_between():
+    first_delete = dict(DELETE, delete_page_id=3)
+    answer = Repeated(
+        [
+            ("entities", [ENT]),
+            ("delete_ids", [first_delete]),
+            ("entities", [ENT2]),
+            ("entities", []),
+            ("delete_ids", [DELETE]),
+            ("entities", [ENT3]),
+        ]
+    )
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == [ENT, ENT2, ENT3]
+    assert kept(result, "delete_ids") == [first_delete, DELETE]
+    assert dropped == []
+
+
+def test_a_list_given_again_inside_an_item_is_one_list():
+    item = dict(ENT, content=Repeated([("blocks", [BLOCK]), ("blocks", [BLOCK2])]))
+    result, dropped = parse(jtext({"entities": [item]}))
+    assert kept(result, "entities")[0]["content"] == {"blocks": [BLOCK, BLOCK2]}
+    assert dropped == []
+
+
+# case -> (answer, the entities kept, what is told, the values lost)
+DIFFER = {
+    "objects at the top": (
+        Repeated([("entities", ENT), ("entities", ENT2)]),
+        [ENT2],
+        [("duplicate_key", "entities", None, ("entities",))],
+        [ENT],
+    ),
+    "in an item": (
+        {"entities": [with_contents("любит чай", "любит кофе")]},
+        [dict(ENT, content="любит кофе")],
+        [("duplicate_key", "entities", None, ("entities[0].content",))],
+        ["любит чай"],
+    ),
+    "in the second item of a list given again": (
+        Repeated([("entities", [ENT]), ("entities", [Repeated([*ENT2.items(), ("name", "Ева")])])]),
+        [ENT, dict(ENT2, name="Ева")],
+        [("duplicate_key", "entities", None, ("entities[1].name",))],
+        ["Эва"],
+    ),
+    "in a block of a patch": (
+        {
+            "entities": [
+                dict(ENT, content={"blocks": [Repeated([("search", "мёд"), *BLOCK.items()])]})
+            ]
+        },
+        [dict(ENT, content={"blocks": [BLOCK]})],
+        [("duplicate_key", "entities", None, ("entities[0].content.blocks[0].search",))],
+        ["мёд"],
+    ),
+    "a list, then an object": (
+        Repeated([("entities", [ENT]), ("entities", ENT2)]),
+        [ENT2],
+        [("duplicate_key", "entities", None, ("entities",))],
+        [[ENT]],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(DIFFER))
+def test_values_of_a_key_given_again_that_differ_are_a_loss(case):
+    answer, entities_kept, what, lost = DIFFER[case]
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == entities_kept
+    assert told(dropped) == what
+    assert [p.raw for p in dropped] == lost
+    errors_are_pydantics(dropped)
+
+
+def test_a_key_out_of_the_schema_given_again_is_told_as_both():
+    result, dropped = parse(
+        jtext(Repeated([("entities", [ENT]), ("reasoning", "a"), ("reasoning", "b")]))
+    )
+    assert kept(result, "entities") == [ENT]
+    assert brief(dropped) == [
+        ("duplicate_key", "reasoning", None, ("reasoning",), "a"),
+        ("foreign_key", "reasoning", None, (), "b"),
+    ]
+
+
+# case -> (answer, the entities kept, what is told)
+EQUAL = {
+    "the same words": ({"entities": [with_contents("любит чай", "любит чай")]}, [ENT], []),
+    "the same object, its keys in another order": (
+        Repeated([("entities", ENT), ("entities", dict(reversed(list(ENT.items()))))]),
+        [ENT],
+        [],
+    ),
+    "the same words out of the schema": (
+        Repeated([("entities", [ENT]), ("reasoning", "a"), ("reasoning", "a")]),
+        [ENT],
+        [("foreign_key", "reasoning", None, ())],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(EQUAL))
+def test_equal_values_of_a_key_given_again_are_no_loss(case):
+    answer, entities_kept, what = EQUAL[case]
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == entities_kept
+    assert told(dropped) == what
+
+
+def test_values_equal_to_python_but_not_in_json_are_a_loss():
+    # `1 == 1.0 == True` to Python; the model wrote different things.
+    item = Repeated([*ENT.items(), ("page_id", 100.0)])
+    result, dropped = parse(jtext(Repeated([("entities", [item]), ("flag", 1), ("flag", True)])))
+    assert kept(result, "entities") == [ENT]
+    assert told(dropped) == [
+        ("duplicate_key", "flag", None, ("flag",)),
+        ("duplicate_key", "entities", None, ("entities[0].page_id",)),
+        ("foreign_key", "flag", None, ()),
+    ]
+    assert [type(p.raw) for p in dropped] == [int, int, bool]
+
+
+# case -> (answer, the entities kept)
+EMPTY_DOES_NOT_PUSH_OUT = {
+    "a list, then null": (Repeated([("entities", [ENT]), ("entities", None)]), [ENT]),
+    "null, then a list": (Repeated([("entities", None), ("entities", [ENT])]), [ENT]),
+    "a list, null, a list": (
+        Repeated([("entities", [ENT]), ("entities", None), ("entities", [ENT2])]),
+        [ENT, ENT2],
+    ),
+    "an object, then an empty one": (Repeated([("entities", ENT), ("entities", {})]), [ENT]),
+    "words, then none": ({"entities": [with_contents("любит чай", "")]}, [ENT]),
+    "none, then words": ({"entities": [with_contents("  ", "любит чай")]}, [ENT]),
+}
+
+
+@pytest.mark.parametrize("case", list(EMPTY_DOES_NOT_PUSH_OUT))
+def test_a_value_that_carries_nothing_does_not_push_out_one_that_does(case):
+    answer, entities_kept = EMPTY_DOES_NOT_PUSH_OUT[case]
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == entities_kept
+    assert dropped == []
+
+
+@pytest.mark.parametrize(
+    "contents, last, lost",
+    [
+        (("а", "б", "а"), "а", ["б"]),
+        (("а", "а", "б"), "б", ["а"]),
+        (("а", "б", "в"), "в", ["а", "б"]),
+        (("а", "б", "в", "б", "а"), "а", ["б", "в"]),
+    ],
+)
+def test_a_key_given_many_times_tells_each_other_value_once(contents, last, lost):
+    result, dropped = parse(jtext({"entities": [with_contents(*contents)]}))
+    assert kept(result, "entities") == [dict(ENT, content=last)]
+    assert told(dropped) == [("duplicate_key", "entities", None, ("entities[0].content",))] * len(
+        lost
+    )
+    assert [p.raw for p in dropped] == lost
+
+
+def test_a_key_given_again_inside_a_value_not_kept_is_told_too():
+    # The object is pushed out by the list after it; the name it gave twice is told as well.
+    first = Repeated([*ENT.items(), ("name", "Витя")])
+    result, dropped = parse(jtext(Repeated([("entities", first), ("entities", [ENT2])])))
+    assert kept(result, "entities") == [ENT2]
+    assert brief(dropped) == [
+        ("duplicate_key", "entities", None, ("entities",), dict(ENT, name="Витя")),
+        ("duplicate_key", "entities", None, ("entities.name",), "Вит"),
+    ]
+
+
+def test_a_key_given_again_inside_an_equal_value_not_kept_is_told_too():
+    answer = Repeated(
+        [
+            ("entities", [ENT]),
+            ("reasoning", Repeated([("a", "x"), ("a", "y")])),
+            ("reasoning", {"a": "y"}),
+        ]
+    )
+    result, dropped = parse(jtext(answer))
+    assert brief(dropped) == [
+        ("duplicate_key", "reasoning", None, ("reasoning.a",), "x"),
+        ("foreign_key", "reasoning", None, (), {"a": "y"}),
+    ]
+
+
+# case -> (answer, the entities kept, what is told, the values lost)
+LIST_MERGED = {
+    "three objects": (
+        [{"entities": [ENT]}, {"entities": [ENT2], "delete_ids": []}, {"entities": [ENT3]}],
+        [ENT, ENT2, ENT3],
+        [],
+        [],
+    ),
+    "two empty objects": ([{}, {}], [], [], []),
+    "null, then a list": ([{"entities": None}, {"entities": [ENT]}], [ENT], [], []),
+    "a list, then null": ([{"entities": [ENT]}, {"entities": None}], [ENT], [], []),
+    "the same words out of the schema": (
+        [{"reasoning": "a", "entities": [ENT]}, {"reasoning": "a"}],
+        [ENT],
+        [("foreign_key", "reasoning", None, ())],
+        ["a"],
+    ),
+    "a key given again in an object": (
+        [Repeated([("entities", [ENT]), ("entities", [ENT2])]), {"entities": [ENT3]}],
+        [ENT, ENT2, ENT3],
+        [],
+        [],
+    ),
+    "objects that differ": (
+        [{"entities": ENT}, {"entities": ENT2}],
+        [ENT],
+        [("duplicate_key", "entities", 1, ("entities",))],
+        [ENT2],
+    ),
+    "words that differ in several objects": (
+        [
+            {"entities": [ENT], "reasoning": "a"},
+            {"reasoning": "b"},
+            {"reasoning": "c"},
+            {"reasoning": "b"},
+        ],
+        [ENT],
+        [
+            ("duplicate_key", "reasoning", 1, ("reasoning",)),
+            ("duplicate_key", "reasoning", 2, ("reasoning",)),
+            ("foreign_key", "reasoning", None, ()),
+        ],
+        ["b", "c", "a"],
+    ),
+    "words given twice in the second object": (
+        [{"entities": [ENT]}, Repeated([("reasoning", "a"), ("reasoning", "b")])],
+        [ENT],
+        [
+            ("duplicate_key", "reasoning", None, ("reasoning",)),
+            ("foreign_key", "reasoning", None, ()),
+        ],
+        ["a", "b"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(LIST_MERGED))
+def test_the_objects_of_a_list_are_one_object_by_the_same_rule(case):
+    answer, entities_kept, what, lost = LIST_MERGED[case]
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == entities_kept
+    assert told(dropped) == what
+    assert [p.raw for p in dropped] == lost
+
+
+def test_a_key_given_again_inside_an_element_that_is_no_object_is_told():
+    answer = [{"entities": [ENT]}, [Repeated([("a", "x"), ("a", "y")])]]
+    result, dropped = parse(jtext(answer))
+    assert kept(result, "entities") == [ENT]
+    assert brief(dropped) == [
+        ("list_extra", None, 1, (), [{"a": "y"}]),
+        ("duplicate_key", None, 1, ("[0].a",), "x"),
+    ]
+
+
+def test_a_list_whose_first_element_is_no_object_fails_as_before():
+    result, dropped = parse(d(["Вит любит чай", {"entities": [ENT]}]))
+    assert result[0] is None and result[1].startswith("Expected dict")
+    assert dropped == []
+
+
+def test_the_parse_without_a_model_merges_a_list_too():
+    dropped: list = []
+    data, error = parse_json_with_stability(
+        d([{"entities": [ENT], "facts": ["x"]}, {"b": 1, "entities": [ENT2]}]),
+        expected_fields=["entities"],
+        dropped=dropped,
+    )
+    assert error is None and data == {"entities": [ENT, ENT2]}
+    assert brief(dropped) == [
+        ("foreign_key", "facts", None, (), ["x"]),
+        ("foreign_key", "b", None, (), 1),
+    ]
+
+
+# A crooked answer (no closing brace or bracket) is read by `json_repair`: as it was before Ш9.
+CROOKED = {
+    "a key given again": (
+        jtext(Repeated([("entities", [ENT]), ("entities", [ENT2])]))[:-1],
+        [ENT2],
+        [],
+    ),
+    "a list of two objects": (
+        d([{"entities": [ENT]}, {"preferences": [PREF]}])[:-1],
+        [ENT],
+        [("list_extra", None, 1, (), {"preferences": [PREF]})],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(CROOKED))
+def test_a_crooked_answer_goes_the_way_of_the_repair_as_before(case):
+    import json_repair
+
+    answer, entities_kept, what = CROOKED[case]
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(answer)
+    result, dropped = parse(answer)
+    assert kept(result, "entities") == entities_kept
+    assert brief(dropped) == what
+    # The very thing the repair gives: what the parse made of it before Ш9.
+    repaired = json_repair.loads(answer)
+    if isinstance(repaired, dict):
+        assert shown(result) == shown(parse(d(repaired))[0])
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_repeat_is_told(depth):
+    deep = "[" * depth + '{"a": "x", "a": "y"}' + "]" * depth
+    result, dropped = parse('{"entities": [' + d(ENT) + '], "facts": ' + deep + "}")
+    assert kept(result, "entities") == [ENT]
+    assert told(dropped) == [
+        ("duplicate_key", "facts", None, ("facts" + "[0]" * depth + ".a",)),
+        ("foreign_key", "facts", None, ()),
+    ]
+    assert dropped[0].raw == "x"
+    assert unnested(dropped[1].raw) == (depth, {"a": "y"})
+
+
+def deep_object(depth: int) -> str:
+    return '{"a": ' * depth + '"x"' + "}" * depth
+
+
+def undicted(value) -> tuple:
+    """How many objects of one key `a`, one in another, a piece is, and what lies at the bottom."""
+    depth = 0
+    while isinstance(value, dict) and list(value) == ["a"]:
+        value = value["a"]
+        depth += 1
+    return depth, value
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_equal_values_are_no_loss(depth):
+    deep = deep_object(depth)
+    answer = '{"entities": [' + d(ENT) + '], "facts": ' + deep + ', "facts": ' + deep + "}"
+    result, dropped = parse(answer)
+    assert told(dropped) == [("foreign_key", "facts", None, ())]
+    assert undicted(dropped[0].raw) == (depth, "x")
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_values_that_differ_at_the_bottom_are_a_loss(depth):
+    other = '{"a": ' * depth + '"z"' + "}" * depth
+    answer = '{"entities": [' + d(ENT) + '], "facts": ' + deep_object(depth) + ', "facts": '
+    result, dropped = parse(answer + other + "}")
+    assert told(dropped) == [
+        ("duplicate_key", "facts", None, ("facts",)),
+        ("foreign_key", "facts", None, ()),
+    ]
+    assert undicted(dropped[0].raw) == (depth, "x")
+    assert undicted(dropped[1].raw) == (depth, "z")
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_deep_repeat_inside_a_value_not_kept_is_told(depth):
+    deep = "[" * depth + '{"a": "x", "a": "y"}' + "]" * depth
+    answer = '{"entities": [' + d(ENT) + '], "facts": ' + deep + ', "facts": "z"}'
+    result, dropped = parse(answer)
+    assert told(dropped) == [
+        ("duplicate_key", "facts", None, ("facts",)),
+        ("duplicate_key", "facts", None, ("facts" + "[0]" * depth + ".a",)),
+        ("foreign_key", "facts", None, ()),
+    ]
+    assert unnested(dropped[0].raw) == (depth, {"a": "y"})
+    assert (dropped[1].raw, dropped[2].raw) == ("x", "z")
+
+
+# ---- Ш9 on the extraction and the merge ----
+
+
+def as_repeats(answer: str) -> str:
+    """The same answer, every item under a key of its own, the key given again for each."""
+    body = json.loads(answer)
+    pairs = [("entities", [item]) for item in body["entities"]]
+    return jtext(Repeated([*pairs, ("delete_ids", body["delete_ids"])]))
+
+
+def as_objects(answer: str) -> str:
+    """The same answer as a list of objects, an item in each."""
+    body = json.loads(answer)
+    objects = [{"entities": [item]} for item in body["entities"]]
+    return json.dumps([*objects, {"delete_ids": body["delete_ids"]}])
+
+
+SPLIT = {"a key given again": as_repeats, "a list of objects": as_objects}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(SPLIT))
+async def test_an_extraction_answer_split_is_read_whole_and_asked_once(sessions, journal, shape):
+    stand = sessions(Door(extraction=lambda request: SPLIT[shape](honest(request))))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert len(stand.door.of(EXTRACTION)[0].names) == 2
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (BOB, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", list(SPLIT))
+async def test_a_merge_answer_split_is_read_whole_and_asked_once(sessions, merge_journal, shape):
+    stand = sessions(Door(merge=lambda request: SPLIT[shape](honest(request))))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE]
+    assert placed(stand.storage) == [ANNA, BOB]
+    assert everything_laid(stand.storage) == []
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (BOB, "entities")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert merge_shape_lines(merge_journal) == []
+    assert repeat_lines(merge_journal) == []
+
+
+BORIS_ITEM = {"category": "person", "name": "boris", "content": "# boris", "page_id": 101}
+
+
+def with_a_second_object_that_differs(answer: str) -> str:
+    """The same answer as a list: its item alone, then another object with another item."""
+    body = json.loads(answer)
+    return json.dumps(
+        [{"entities": body["entities"][0], "delete_ids": []}, {"entities": BORIS_ITEM}]
+    )
+
+
+# case -> (the extraction's answer, the words of the mark, the piece, the index, the path)
+EXTRACTION_DIFFERS = {
+    "a key given again": (
+        with_a_repeated_key,
+        "иное значение повторённого ключа «entities[0].content»",
+        OTHER_WORDS,
+        None,
+        "entities[0].content",
+    ),
+    "the objects of a list": (
+        with_a_second_object_that_differs,
+        "иное значение повторённого ключа «entities» из объекта списка №2",
+        BORIS_ITEM,
+        1,
+        "entities",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(EXTRACTION_DIFFERS))
+async def test_an_extraction_answer_whose_key_differs_is_asked_four_times_and_laid_aside(
+    sessions, journal, case
+):
+    spoil, what, piece, index, path = EXTRACTION_DIFFERS[case]
+    stand = sessions(Door(extraction=lambda request: spoil(honest(request))))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] * ATTEMPTS
+    assert placed(stand.storage) == [ANNA]
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert everything_laid(stand.storage) == [uri]
+    why = f"разбор ответа модели выбросил {what}; попыток: 4"
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {why}.\n{FROM_WHERE}\n\n"
+        f"{as_laid(piece)}"
+    )
+    details = file.extra_fields["unclassified"]["details"]
+    assert (details["loss"], details["field"], details["index"], details["keys"]) == (
+        "duplicate_key",
+        "entities",
+        index,
+        [path],
+    )
+    assert diff_adds(stand.storage, archive(1)) == [(ANNA, "entities"), (uri, "unclassified")]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    assert shape_lines(journal) == [
+        attempt_line(n, "duplicate_key") for n in range(1, ATTEMPTS + 1)
+    ] + [laid_line([uri])]
+
+
+def crooked(answer: str) -> str:
+    """The answer with its keys given again, its closing brace lost: `json_repair` reads it."""
+    return as_repeats(answer)[:-1]
+
+
+def repaired(answer: str) -> str:
+    """What the repair makes of the crooked answer, as JSON with no key given again."""
+    import json_repair
+
+    return json.dumps(json_repair.loads(crooked(answer)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["extraction", "merge"])
+async def test_a_crooked_answer_with_keys_given_again_goes_as_before(stands, no_waiting, way):
+    def door(answer) -> Door:
+        return Door(**{way: lambda request: answer(honest(request))})
+
+    seen = {}
+    for name, answer in (("crooked", crooked), ("repaired", repaired)):
+        stand = stands(door(answer), name)
+        await stand.extract([remember(1, "anna", "bob"), assistant(1)])
+        await stand.close()
+        seen[name] = (
+            [request.kind for request in stand.door.requests],
+            {
+                uri: MemoryFileUtils.read(stand.storage.files[uri], uri=uri).content
+                for uri in placed(stand.storage)
+            },
+            everything_laid(stand.storage),
+        )
+    assert seen["crooked"] == seen["repaired"]
+    # The repair keeps the last of the values: bob alone, without a word -- as before Ш9.
+    assert list(seen["crooked"][1]) != [ANNA, BOB]

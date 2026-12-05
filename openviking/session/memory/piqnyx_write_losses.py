@@ -524,16 +524,18 @@ def blocks_left_out_by_the_write(
     return left_out(merge_op, current, value)
 
 
-def failure_uris(failure: Dict[str, Any]) -> List[str]:
-    """The addresses a failure of the write speaks of."""
+def failure_uris(failure: Dict[str, Any]) -> List[Optional[str]]:
+    """The addresses a failure of the write speaks of; a patch with no place has none."""
     if failure["what"] == "operation":
         return list(failure["operation"].uris or [])
+    if failure["what"] == "unplaced":
+        return [None]
     return [failure["uri"]]
 
 
 def unclassified_of_write_failure(
     failure: Dict[str, Any],
-    uri: str,
+    uri: Optional[str],
     *,
     schema: Optional[MemoryTypeSchema],
     memory_root: str,
@@ -574,6 +576,21 @@ def unclassified_of_write_failure(
         fields = {failure["field"]: _dumped(failure["value"])}
         details["field"] = failure["field"]
         details["error"] = _field_error_words(error)
+    elif failure["what"] == "unplaced":
+        op = failure["operation"]
+        named = getattr(op, "_piqnyx_named_peer", None)
+        named_words = (
+            "модель собеседника не указала"
+            if named in (None, "")
+            else f"модель указала собеседника «{named}»"
+        )
+        why = f"место в памяти не определилось: {named_words}"
+        ordered = _memory_fields_in_order(op, schema)
+        content = "\n\n".join(value_words(name, value) for name, value in ordered.items())
+        kind, memory_type, action = _KIND_WRITE, op.memory_type, "write"
+        fields = {name: _dumped(value) for name, value in ordered.items()}
+        details["place"] = "not determined"
+        details["named_peer"] = named
     elif failure["what"] == "operation":
         op = failure["operation"]
         why = f"правка не легла при записи: {error_words(error)}"
@@ -584,7 +601,11 @@ def unclassified_of_write_failure(
         fields = {name: _dumped(value) for name, value in ordered.items()}
     else:
         file: MemoryFile = failure["file"]
-        why = f"удаление не удалось: {error_words(error)}"
+        why = (
+            "удаление не исполнено: в той же пачке правка без места в памяти"
+            if failure["what"] == "delete_skipped"
+            else f"удаление не удалось: {error_words(error)}"
+        )
         content = f"Предлагалось удалить {uri}; файл оставлен на месте."
         kind, action, fields = _KIND_WRITE, "delete", {}
         memory_type = file.memory_type or (file.extra_fields or {}).get("memory_type")
@@ -613,4 +634,6 @@ def failure_words(failure: Dict[str, Any], uri: str) -> str:
         return f"the field {failure['field']} of {uri}"
     if failure["what"] == "operation":
         return f"the operation on {uri}"
+    if failure["what"] == "unplaced":
+        return f"the operation with no place ({failure['operation'].memory_type})"
     return f"the delete of {uri}"

@@ -44,6 +44,7 @@ from piqnyx_memory_stand import (
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
+from openviking.message import Message, TextPart
 from openviking.service.task_tracker import TaskStatus
 from openviking.session import compressor_v3
 from openviking.session.compressor_v3 import SessionCompressorV3
@@ -1257,3 +1258,173 @@ def test_an_empty_field_of_a_file_that_is_there_keeps_the_first_block_at_once(st
     )
     assert laid.content == patch_words("", "talk", "goal")
     assert laid.intended_action == "edit"
+
+
+# Step 3: a patch the rule of isolation gave no place, and the deletes of its batch.
+
+
+def stranger_and_a_delete(request) -> str:
+    """The second extraction: boris of a peer nobody may write, and anna (page 1) deleted."""
+    return json.dumps(
+        {
+            "entities": [
+                {
+                    "page_id": 100,
+                    "category": "person",
+                    "name": "boris",
+                    "content": "# boris\nboris was spoken of.",
+                    "peer_id": "stranger",
+                }
+            ],
+            "delete_ids": [{"delete_page_id": 1, "replacement_page_id": None}],
+        }
+    )
+
+
+NO_PLACE_WHY = "место в памяти не определилось: модель указала собеседника «stranger»"
+
+
+def peer_message(i: int, text: str) -> Message:
+    """A user's message from the peer `main`: the session may write that peer's memory, and the
+    model is shown the field `peer_id`."""
+    return Message(id=f"u{i}", role="user", parts=[TextPart(text)], peer_id="main")
+
+
+SKIPPED_WHY = "удаление не исполнено: в той же пачке правка без места в памяти"
+
+
+@pytest.mark.asyncio
+async def test_a_patch_with_no_place_lies_in_the_own_memory_and_the_delete_goes_as_before(
+    sessions, merge_journal
+):
+    stand = sessions(Door(extraction=first_honest_then(stranger_and_a_delete)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [peer_message(2, "remember boris"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION]
+    # The delete goes as it went: our path writes it in a batch of its own, apart from the
+    # patch with no place (`split_request_by_merge_group`), and upstream's guard does not hold it.
+    assert ANNA not in stand.storage.files
+    assert [item["uri"] for item in diff(stand.storage, archive(2))["deletes"]] == [ANNA]
+    [(uri, patch)] = laid_in(stand.storage).items()
+    assert everything_laid(stand.storage) == [uri]
+    assert WRITE_FILE.match(file_name(uri))
+    assert patch.content == (
+        f"Неразобранное. Шаг: запись памяти. Что не удалось: {NO_PLACE_WHY}.\n{FROM_2}\n"
+        "Задумано: новый файл entities.\n\n"
+        "Поле category:\nperson\n\nПоле name:\nboris\n\nПоле content:\n# boris\nboris was spoken of."
+    )
+    mark = patch.extra_fields["unclassified"]
+    assert (mark["details"]["place"], mark["details"]["named_peer"]) == (
+        "not determined",
+        "stranger",
+    )
+    assert (mark["intended"]["uri"], mark["intended"]["action"]) == (None, "write")
+    assert (uri, "unclassified") in diff_adds(stand.storage, archive(2))
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert [line[1] for line in merge_journal if line[1].startswith(WRITE_LINE)] == [
+        f"{WRITE_LINE}: the operation with no place (entities) did not land ({NO_PLACE_WHY}); "
+        f"laid in unclassified: {uri}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_loop_without_the_setting_keeps_no_name_of_the_peer(sessions, upstream_loops):
+    stand = sessions(Door(extraction=first_honest_then(stranger_and_a_delete)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [peer_message(2, "remember boris"), assistant(2)], "t2")
+    await stand.close()
+
+    whys = [file.extra_fields["unclassified"]["why"] for file in laid_in(stand.storage).values()]
+    assert whys == ["место в памяти не определилось: модель собеседника не указала"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_upstreams_guard_holds_back_is_laid_on_record(monkeypatch, tmp_path):
+    # A file of no kind is deleted in the very batch of the patch with no place (both of the
+    # group of no peer and no kind): upstream's guard holds the delete back.
+    stand = MemoryStand(monkeypatch, tmp_path, door=Door())
+    carl = MemoryFile(
+        uri=CARL,
+        content="# carl\ncarl was spoken of.",
+        extra_fields={"category": "person", "name": "carl", "source_extraction_id": "ex1"},
+    )
+    stand.storage.files[CARL] = MemoryFileUtils.write(carl)
+    boris = ResolvedOperation(
+        memory_fields={"category": "person", "name": "boris", "content": "# boris"},
+        memory_type="entities",
+        uris=[],
+        source=MemoryOperationSource(extraction_id="ex1", archive_uri=archive(1), session_id="s1"),
+    )
+    updater = StreamingMemoryUpdater(
+        config=StreamingMemoryUpdaterConfig(
+            max_wait_seconds=0.05, timer_check_interval_seconds=0.01
+        )
+    )
+    result = await updater.submit(
+        MemoryUpdateRequest(
+            operations=ResolvedOperations(
+                upsert_operations=[boris], delete_file_contents=[carl], errors=[]
+            ),
+            messages=[remember(1, "carl"), assistant(1)],
+            ctx=stand.ctx,
+            metadata={"source_extraction_id": "ex1", "archive_uri": archive(1), "session_id": "s1"},
+        )
+    )
+    await updater.close()
+    OpenVikingConfigSingleton.reset_instance()
+
+    assert CARL in stand.storage.files
+    laid = laid_in(stand.storage)
+    record = next(
+        file
+        for file in laid.values()
+        if file.extra_fields["unclassified"]["intended"]["action"] == "delete"
+    )
+    assert record.content == (
+        f"Неразобранное. Шаг: запись памяти. Что не удалось: {SKIPPED_WHY}.\n"
+        f"{FROM_1}\n"
+        f"Задумано: удаление файла {CARL}.\n\n"
+        f"Предлагалось удалить {CARL}; файл оставлен на месте."
+    )
+    assert len(laid) == 2
+    assert set(laid) <= set(result.apply_result.written_uris)
+
+
+@pytest.mark.asyncio
+async def test_the_collector_tells_a_patch_with_no_place_and_the_deletes_it_kept_back(
+    monkeypatch, tmp_path
+):
+    async def write(place, collector):
+        place.mkdir()
+        stand = _write_stand(monkeypatch, place)
+        carl = MemoryFileUtils.read(stand.storage.files[CARL], uri=CARL)
+        carl.memory_type = "entities"
+        operations = ResolvedOperations(
+            upsert_operations=[
+                ResolvedOperation(
+                    memory_fields={"category": "person", "name": "boris", "content": "# boris"},
+                    memory_type="entities",
+                    uris=[],
+                )
+            ],
+            delete_file_contents=[carl],
+            errors=[],
+        )
+        kwargs = {} if collector is None else {"write_failures": collector}
+        result = await MemoryUpdater(registry=create_default_registry(), **kwargs).apply_operations(
+            operations, stand.ctx, extract_context=ExtractContext([])
+        )
+        OpenVikingConfigSingleton.reset_instance()
+        return stand, result
+
+    plain_stand, plain = await write(tmp_path / "plain", None)
+    collector: list = []
+    told_stand, told = await write(tmp_path / "told", collector)
+
+    assert _seen(told_stand, told) == _seen(plain_stand, plain)
+    assert CARL in told_stand.storage.files
+    assert [entry["what"] for entry in collector] == ["unplaced", "delete_skipped"]
+    assert collector[0]["operation"].memory_fields["name"] == "boris"
+    assert (collector[1]["uri"], collector[1]["file"].uri) == (CARL, CARL)

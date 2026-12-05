@@ -844,6 +844,7 @@ class MemoryUpdater:
             error_target = f"{resolved_op.memory_type}(page_id={resolved_op.page_id})"
             resolution_error = ValueError("Missing resolved URI")
             result.add_error(error_target, resolution_error)
+            self._tell_write_failure(what="unplaced", operation=resolved_op, error=resolution_error)
             tracer.error(
                 f"Skipping unresolved memory operation: {error_target}: {resolution_error}"
             )
@@ -901,6 +902,9 @@ class MemoryUpdater:
                 )
                 result.add_error(delete_uri, delete_error)
                 tracer.error(f"Skipping delete for {delete_uri}: {delete_error}")
+                self._tell_write_failure(
+                    what="delete_skipped", uri=delete_uri, file=file_content, error=delete_error
+                )
                 continue
             if delete_uri in upserted_uris:
                 tracer.info(

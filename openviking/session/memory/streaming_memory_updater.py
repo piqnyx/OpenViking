@@ -852,7 +852,11 @@ class StreamingMemoryUpdater:
                 failure["operation"] is op for op in failed_whole
             ):
                 continue
-            patch = failure["file"] if failure["what"] == "delete" else failure["operation"]
+            patch = (
+                failure["file"]
+                if failure["what"] in ("delete", "delete_skipped")
+                else failure["operation"]
+            )
             request = _request_of_patch(patch, requests)
             source_of_patch = getattr(patch, "source", None)
             metadata = dict(getattr(request, "metadata", None) or {})
@@ -860,7 +864,7 @@ class StreamingMemoryUpdater:
                 getattr(source_of_patch, "extraction_id", None)
                 or (
                     source_extraction_id_for_operation(patch)
-                    if failure["what"] != "delete"
+                    if isinstance(patch, ResolvedOperation)
                     else None
                 )
                 or metadata.get("source_extraction_id")

@@ -496,6 +496,9 @@ The final output of the model must strictly follow the JSON Schema format shown 
 
             for item in items:
                 item_dict = dict(item)
+                # piqnyx (PLAN-forma, кусок 4, шаг 3): whom the model named, as it named it --
+                # the rule of isolation takes `peer_id` out of a patch it finds no place for.
+                named_peer = item_dict.get("peer_id")
                 item_dict["memory_type"] = memory_type
                 try:
                     self._isolation_handler.fill_identity_fields(
@@ -554,6 +557,13 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         extract_context=self._extract_context,
                     )
 
+                if (
+                    not resolved_op.uris
+                    and getattr(self, "patch_repairs_then_aside", None) is not None
+                ):
+                    # piqnyx (PLAN-forma, кусок 4, шаг 3): kept for the write, which lays such a
+                    # patch aside (`MemoryUpdater`, `write_failures`); not dumped, copied along.
+                    resolved_op._piqnyx_named_peer = named_peer
                 upsert_operations.append(resolved_op)
 
         delete_ids = self._normalize_delete_ids(getattr(operations, "delete_ids", []) or [])

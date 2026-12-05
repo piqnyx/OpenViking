@@ -14,6 +14,11 @@ Three ways a patch failed to land without a word (Vit's decisions of 03.12 and 0
 3. A whole patch, or a delete, the write failed on. The patch is laid aside whole, the delete as
    a record of it; the step is not repeated.
 
+Taken out of a patch, a field is left «no change», as the model leaves a field it does not send;
+a delete of a file whose patch was taken out whole is held back, the file stays (кусок 4,
+починка after the independent reviewer: before, the field was erased from the file by the write
+of the patch's other fields, and the delete was done).
+
 The write tells of 2 and 3 through the collector our path gives it (`MemoryUpdater`,
 `write_failures`): a record a failure, `what` -- `field`, `operation` or `delete`. The things are
 laid through the updater (`StreamingMemoryUpdater.lay_unclassified`), in one queue with its
@@ -40,11 +45,20 @@ from openviking.session.memory.merge_op.patch_handler import (
     unescape_markers,
 )
 from openviking.session.memory.piqnyx_unclassified import Unclassified
+from openviking.telemetry import tracer
 
 NOT_FOUND = "not_found"
 MANY = "many"
 EMPTY = "empty"
 NEW_FILE = "new_file"
+# Why a delete was held back (`delete_skipped`): a patch of the batch had no place (upstream's
+# guard), or its replacement was set aside (кусок 4, починка).
+UNPLACED = "unplaced"
+REPLACEMENT_SET_ASIDE = "replacement_set_aside"
+_HELD_BECAUSE_WORDS = {
+    UNPLACED: "в той же пачке правка без места в памяти",
+    REPLACEMENT_SET_ASIDE: "замена не легла и лежит в «неразобранном»",
+}
 
 _STEP_OF_THE_WRITE = "запись памяти"
 _KIND_NOT_FOUND = "memory_patch_not_found"
@@ -95,6 +109,20 @@ class LeftOut:
     reason: str
 
 
+@dataclass
+class HeldDelete:
+    """A delete of a file whose patch of the same answer `set_patches_aside` took out whole
+    (кусок 4, починка): not done, the file stays -- as upstream's write keeps a file that a patch
+    of the same batch writes («Replace-with-same-name treated as Update»,
+    `MemoryUpdater.apply_operations`). `replacement_laid_aside`: blocks of that patch were set
+    aside, its replacement lies in «unclassified», and the delete is laid there on record; else
+    the patch changed nothing, and the delete is only held, as upstream's guard held it."""
+
+    file: MemoryFile
+    uri: str
+    replacement_laid_aside: bool
+
+
 def _blocks_of(value: Any) -> List[SearchReplaceBlock]:
     """The blocks of a patch value, the way the loop's check reads them
     (`ExtractLoop._validate_patch_operations`)."""
@@ -117,6 +145,13 @@ def _puts_back(block: SearchReplaceBlock) -> bool:
 
 def _changes_nothing(blocks: Sequence[SearchReplaceBlock]) -> bool:
     return all(_puts_back(block) for block in blocks)
+
+
+def _same(one: SearchReplaceBlock, other: SearchReplaceBlock) -> bool:
+    """The two blocks are one and the same: the same text to search, the same to put (кусок 4,
+    починка). The write lays such copies as one, and each copy holds the very letters the
+    other does."""
+    return one.search == other.search and one.replace == other.replace
 
 
 def _why_it_did_not_land(current: str, blocks: Sequence[SearchReplaceBlock]) -> str:
@@ -142,14 +177,20 @@ def left_out(merge_op: Any, current: Any, value: Any) -> Optional[LeftOut]:
     are left out. A file that is there: a patch that changes nothing (or fails) leaves out every
     block but those that put back what they search for; one that changes something leaves out
     each block without which it ends the same. None -- nothing is left out, or the value is no
-    patch."""
+    patch.
+
+    The same block given more than once (`_same`) is judged with its copies (кусок 4, починка):
+    without them all the patch ends the same -- none of them landed; else all of them did, as
+    each holds the letters the landed one laid. A copy of the first block of a new file is not
+    left out either."""
     blocks = _blocks_of(value) if isinstance(value, (StrPatch, dict)) else []
     if not blocks:
         return None
     if current is None:
-        if len(blocks) < 2:
+        rest = [block for block in blocks[1:] if not _same(block, blocks[0])]
+        if not rest:
             return None
-        return LeftOut(list(blocks[1:]), len(blocks), True, NEW_FILE)
+        return LeftOut(rest, len(blocks), True, NEW_FILE)
     counted = [block for block in blocks if not _puts_back(block)]
     if not counted:
         return None
@@ -167,7 +208,7 @@ def left_out(merge_op: Any, current: Any, value: Any) -> Optional[LeftOut]:
         missing = [
             block
             for block in counted
-            if laid([other for other in blocks if other is not block]) == whole
+            if laid([other for other in blocks if not _same(other, block)]) == whole
         ]
     if not missing:
         return None
@@ -249,12 +290,20 @@ def blocks_errors(
     return errors
 
 
-def _would_change(op: ResolvedOperation, schema: MemoryTypeSchema) -> bool:
+def _would_change(
+    op: ResolvedOperation, schema: MemoryTypeSchema, left_unchanged: Sequence[str] = ()
+) -> bool:
     """Whether the fields the operation still carries change the file it was checked against,
     each merged as the write merges it (`MemoryUpdater._apply_upsert`). A field whose merge
-    fails would change it: the write tries it, and tells of it if it fails."""
+    fails would change it: the write tries it, and tells of it if it fails. The fields the
+    setting aside left «no change» (`left_unchanged`) are not looked at, as a field taken out
+    of the operation was not."""
     for field_def in schema.fields:
-        if field_def.merge_op != MergeOp.PATCH or field_def.name not in op.memory_fields:
+        if (
+            field_def.merge_op != MergeOp.PATCH
+            or field_def.name not in op.memory_fields
+            or field_def.name in left_unchanged
+        ):
             continue
         current = _current_of(op, field_def.name)
         try:
@@ -274,7 +323,7 @@ def set_patches_aside(
     *,
     schemas: Dict[str, MemoryTypeSchema],
     attempts: int,
-) -> List[SetAsidePatch]:
+) -> List[Any]:
     """Take out of `operations` the blocks the write would not lay, and give back those that
     carry something to lose.
 
@@ -285,17 +334,31 @@ def set_patches_aside(
     one the write would lay after all stays as it is. An operation left with nothing that
     changes its file is taken out whole: it is not written for nothing.
 
+    A field is taken out of a patch as «no change» (кусок 4, починка): None, the value the
+    parse gives every field the model does not send, which the write takes for «keep what is
+    there» (`_leave_unchanged`). Taken out of the patch's fields, it would be erased from the
+    file by the write of the patch's other fields.
+
+    A delete of an address whose operation was taken out whole, that no operation left writes,
+    is held back (кусок 4, починка): out of `operations`, given back as a `HeldDelete` after the
+    patches (`_hold_the_deletes`).
+
     New files and empty fields, at once (nothing to mend): a patch of several blocks keeps the
     first, as the write takes it, and the others are given back."""
-    set_aside: List[SetAsidePatch] = []
+    set_aside: List[Any] = []
     touched: List[ResolvedOperation] = []
+    # The fields left «no change», an operation and a name each; the operations whose blocks
+    # were set aside.
+    left_unchanged: List[tuple] = []
+    laid_for: List[ResolvedOperation] = []
     for error in patch_errors:
         op = next(
             (
                 candidate
                 for candidate in operations.upsert_operations
                 if candidate.old_memory_file_content is not None
-                and error["field"] in candidate.memory_fields
+                # A field left «no change» is not one to take out again (as one taken out was not).
+                and candidate.memory_fields.get(error["field"]) is not None
                 and (candidate.uris[0] if candidate.uris else candidate.old_memory_file_content.uri)
                 == error["uri"]
                 and candidate.page_id == error["page_id"]
@@ -308,7 +371,7 @@ def set_patches_aside(
         value = op.memory_fields[name]
         blocks = _blocks_of(value)
         if not blocks or _changes_nothing(blocks):
-            op.memory_fields.pop(name)
+            _leave_unchanged(op, name, left_unchanged)
             if not any(op is known for known in touched):
                 touched.append(op)
             continue
@@ -333,9 +396,11 @@ def set_patches_aside(
                 blocks=[block for block in blocks if not any(block is gone for gone in out.blocks)]
             )
         else:
-            op.memory_fields.pop(name)
+            _leave_unchanged(op, name, left_unchanged)
         if not any(op is known for known in touched):
             touched.append(op)
+        if not any(op is known for known in laid_for):
+            laid_for.append(op)
         set_aside.append(
             SetAsidePatch(
                 operation=before,
@@ -369,13 +434,73 @@ def set_patches_aside(
                     out_of=out.out_of,
                 )
             )
+    taken_out: List[ResolvedOperation] = []
     for op in touched:
         schema = schemas.get(op.memory_type)
-        if schema is not None and not _would_change(op, schema):
+        unchanged = [name for known, name in left_unchanged if known is op]
+        if schema is not None and not _would_change(op, schema, unchanged):
             operations.upsert_operations = [
                 kept for kept in operations.upsert_operations if kept is not op
             ]
+            taken_out.append(op)
+    set_aside.extend(_hold_the_deletes(operations, taken_out, laid_for))
     return set_aside
+
+
+def _leave_unchanged(op: ResolvedOperation, name: str, left_unchanged: List[tuple]) -> None:
+    """Take a field out of a patch as «no change»: None, as the parse gives a field the model
+    does not send (the fields a patch may change are optional, None by default --
+    `SchemaModelGenerator.create_flat_data_model`). Only a field that carried blocks comes here,
+    and blocks are given only to a string field merged as a patch (`PatchOp`); the write merges
+    None onto it as the value that is there (`PatchOp.apply`, «Case 3»)."""
+    op.memory_fields[name] = None
+    left_unchanged.append((op, name))
+
+
+def _hold_the_deletes(
+    operations: ResolvedOperations,
+    taken_out: List[ResolvedOperation],
+    laid_for: List[ResolvedOperation],
+) -> List[HeldDelete]:
+    """The deletes of the addresses the operations taken out whole would have written, when no
+    operation left writes them, matched as upstream's guard matches a delete with what the
+    batch wrote (`_same_batch_delete_conflict_key`): taken out of `operations` with their
+    replacement (`delete_replacements`), and given back. Had the operation been written, the
+    guard would have kept the file (`MemoryUpdater.apply_operations`); with it taken out, the
+    delete would have been done, and the file lost, its replacement only in «unclassified»."""
+    if not taken_out or not operations.delete_file_contents:
+        return []
+    # Read here: the write's module is not imported by this one at its top.
+    from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
+
+    written = {
+        _same_batch_delete_conflict_key(uri)
+        for op in operations.upsert_operations
+        for uri in op.uris or []
+    }
+    laid_of: Dict[str, bool] = {}
+    for op in taken_out:
+        for uri in op.uris or []:
+            key = _same_batch_delete_conflict_key(uri)
+            if key not in written:
+                laid_of[key] = laid_of.get(key, False) or any(op is known for known in laid_for)
+    held: List[HeldDelete] = []
+    kept: List[MemoryFile] = []
+    for file in operations.delete_file_contents:
+        key = _same_batch_delete_conflict_key(file.uri) if file.uri else None
+        if key is None or key not in laid_of:
+            kept.append(file)
+            continue
+        held.append(HeldDelete(file=file, uri=file.uri, replacement_laid_aside=laid_of[key]))
+        operations.delete_replacements.pop(file.uri, None)
+        if not laid_of[key]:
+            tracer.info(
+                f"[piqnyx_write_losses] holding back the delete of {file.uri}: the patch of the "
+                "same file in this answer changed nothing and was taken out (the file stays, as "
+                "upstream's guard keeps it)"
+            )
+    operations.delete_file_contents = kept
+    return held
 
 
 def _dumped(value: Any) -> Any:
@@ -491,6 +616,79 @@ def _left_out_words(name: str, reason: str, *, new_file: bool = False) -> str:
     return f"правка «найди и замени» поля {name} не нашла текст в файле"
 
 
+# What a loop set aside, in the words of its log line (кусок 4, починка): a subject and, after
+# the attempts of a patch that searched its text, the rest.
+_SET_ASIDE_LOG_WORDS = {
+    NOT_FOUND: ("patch(es) found no text to replace", ""),
+    MANY: ("patch(es) found their text more than once", ""),
+    EMPTY: ("patch(es) had no text to search", ""),
+}
+_NEW_FILE_LOG_WORDS = ("patch(es) of a new file", ": the write takes the first block alone")
+_EMPTY_FIELD_LOG_WORDS = ("patch(es) of an empty field", ": the write takes the first block alone")
+_HELD_LOG_WORDS = "delete(s) held back: the replacement lies in unclassified"
+
+
+def set_aside_words(items: Sequence[Any]) -> str:
+    """What a loop set aside and is laid (`SetAsidePatch`, `HeldDelete`), in the words of the
+    log line, «; » between the kinds: the number of attempts only of the patches that searched
+    their text (`attempts`); a patch of a new file or of an empty field -- that the write takes
+    its first block alone; a delete held back. Any mix of them, any number (кусок 4, починка)."""
+    counts: Dict[str, int] = {}
+    for item in items:
+        if isinstance(item, HeldDelete):
+            words = _HELD_LOG_WORDS
+        else:
+            if item.reason == NEW_FILE:
+                subject, rest = (
+                    _NEW_FILE_LOG_WORDS
+                    if item.operation.old_memory_file_content is None
+                    else _EMPTY_FIELD_LOG_WORDS
+                )
+            else:
+                subject, rest = _SET_ASIDE_LOG_WORDS[item.reason]
+            tried = f" after {item.attempts} attempts" if item.attempts is not None else ""
+            words = f"{subject}{tried}{rest}"
+        counts[words] = counts.get(words, 0) + 1
+    return "; ".join(f"{count} {words}" for words, count in counts.items())
+
+
+def to_be_laid(items: Sequence[Any]) -> List[Any]:
+    """What of a loop's set aside goes to «unclassified»: every patch, and a delete held back
+    whose replacement was set aside; a delete held with a patch that changed nothing is only
+    held (`HeldDelete`)."""
+    return [
+        item for item in items if not isinstance(item, HeldDelete) or item.replacement_laid_aside
+    ]
+
+
+def unclassified_of_held_delete(
+    item: HeldDelete,
+    *,
+    step: str,
+    memory_root: str,
+    source: Source,
+    peer_id: Optional[str] = None,
+) -> Unclassified:
+    """A delete held back (`HeldDelete`), as a record for «unclassified»: the very record of a
+    delete the write held back (`delete_skipped`), the reason -- its replacement did not land
+    and lies in «unclassified». `step` -- the loop it came from."""
+    return unclassified_of_write_failure(
+        {
+            "what": "delete_skipped",
+            "uri": item.uri,
+            "file": item.file,
+            "error": None,
+            "because": REPLACEMENT_SET_ASIDE,
+        },
+        item.uri,
+        schema=None,
+        memory_root=memory_root,
+        source=source,
+        peer_id=peer_id,
+        step=step,
+    )
+
+
 _WRITE_REASON_WORDS = {
     NOT_FOUND: "текст для поиска не найден в файле",
     MANY: "текст для поиска встречается в файле не один раз",
@@ -541,10 +739,12 @@ def unclassified_of_write_failure(
     memory_root: str,
     source: Source,
     peer_id: Optional[str] = None,
+    step: str = _STEP_OF_THE_WRITE,
 ) -> Unclassified:
     """A failure of the write at the address `uri`, as a thing for «unclassified»: a field
     (case 2), blocks of a field's patch it did not lay (`blocks`), a whole operation or a delete
-    (case 3)."""
+    (case 3). A delete held back (`delete_skipped`) says why (`because`: a patch with no place,
+    as by default, or a replacement set aside); `step` -- the write, unless a loop held it."""
     error = failure.get("error")
     details: Dict[str, Any] = {
         "error": error_words(error) if error is not None else None,
@@ -602,7 +802,7 @@ def unclassified_of_write_failure(
     else:
         file: MemoryFile = failure["file"]
         why = (
-            "удаление не исполнено: в той же пачке правка без места в памяти"
+            f"удаление не исполнено: {_HELD_BECAUSE_WORDS[failure.get('because', UNPLACED)]}"
             if failure["what"] == "delete_skipped"
             else f"удаление не удалось: {error_words(error)}"
         )
@@ -612,7 +812,7 @@ def unclassified_of_write_failure(
     return Unclassified(
         content=content,
         kind=kind,
-        step=_STEP_OF_THE_WRITE,
+        step=step,
         why=why,
         memory_root=memory_root,
         archive_uri=source.archive_uri,

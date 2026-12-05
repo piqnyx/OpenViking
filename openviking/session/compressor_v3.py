@@ -51,8 +51,12 @@ from openviking.session.memory.piqnyx_answer_shape import (
 )
 from openviking.session.memory.piqnyx_unclassified import memory_root_of
 from openviking.session.memory.piqnyx_write_losses import (
+    HeldDelete,
     SetAsidePatch,
     Source,
+    set_aside_words,
+    to_be_laid,
+    unclassified_of_held_delete,
     unclassified_of_set_aside,
 )
 from openviking.session.memory.session_extract_context_provider import (
@@ -591,8 +595,9 @@ class SessionCompressorV3:
         attempts = retries + 1
         attempt = 0
         isolation_handler: Optional[MemoryIsolationHandler] = None
-        # piqnyx (PLAN-forma, кусок 4): the patches the last attempt's loop set aside.
-        set_aside: List[SetAsidePatch] = []
+        # piqnyx (PLAN-forma, кусок 4): the patches the last attempt's loop set aside (and the
+        # deletes it held back with them, кусок 4, починка).
+        set_aside: List[SetAsidePatch | HeldDelete] = []
 
         async def one_attempt():
             nonlocal attempt, isolation_handler, set_aside
@@ -1300,7 +1305,7 @@ async def _lay_the_losses_aside(
 
 async def _lay_the_patches_aside(
     updater: Any,
-    set_aside: List[SetAsidePatch],
+    set_aside: List[SetAsidePatch | HeldDelete],
     *,
     ctx: RequestContext,
     archive_uri: Optional[str],
@@ -1311,7 +1316,14 @@ async def _lay_the_patches_aside(
     """piqnyx (PLAN-forma, кусок 4): the extraction's «find and replace» patches that did not
     find their text after the asks to mend them go to the folder «unclassified» of their file's
     memory, a file a patch, through the updater (`lay_unclassified`). Laid before `submit`, as
-    the losses of step Ш4 are. Gives back the address of each file."""
+    the losses of step Ш4 are. Gives back the address of each file.
+
+    (кусок 4, починка): so does a record of each delete the loop held back with a replacement
+    set aside (`HeldDelete`); a delete held with a patch that changed nothing is only held. The
+    log line says what was laid, of any mix (`set_aside_words`)."""
+    laid_aside = to_be_laid(set_aside)
+    if not laid_aside:
+        return []
     source = Source(
         archive_uri=archive_uri,
         session_id=session_id,
@@ -1320,10 +1332,15 @@ async def _lay_the_patches_aside(
         trace_id=tracer.get_trace_id(),
     )
     items = []
-    for patch in set_aside:
+    for patch in laid_aside:
         peer_id = _peer_id_from_uri(patch.uri)
+        lay = (
+            unclassified_of_held_delete
+            if isinstance(patch, HeldDelete)
+            else unclassified_of_set_aside
+        )
         items.append(
-            unclassified_of_set_aside(
+            lay(
                 patch,
                 step="вытаскивание памяти",
                 memory_root=memory_root_of(patch.uri) or _memory_root_of_group(ctx, peer_id),
@@ -1333,10 +1350,8 @@ async def _lay_the_patches_aside(
         )
     uris = await updater.lay_unclassified(items, ctx=ctx)
     logger.warning(
-        "[v3_patch_merge] memory extraction: %d patch(es) found no text to replace after %d "
-        "attempts; laid in unclassified: %s",
-        len(set_aside),
-        max(patch.attempts for patch in set_aside),
+        "[v3_patch_merge] memory extraction: %s; laid in unclassified: %s",
+        set_aside_words(laid_aside),
         list(dict.fromkeys(uris)),
     )
     return uris

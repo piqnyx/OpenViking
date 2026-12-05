@@ -61,10 +61,14 @@ from openviking.session.memory.piqnyx_unclassified import (
     put_unclassified,
 )
 from openviking.session.memory.piqnyx_write_losses import (
+    HeldDelete,
     SetAsidePatch,
     Source,
     failure_uris,
     failure_words,
+    set_aside_words,
+    to_be_laid,
+    unclassified_of_held_delete,
     unclassified_of_set_aside,
     unclassified_of_write_failure,
 )
@@ -180,13 +184,14 @@ class MergePatchesAside:
     """piqnyx (PLAN-forma, кусок 4): a group whose merge answer held «find and replace»
     patches that did not find their text after the asks to mend them. The rest of the answer
     went into the merge; these (`patches`) go to the folder «unclassified». The group's patches
-    tell whose answer it was."""
+    tell whose answer it was. (кусок 4, починка): with them -- the deletes the loop held back
+    (`HeldDelete`)."""
 
     peer_id: str | None
     memory_type: str
     operations: list[ResolvedOperation]
     delete_files: list[MemoryFile]
-    patches: list[SetAsidePatch]
+    patches: list[SetAsidePatch | HeldDelete]
 
 
 @dataclass(slots=True)
@@ -764,12 +769,19 @@ class StreamingMemoryUpdater:
         their file's memory, a file a patch (`unclassified_of_set_aside`). An answer of the merge
         speaks for its whole group, as `_lay_the_losses_aside` takes it: its source is every
         request whose patches were in the group (none found -- every request of the batch);
-        each of them is told of each file."""
+        each of them is told of each file.
+
+        (кусок 4, починка): so does a record of each delete the loop held back with a
+        replacement set aside (`HeldDelete`); a delete held with a patch that changed nothing is
+        only held. The log line says what was laid, of any mix (`set_aside_words`)."""
         ctx = requests[0].ctx
         # The merge's answer came in the batch's own trace (`StreamingBatcher.flush`).
         trace_id = get_trace_id() or None
         entries: list[dict[str, Any]] = []
         for group in patches_aside:
+            laid_aside = to_be_laid(group.patches)
+            if not laid_aside:
+                continue
             sources: list[MemoryUpdateRequest] = []
             for patch in [*group.operations, *group.delete_files]:
                 request = _request_of_patch(patch, requests)
@@ -794,7 +806,11 @@ class StreamingMemoryUpdater:
                 trace_id=trace_id,
             )
             items = [
-                unclassified_of_set_aside(
+                (
+                    unclassified_of_held_delete
+                    if isinstance(patch, HeldDelete)
+                    else unclassified_of_set_aside
+                )(
                     patch,
                     step="слияние памяти",
                     memory_root=(
@@ -803,7 +819,7 @@ class StreamingMemoryUpdater:
                     source=source,
                     peer_id=group.peer_id,
                 )
-                for patch in group.patches
+                for patch in laid_aside
             ]
             uris = list(dict.fromkeys(await self.lay_unclassified(items, ctx=ctx)))
             for uri in uris:
@@ -817,12 +833,10 @@ class StreamingMemoryUpdater:
                         }
                     )
             logger.warning(
-                "[streaming_memory_updater] memory merge of %s (%s): %d patch(es) found no text "
-                "to replace after %d attempts; laid in unclassified: %s",
+                "[streaming_memory_updater] memory merge of %s (%s): %s; laid in unclassified: %s",
                 group.memory_type,
                 f"peer={group.peer_id}" if group.peer_id else "peer=self",
-                len(group.patches),
-                max(patch.attempts for patch in group.patches),
+                set_aside_words(laid_aside),
                 uris,
             )
         return entries
@@ -1127,7 +1141,7 @@ async def merge_memory_operations(
     registry = registry or create_default_registry()
     # piqnyx (PLAN-forma, кусок 4): what each group's merge took out of its answer, when the
     # caller lays it aside.
-    set_aside_of: dict[tuple[str | None, str], list[SetAsidePatch]] = {
+    set_aside_of: dict[tuple[str | None, str], list[SetAsidePatch | HeldDelete]] = {
         key: [] for key in all_group_keys
     }
     merge_results = await asyncio.gather(
@@ -1298,7 +1312,7 @@ async def merge_one_memory_type_operations(
     registry: MemoryTypeRegistry | None = None,
     peer_id: str | None = None,
     trace_console: bool = False,
-    set_aside: list[SetAsidePatch] | None = None,
+    set_aside: list[SetAsidePatch | HeldDelete] | None = None,
 ) -> ResolvedOperations:
     """piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
     patch the main time and three more, and what it then takes out of the answer is put in
@@ -1487,7 +1501,8 @@ async def merge_one_memory_type_operations(
     )
     if not merged.upsert_operations and not merged.delete_file_contents and not taken_out:
         # piqnyx (PLAN-forma, кусок 4): an answer whose patches were taken out to be laid aside
-        # is not one that holds nothing.
+        # is not one that holds nothing; nor is one whose delete was held back with them
+        # (кусок 4, починка: the delete and the patch of the same file were in the answer).
         # piqnyx (PLAN-neraz): an answer that can be read and holds nothing lays an empty list
         # in place of the group's patches. That is lawful only when the patches change
         # nothing; when they would change the memory, it is an answer that cannot be used,
@@ -1549,7 +1564,7 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     peer_id = kwargs.get("peer_id")
     # piqnyx (PLAN-forma, кусок 4): the caller's list gets what the last attempt set aside.
     set_aside = kwargs.pop("set_aside", None)
-    set_aside_of_last: list[SetAsidePatch] = []
+    set_aside_of_last: list[SetAsidePatch | HeldDelete] = []
 
     async def one_attempt() -> ResolvedOperations:
         nonlocal attempt, set_aside_of_last

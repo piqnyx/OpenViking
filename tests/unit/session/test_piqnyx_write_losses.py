@@ -362,7 +362,7 @@ async def test_an_extraction_patch_whose_text_is_in_another_file_says_so(session
 
 
 @pytest.mark.asyncio
-async def test_an_extraction_patch_found_twice_says_so(sessions):
+async def test_an_extraction_patch_found_twice_says_so(sessions, journal):
     stand = sessions(Door(extraction=first_honest_then(patching("anna", NEW_WORDS))))
     await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
     before = stand.storage.files[ANNA]
@@ -371,12 +371,20 @@ async def test_an_extraction_patch_found_twice_says_so(sessions):
 
     assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS
     assert stand.storage.files[ANNA] == before
-    [file] = laid_in(stand.storage).values()
+    [(uri, file)] = laid_in(stand.storage).items()
     why = (
         f"правка «найди и замени» поля content нашла текст в файле не один раз; попыток: {ATTEMPTS}"
     )
     assert file.extra_fields["unclassified"]["why"] == why
     assert file.extra_fields["unclassified"]["details"]["reason"] == "many"
+    # piqnyx (кусок 4, починка): the line says what was so, not «found no text».
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == [
+        (
+            "WARNING",
+            f"{EXTRACTION_LINE}: 1 patch(es) found their text more than once after {ATTEMPTS} "
+            f"attempts; laid in unclassified: {[uri]}",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -1085,7 +1093,9 @@ async def test_a_merge_patch_whose_one_block_never_lands_writes_the_rest_and_lay
 
 
 @pytest.mark.asyncio
-async def test_a_block_with_no_text_to_search_is_mended_three_times_and_laid_aside(sessions):
+async def test_a_block_with_no_text_to_search_is_mended_three_times_and_laid_aside(
+    sessions, journal
+):
     stand = sessions(Door(extraction=first_honest_then(patching_blocks(("", NEW_WORDS)))))
     await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
     before = stand.storage.files[ANNA]
@@ -1103,6 +1113,14 @@ async def test_a_block_with_no_text_to_search_is_mended_three_times_and_laid_asi
         f"Задумано: правка файла entities, {ANNA}.\n\n{patch_words('', NEW_WORDS)}"
     )
     assert file.extra_fields["unclassified"]["details"]["reason"] == "empty"
+    # piqnyx (кусок 4, починка): the line says what was so, not «found no text».
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == [
+        (
+            "WARNING",
+            f"{EXTRACTION_LINE}: 1 patch(es) had no text to search after {ATTEMPTS} attempts; "
+            f"laid in unclassified: {[uri]}",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -1428,3 +1446,715 @@ async def test_the_collector_tells_a_patch_with_no_place_and_the_deletes_it_kept
     assert [entry["what"] for entry in collector] == ["unplaced", "delete_skipped"]
     assert collector[0]["operation"].memory_fields["name"] == "boris"
     assert (collector[1]["uri"], collector[1]["file"].uri) == (CARL, CARL)
+
+
+# Кусок 4, починка после проверяющего (06.12): four troubles of the pieces above.
+
+NOT_FOUND_WORDS = f"patch(es) found no text to replace after {ATTEMPTS} attempts"
+NEW_FILE_WORDS = "patch(es) of a new file: the write takes the first block alone"
+HELD_WORDS = "delete(s) held back: the replacement lies in unclassified"
+HELD_WHY = "удаление не исполнено: замена не легла и лежит в «неразобранном»"
+MERGE_LINE = "[streaming_memory_updater] memory merge of entities (peer=self)"
+
+
+def laid_by_reason(storage) -> dict:
+    """The files of «unclassified» by the reason of their mark (`details.reason`), a list each."""
+    found: dict = {}
+    for uri, file in laid_in(storage).items():
+        found.setdefault(file.extra_fields["unclassified"]["details"].get("reason"), []).append(uri)
+    return found
+
+
+def page_of(request, name: str) -> int:
+    """The page_id the request shows the file of the entity `name` under (its read result)."""
+    return int(re.search(rf'"name": "{name}",[^{{}}]*?"page_id": (\d+)', request.text).group(1))
+
+
+# 1. Laying aside does not fail the task on any mix of what a loop set aside, and its line
+#    says what was so: attempts only of the patches that searched their text.
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_setting_aside_a_patch_mended_and_a_new_file_lays_both(
+    sessions, journal
+):
+    def answer(request):
+        body_ = json.loads(honest(request))
+        for item in body_["entities"]:
+            if item["name"] == "anna":
+                item["content"] = blocks(MISSING, NEW_WORDS)
+            else:
+                item["content"] = blocks_of(("", "# bob\nfirst."), ("", "second."))
+        return json.dumps(body_)
+
+    stand = sessions(Door(extraction=first_honest_then(answer)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    assert body(stand.storage, BOB) == "# bob\nfirst."
+    by_reason = laid_by_reason(stand.storage)
+    assert sorted(by_reason) == ["new_file", "not_found"]
+    uris = by_reason["not_found"] + by_reason["new_file"]
+    assert all(uri in [add[0] for add in diff_adds(stand.storage, archive(2))] for uri in uris)
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == [
+        (
+            "WARNING",
+            f"{EXTRACTION_LINE}: 1 {NOT_FOUND_WORDS}; 1 {NEW_FILE_WORDS}; laid in unclassified: "
+            f"{uris}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("anna",), ("anna", "bob")])
+async def test_an_extraction_setting_aside_only_new_files_lays_them_and_says_so(
+    sessions, journal, names
+):
+    def answer(request):
+        body_ = json.loads(entities(*names))
+        for item in body_["entities"]:
+            name = item["name"]
+            item["content"] = blocks_of(("", f"# {name}\nfirst."), ("", "second."))
+        return json.dumps(body_)
+
+    def merge(request):
+        body_ = json.loads(entities(*names))
+        for item in body_["entities"]:
+            item["content"] = f"# {item['name']}\nfirst."
+        return json.dumps(body_)
+
+    stand = sessions(Door(extraction=answer, merge=merge))
+    await stand.run(1, [remember(1, *names), assistant(1)], "t1")
+    await stand.close()
+
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    for name in names:
+        uri = f"{USER_ROOT}/entities/person/{name}.md"
+        assert body(stand.storage, uri) == f"# {name}\nfirst."
+    laid = laid_in(stand.storage)
+    by_target = {
+        file.extra_fields["unclassified"]["intended"]["uri"]: uri for uri, file in laid.items()
+    }
+    uris = [by_target[f"{USER_ROOT}/entities/person/{name}.md"] for name in names]
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == [
+        (
+            "WARNING",
+            f"{EXTRACTION_LINE}: {len(names)} {NEW_FILE_WORDS}; laid in unclassified: {uris}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_setting_aside_a_patch_mended_and_a_new_file_lays_both(
+    sessions, merge_journal
+):
+    def merge(request):
+        answer = json.loads(merge_answer(blocks(MISSING, NEW_WORDS)))
+        answer["entities"][1]["content"] = blocks_of(("", "# bob\nfirst."), ("", "second."))
+        return json.dumps(answer)
+
+    stand = sessions(Door(extraction=first_honest_then(anna_and_bob), merge=merge))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    assert body(stand.storage, BOB) == "# bob\nfirst."
+    by_reason = laid_by_reason(stand.storage)
+    assert sorted(by_reason) == ["new_file", "not_found"]
+    uris = by_reason["not_found"] + by_reason["new_file"]
+    assert [line for line in merge_journal if line[1].startswith(f"{MERGE_LINE}:")] == [
+        (
+            "WARNING",
+            f"{MERGE_LINE}: 1 {NOT_FOUND_WORDS}; 1 {NEW_FILE_WORDS}; laid in unclassified: {uris}",
+        )
+    ]
+
+
+def test_the_words_of_the_line_for_a_patch_of_an_empty_field():
+    from openviking.session.memory.piqnyx_write_losses import (
+        NEW_FILE,
+        SetAsidePatch,
+        set_aside_words,
+    )
+
+    old = MemoryFile(uri=ANNA, content="# anna", extra_fields={"name": "anna"})
+    item = SetAsidePatch(
+        operation=ResolvedOperation(
+            old_memory_file_content=old, memory_fields={}, memory_type="events", uris=[ANNA]
+        ),
+        uri=ANNA,
+        field="goal",
+        value=StrPatch(blocks=[SearchReplaceBlock(search="", replace="talk")]),
+        reason=NEW_FILE,
+        attempts=None,
+        out_of=2,
+    )
+    assert set_aside_words([item, item]) == (
+        "2 patch(es) of an empty field: the write takes the first block alone"
+    )
+    item.attempts = ATTEMPTS
+    assert set_aside_words([item]) == (
+        f"1 patch(es) of an empty field after {ATTEMPTS} attempts: the write takes the first "
+        "block alone"
+    )
+
+
+# 2. A field that did not land stays in the file as it was when the patch is written for
+#    another field: taken out as «no change», the way the model leaves a field it does not send.
+
+
+def an_event_answer(summary, goal):
+    def answer(request):
+        body_ = json.loads(honest(request))
+        event = an_event(summary)
+        event["goal"] = goal
+        body_["events"] = [event]
+        return json.dumps(body_)
+
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_an_event_whose_summary_never_lands_keeps_it_and_takes_the_new_goal(sessions):
+    asked: list = []
+
+    def door(request):
+        asked.append(request)
+        if len(asked) == 1:
+            return an_event_answer("anna was met.", "meet")(request)
+        return an_event_answer(blocks(MISSING, NEW_WORDS), "meet again")(request)
+
+    stand = sessions(Door(extraction=door), kind=EventsStand)
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    [event] = [uri for uri in placed(stand.storage) if uri.startswith(EVENT_ROOT)]
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    # The first run, then the second: the main answer, the read of the event it names, and
+    # three asks to mend its summary.
+    assert kinds(stand) == [EXTRACTION] * (1 + 1 + ATTEMPTS)
+    after = MemoryFileUtils.read(stand.storage.files[event], uri=event)
+    assert (after.extra_fields["summary"], after.extra_fields["goal"]) == (
+        "anna was met.",
+        "meet again",
+    )
+    assert after.content.startswith("# Summary\nanna was met.\n")
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert NOT_FOUND_FILE.match(file_name(uri))
+    assert file.extra_fields["unclassified"]["details"]["field"] == "summary"
+    assert file.content.endswith(patch_words(MISSING, NEW_WORDS, "summary"))
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+IDENTITY = f"{USER_ROOT}/identity.md"
+
+
+class IdentityStand(SessionStand):
+    POLICY = {"memory_types": ["entities", "identity"], "working_memory": {"enabled": False}}
+
+
+def identity_answer(**fields):
+    """An answer of the extraction or of the merge: the agent's identity with `fields`."""
+
+    def answer(request):
+        return json.dumps(
+            {"entities": [], "identity": [{"name": "Eva", **fields}], "delete_ids": []}
+        )
+
+    return answer
+
+
+def identity_of(storage) -> dict:
+    return MemoryFileUtils.read(storage.files[IDENTITY], uri=IDENTITY).extra_fields
+
+
+@pytest.mark.asyncio
+async def test_an_identity_merge_whose_vibe_never_lands_keeps_it_and_takes_the_creature(
+    sessions,
+):
+    stand = sessions(
+        Door(
+            extraction=identity_answer(page_id=100, creature="AI", vibe="calm"),
+            merge=merge_by(
+                identity_answer(page_id=1, creature="AI", vibe="calm"),
+                identity_answer(page_id=1, creature="robot", vibe=blocks(MISSING, "stormy")),
+            ),
+        ),
+        kind=IdentityStand,
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    assert (identity_of(stand.storage)["creature"], identity_of(stand.storage)["vibe"]) == (
+        "AI",
+        "calm",
+    )
+    stand.door.extraction = identity_answer(page_id=100, creature="robot")
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE, EXTRACTION] + [MERGE] * ATTEMPTS
+    after = identity_of(stand.storage)
+    assert (after["creature"], after["vibe"]) == ("robot", "calm")
+    [(uri, file)] = laid_in(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["step"], mark["details"]["field"]) == ("слияние памяти", "vibe")
+    assert file.content.endswith(patch_words(MISSING, "stormy", "vibe"))
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_an_identity_extraction_whose_vibe_never_lands_shows_the_merge_no_erased_vibe(
+    sessions,
+):
+    stand = sessions(
+        Door(
+            extraction=identity_answer(page_id=100, creature="AI", vibe="calm"),
+            merge=merge_by(
+                identity_answer(page_id=1, creature="AI", vibe="calm"),
+                identity_answer(page_id=1, creature="robot"),
+            ),
+        ),
+        kind=IdentityStand,
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    stand.door.extraction = identity_answer(
+        page_id=100, creature="robot", vibe=blocks(MISSING, "stormy")
+    )
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE] + [EXTRACTION] * ATTEMPTS + [MERGE]
+    # What the merge is told the patch does: the creature changes; the vibe is not erased.
+    patches = stand.door.of(MERGE)[-1].text.split("# Memory File Patches", 1)[1]
+    assert "+robot" in patches
+    assert not re.search(r"(?m)^    -.*calm", patches)
+    after = identity_of(stand.storage)
+    assert (after["creature"], after["vibe"]) == ("robot", "calm")
+    [(uri, file)] = laid_in(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["step"], mark["details"]["field"]) == ("вытаскивание памяти", "vibe")
+
+
+def test_a_field_left_unchanged_does_not_keep_a_patch_that_changes_nothing(stands):
+    from openviking.session.memory.piqnyx_write_losses import set_patches_aside
+
+    stands(Door())
+    schemas = {"events": create_default_registry().get("events")}
+    event = f"{EVENT_ROOT}2026/12/01/meeting.md"
+    # The file has no goal; the patch of the goal puts back what it searches for.
+    old = MemoryFile(
+        uri=event,
+        content="# Summary\nanna was met.",
+        extra_fields={"event_name": "meeting", "summary": "anna was met.", "ranges": "0-1"},
+    )
+    op = ResolvedOperation(
+        old_memory_file_content=old,
+        memory_fields={
+            "event_name": "meeting",
+            "goal": StrPatch(blocks=[SearchReplaceBlock(search="meet", replace="meet")]),
+            "summary": None,
+            "ranges": "0-1",
+        },
+        memory_type="events",
+        uris=[event],
+        page_id=3,
+    )
+    operations = ResolvedOperations(upsert_operations=[op], delete_file_contents=[], errors=[])
+    error = {"uri": event, "page_id": 3, "field": "goal", "search": "meet"}
+
+    # Nothing to lay aside, and nothing left that changes the file: not written.
+    assert set_patches_aside(operations, [error], schemas=schemas, attempts=ATTEMPTS) == []
+    assert operations.upsert_operations == []
+
+
+# 3. Two same blocks of a patch the write lays have landed: no asks to mend, the patch is
+#    written.
+
+
+@pytest.mark.asyncio
+async def test_two_same_blocks_of_an_extraction_patch_land_without_asks(sessions):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(patching_blocks(LANDS, LANDS)),
+            merge=lambda request: only_anna("# anna\nanna has a cat."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert stand.door.requests[1].text.count(MEND) == 0
+    assert body(stand.storage, ANNA) == "# anna\nanna has a cat."
+    assert everything_laid(stand.storage) == []
+
+
+@pytest.mark.asyncio
+async def test_two_same_blocks_of_a_merge_patch_land_without_asks(sessions):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(anna_and_bob),
+            merge=merging(blocks_of(LANDS, LANDS)),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert stand.door.requests[-1].text.count(MEND) == 0
+    assert body(stand.storage, ANNA) == "# anna\nanna has a cat."
+    assert BOB in placed(stand.storage)
+    assert everything_laid(stand.storage) == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_file_of_two_same_blocks_lays_nothing_aside(sessions):
+    def answer(request):
+        body_ = json.loads(honest(request))
+        body_["entities"][0]["content"] = blocks_of(("", "# anna\nfirst."), ("", "# anna\nfirst."))
+        return json.dumps(body_)
+
+    stand = sessions(Door(extraction=answer))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION]
+    assert body(stand.storage, ANNA) == "# anna\nfirst."
+    assert everything_laid(stand.storage) == []
+
+
+@pytest.mark.asyncio
+async def test_two_same_blocks_that_do_not_land_are_mended_and_laid_as_before(sessions):
+    stand = sessions(Door(extraction=first_honest_then(patching_blocks(DOES_NOT, DOES_NOT))))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert file.extra_fields["unclassified"]["why"] == NOT_FOUND_WHY
+    assert file.content.endswith(
+        f"\n\nПоле content, правка «найди и замени»:\nНайти:\n{MISSING}\nЗаменить на:\n"
+        f"anna likes tea.\n\nНайти:\n{MISSING}\nЗаменить на:\nanna likes tea."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other",
+    [("anna was spoken of.", "anna likes tea."), (MISSING, "anna has a cat.")],
+    ids=["the same search", "the same replace"],
+)
+async def test_two_blocks_alike_in_one_half_only_are_not_the_same(sessions, other):
+    # The second block does not land; it shares only its search, or only its replace, with the
+    # first: not a copy of it -- mended and laid as before.
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(patching_blocks(LANDS, other)),
+            merge=lambda request: only_anna("# anna\nanna has a cat."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS + [MERGE]
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert file.extra_fields["unclassified"]["why"] == PART_WHY
+    assert file.content.endswith(f"\n\n{patch_words(*other)}")
+
+
+# 4. A delete of a file whose patch of the same answer was taken out whole is not done: the old
+#    file stays, the patch lies in «unclassified», and so does a record of the delete.
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_delete_of_a_file_whose_new_patch_never_lands_is_held_back(
+    sessions, journal
+):
+    def answer(request):
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "page_id": 100,
+                        "category": "person",
+                        "name": "anna",
+                        "content": blocks(MISSING, NEW_WORDS),
+                    }
+                ],
+                "delete_ids": [
+                    {"delete_page_id": page_of(request, "anna"), "replacement_page_id": None},
+                    {"delete_page_id": page_of(request, "bob"), "replacement_page_id": None},
+                ],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(answer)))
+    await stand.run(1, [remember(1, "anna", "bob"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, MERGE] + [EXTRACTION] * ATTEMPTS
+    # anna stays as it was; the delete of bob, which nothing replaced, goes as it went.
+    assert stand.storage.files[ANNA] == before
+    assert BOB not in stand.storage.files
+    assert [item["uri"] for item in diff(stand.storage, archive(2))["deletes"]] == [BOB]
+    by_reason = laid_by_reason(stand.storage)
+    [patch] = by_reason["not_found"]
+    [record] = by_reason[None]
+    assert WRITE_FILE.match(file_name(record))
+    held = laid_in(stand.storage)[record]
+    assert held.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {HELD_WHY}.\n{FROM_2}\n"
+        f"Задумано: удаление файла entities, {ANNA}.\n\n"
+        f"Предлагалось удалить {ANNA}; файл оставлен на месте."
+    )
+    assert held.extra_fields["unclassified"]["intended"]["action"] == "delete"
+    adds = [add[0] for add in diff_adds(stand.storage, archive(2))]
+    assert patch in adds and record in adds
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == [
+        (
+            "WARNING",
+            f"{EXTRACTION_LINE}: 1 {NOT_FOUND_WORDS}; 1 {HELD_WORDS}; laid in unclassified: "
+            f"{[patch, record]}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_delete_of_a_file_whose_new_patch_never_lands_is_held_back(
+    sessions, merge_journal
+):
+    def merge(request):
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "page_id": 100,
+                        "category": "person",
+                        "name": "anna",
+                        "content": blocks(MISSING, NEW_WORDS),
+                    },
+                    {"page_id": 101, "category": "person", "name": "bob", "content": "# bob\nbob."},
+                ],
+                "delete_ids": [{"delete_page_id": 1, "replacement_page_id": None}],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(anna_and_bob), merge=merge))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    assert body(stand.storage, BOB) == "# bob\nbob."
+    assert diff(stand.storage, archive(2))["deletes"] == []
+    by_reason = laid_by_reason(stand.storage)
+    [patch] = by_reason["not_found"]
+    [record] = by_reason[None]
+    held = laid_in(stand.storage)[record]
+    assert held.content == (
+        f"Неразобранное. Шаг: слияние памяти. Что не удалось: {HELD_WHY}.\n{FROM_2}\n"
+        f"Задумано: удаление файла entities, {ANNA}.\n\n"
+        f"Предлагалось удалить {ANNA}; файл оставлен на месте."
+    )
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert [line for line in merge_journal if line[1].startswith(f"{MERGE_LINE}:")] == [
+        (
+            "WARNING",
+            f"{MERGE_LINE}: 1 {NOT_FOUND_WORDS}; 1 {HELD_WORDS}; laid in unclassified: "
+            f"{[patch, record]}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_file_whose_patch_changes_nothing_is_held_back_quietly(
+    sessions, journal
+):
+    def answer(request):
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "page_id": 100,
+                        "category": "person",
+                        "name": "anna",
+                        "content": blocks("anna was spoken of.", "anna was spoken of."),
+                    }
+                ],
+                "delete_ids": [
+                    {"delete_page_id": page_of(request, "anna"), "replacement_page_id": None}
+                ],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(answer)))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    # As on the base, where the patch was written for nothing and upstream's guard held the
+    # delete: the file stays; there is nothing to lose, nothing is laid.
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    assert diff(stand.storage, archive(2))["deletes"] == []
+    assert everything_laid(stand.storage) == []
+    assert [line for line in journal if line[1].startswith(f"{EXTRACTION_LINE}:")] == []
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_merge_delete_of_a_file_whose_patch_changes_nothing_is_held_back_quietly(
+    sessions, merge_journal
+):
+    def merge(request):
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "page_id": 100,
+                        "category": "person",
+                        "name": "anna",
+                        "content": blocks("anna was spoken of.", "anna was spoken of."),
+                    },
+                    {"page_id": 101, "category": "person", "name": "bob", "content": "# bob\nbob."},
+                ],
+                "delete_ids": [{"delete_page_id": 1, "replacement_page_id": None}],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(anna_and_bob), merge=merge))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
+    assert stand.storage.files[ANNA] == before
+    assert body(stand.storage, BOB) == "# bob\nbob."
+    assert diff(stand.storage, archive(2))["deletes"] == []
+    assert everything_laid(stand.storage) == []
+    assert [line for line in merge_journal if line[1].startswith(f"{MERGE_LINE}:")] == []
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+def _anna_and_a_delete(stands, *other_patches):
+    from openviking.session.memory.piqnyx_write_losses import set_patches_aside
+
+    stands(Door())
+    schemas = {"entities": create_default_registry().get("entities")}
+    old = MemoryFile(
+        uri=ANNA,
+        memory_type="entities",
+        content="# anna\nanna was spoken of.",
+        extra_fields={"category": "person", "name": "anna"},
+    )
+    taken = ResolvedOperation(
+        old_memory_file_content=old,
+        memory_fields={
+            "category": "person",
+            "name": "anna",
+            "content": StrPatch(blocks=[SearchReplaceBlock(search=MISSING, replace=NEW_WORDS)]),
+        },
+        memory_type="entities",
+        uris=[ANNA],
+        page_id=1,
+    )
+    operations = ResolvedOperations(
+        upsert_operations=[taken, *other_patches],
+        delete_file_contents=[old],
+        errors=[],
+        delete_replacements={ANNA: BOB},
+    )
+    error = {"uri": ANNA, "page_id": 1, "field": "content", "search": MISSING}
+    aside = set_patches_aside(operations, [error], schemas=schemas, attempts=ATTEMPTS)
+    return operations, aside, old
+
+
+def test_a_held_delete_leaves_the_operations_and_its_replacement_with_it(stands):
+    from openviking.session.memory.piqnyx_write_losses import HeldDelete, SetAsidePatch
+
+    operations, aside, old = _anna_and_a_delete(stands)
+
+    assert operations.upsert_operations == []
+    assert operations.delete_file_contents == []
+    assert operations.delete_replacements == {}
+    assert [type(item) for item in aside] == [SetAsidePatch, HeldDelete]
+    assert (aside[1].uri, aside[1].file is old, aside[1].replacement_laid_aside) == (
+        ANNA,
+        True,
+        True,
+    )
+
+
+def test_a_delete_of_an_address_another_patch_still_writes_is_left_to_upstreams_guard(stands):
+    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch
+
+    other = ResolvedOperation(
+        memory_fields={"category": "person", "name": "anna", "content": "# anna\nanna anew."},
+        memory_type="entities",
+        uris=[ANNA.upper().replace("VIKING://", "viking://")],
+        page_id=100,
+    )
+    operations, aside, old = _anna_and_a_delete(stands, other)
+
+    assert operations.upsert_operations == [other]
+    assert operations.delete_file_contents == [old]
+    assert operations.delete_replacements == {ANNA: BOB}
+    assert [type(item) for item in aside] == [SetAsidePatch]
+
+
+def test_two_patches_of_one_page_that_never_land_are_each_set_aside(stands):
+    # A field left «no change» stays in its patch (None): the error of the second patch of the
+    # same page is still matched with the second patch, as when the field was taken out.
+    from openviking.session.memory.piqnyx_write_losses import set_patches_aside
+
+    stands(Door())
+    schemas = {"entities": create_default_registry().get("entities")}
+    old = MemoryFile(
+        uri=ANNA,
+        content="# anna\nanna was spoken of.",
+        extra_fields={"category": "person", "name": "anna"},
+    )
+
+    def patch(replace):
+        return ResolvedOperation(
+            old_memory_file_content=old,
+            memory_fields={
+                "category": "person",
+                "name": "anna",
+                "content": StrPatch(blocks=[SearchReplaceBlock(search=MISSING, replace=replace)]),
+            },
+            memory_type="entities",
+            uris=[ANNA],
+            page_id=1,
+        )
+
+    operations = ResolvedOperations(
+        upsert_operations=[patch(NEW_WORDS), patch("anna likes tea.")],
+        delete_file_contents=[],
+        errors=[],
+    )
+    error = {"uri": ANNA, "page_id": 1, "field": "content", "search": MISSING}
+    aside = set_patches_aside(operations, [error, dict(error)], schemas=schemas, attempts=ATTEMPTS)
+
+    assert [item.value.blocks[0].replace for item in aside] == [NEW_WORDS, "anna likes tea."]
+    assert operations.upsert_operations == []

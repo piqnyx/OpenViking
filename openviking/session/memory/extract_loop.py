@@ -766,6 +766,23 @@ The final output of the model must strictly follow the JSON Schema format shown 
             # Case 2: VLMResponse without tool calls - get content from response
             content = response.content or ""
 
+        # piqnyx (PLAN-forma, кусок 3): an answer the door cut at the output limit is not
+        # parsed where a step stands over the loop: the parse would mend the cut JSON and
+        # half of the memory would be written, the rest lost in silence. It goes the way of
+        # an empty answer -- asked again, then `UnusableAnswer`, and the step cuts its part.
+        # The mark comes on a `VLMResponse` and on the text of a request with no tools alike.
+        if (
+            self.unusable_answer_as is not None
+            and getattr(response, "finish_reason", None) == "length"
+        ):
+            self._last_llm_failure_kind = "length"
+            self._last_llm_failure_content = content
+            tracer.error(
+                "Answer cut at the output limit, not parsed "
+                f"failure_kind=length response_preview={_preview_text(content)!r}"
+            )
+            return (None, None)
+
         # Parse operations from content
         if content:
             try:

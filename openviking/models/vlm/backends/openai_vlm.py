@@ -41,6 +41,23 @@ _DASHSCOPE_HOSTS = {
 _REASONING_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
 
 
+class LengthCutText(str):
+    """piqnyx (PLAN-forma, кусок 3): the text of an answer the door cut at the output limit,
+    as a request with no tools gets it. A string as before for every caller; the reason
+    the answer ended stays on it for the loop that asks (`ExtractLoop._call_llm`). An
+    answer that was not cut stays a plain string."""
+
+    finish_reason = "length"
+
+
+def _text_cut_or_not(text: str, response: Any) -> str:
+    """The text of the answer, marked when the door ended it at the output limit."""
+    choices = getattr(response, "choices", None)
+    if choices and getattr(choices[0], "finish_reason", None) == "length":
+        return LengthCutText(text)
+    return text
+
+
 def _is_reasoning_model(model: Optional[str]) -> bool:
     """OpenAI reasoning-model families reject `max_tokens` and non-default `temperature`.
 
@@ -357,7 +374,9 @@ class OpenAIVLM(VLMBase):
             if tools is not None:
                 self._update_token_usage_from_response(response, duration_seconds=elapsed)
                 return self._build_vlm_response(response, has_tools=True)
-            return await self._extract_completion_content_async(response, elapsed)
+            text = await self._extract_completion_content_async(response, elapsed)
+            # piqnyx (PLAN-forma, кусок 3): the reason a cut answer ended is not dropped.
+            return _text_cut_or_not(text, response)
 
         # 用 tracer.info 打印请求
         tracer.info(

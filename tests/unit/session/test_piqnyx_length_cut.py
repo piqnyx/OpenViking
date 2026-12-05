@@ -7,11 +7,12 @@ Upstream's backend hands a request with no tools the text alone: the reason the 
 ended is dropped, and the loop never looks at it either. The parse mends the cut JSON
 without a word, and half of the memory is written while the rest is lost in silence. The
 proxy hands such an answer on as it came when it cannot cure it itself. Here the cut
-answer is an `UnusableAnswer`, the way an empty one is, and goes the ready way: for the
-extraction the step's quick repeats, then the part cut in halves; for the merge its own
-repeats, then the patches of its group in «unclassified». An answer that was not cut
-goes as it went, with one request; the loops nobody asked for take a cut answer as they
-always did.
+answer is an `UnusableAnswer` of its own kind, raised at once and never asked again: the
+same request would run into the same limit (Вит: cure it not by a repeat, but by cutting
+the part in two). It goes the ready way: for the extraction the part is cut in halves at
+once; for the merge the patches of its group go to «unclassified», with one attempt
+written down. An answer that was not cut goes as it went, with one request; the loops
+nobody asked for take a cut answer as they always did.
 
 The seam: the real OpenAI backend over a stand client of the door, the real loop; phase 2
 of a real `Session` over the real compressor, loop and updater (`piqnyx_memory_stand`).
@@ -25,6 +26,7 @@ from unittest.mock import Mock
 import pytest
 from piqnyx_memory_stand import (
     EXTRACTION,
+    GARBAGE,
     MERGE,
     Cut,
     Door,
@@ -34,6 +36,7 @@ from piqnyx_memory_stand import (
     assistant,
     honest,
     remember,
+    user,
     write_config,
 )
 
@@ -48,12 +51,14 @@ from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingl
 
 EXTRACTION_UNUSABLE = "memory extraction: the model's final answer could not be used"
 MERGE_UNUSABLE = "memory merge: the model's final answer could not be used"
-# As for an empty answer (`test_piqnyx_unusable_answer.py`): the loop asks an extraction four
-# times before it gives up, a merge twice; the step and the merge repeat a loop three times
-# more at once (`_MEMORY_EXTRACTION_MAX_RETRIES`).
-ASKS_OF_AN_EXTRACTION = 4
+# An answer that cannot be used and was not cut (`test_piqnyx_unusable_answer.py`): the loop
+# asks a merge twice before it gives up, the merge repeats the loop three times more at once
+# (`_MEMORY_EXTRACTION_MAX_RETRIES`). A cut answer is asked once.
 ASKS_OF_A_MERGE = 2
 RUNS_OF_A_STEP = 4
+# The kind of the error a cut answer raises; told by its name, so that a test of it on code
+# without it fails on what it says, not on an import.
+CUT_KIND = "AnswerCutAtTheLimit"
 
 
 def entity(name: str) -> str:
@@ -230,12 +235,14 @@ async def test_our_loop_takes_a_cut_answer_from_the_backend_for_one_that_cannot_
 
     error = caught.value
     assert str(error) == f"{MERGE_UNUSABLE} (length)"
-    # The step's way with it, as with an empty answer: asked again at once, then a refusal
-    # of that content; never a thing to wait out.
+    assert type(error).__name__ == CUT_KIND
+    # Raised at the first cut answer, with no ask for the format after it.
+    assert len(client.bodies) == 1
+    # The step's way with it: a refusal of that content -- the part is cut; never a thing to
+    # wait out.
     assert refused_for_its_content(error) is True
     assert curable(error) is None
     assert error.__cause__ is None and error.__context__ is None
-    assert len(client.bodies) == ASKS_OF_A_MERGE
     assert all("tools" not in body for body in client.bodies)
 
 
@@ -247,7 +254,20 @@ async def test_our_loop_takes_a_cut_answer_with_tools_for_one_that_cannot_be_use
         await _loop(model, max_iterations=1, unusable_answer_as="memory extraction").run()
 
     assert str(caught.value) == f"{EXTRACTION_UNUSABLE} (length)"
-    assert model.asked == ASKS_OF_A_MERGE
+    assert type(caught.value).__name__ == CUT_KIND
+    assert model.asked == 1
+
+
+@pytest.mark.asyncio
+async def test_our_loop_raises_a_cut_answer_at_once_even_before_its_last_round():
+    # Three rounds and the read tool given, as the extraction has them: the first cut answer
+    # ends the run.
+    model = _Model(VLMResponse(content=READABLE, finish_reason="length"))
+    with pytest.raises(UnusableAnswer) as caught:
+        await _loop(model, max_iterations=3, unusable_answer_as="memory extraction").run()
+
+    assert type(caught.value).__name__ == CUT_KIND
+    assert model.asked == 1
 
 
 @pytest.mark.asyncio
@@ -277,12 +297,12 @@ async def test_the_loop_nobody_asked_still_reads_a_cut_answer_as_it_did(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "eager_prefetch, tools_given",
-    # Upstream's default prefetches the files and gives no tools: every answer comes back as
+    # Upstream's default prefetches the files and gives no tools: the answer comes back as
     # text. Without it the first ask of a run carries the read tool and its answer comes back
-    # whole (`VLMResponse`); the asks after it carry none.
-    [(None, {False}), (False, {True, False})],
+    # whole (`VLMResponse`).
+    [(None, {False}), (False, {True})],
 )
-async def test_a_cut_extraction_is_repeated_then_its_part_is_cut_in_halves_and_nothing_is_lost(
+async def test_a_cut_extraction_is_cut_in_halves_at_once_and_nothing_is_lost(
     monkeypatch, tmp_path, eager_prefetch, tools_given
 ):
     # The answer for both turns runs into the limit; the answer for one turn fits.
@@ -306,46 +326,55 @@ async def test_a_cut_extraction_is_repeated_then_its_part_is_cut_in_halves_and_n
     assert refused(stand) == []
     assert done_ids(stand) == ["a1", "a2", "u1", "u2"]
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
-    # The whole part: the loop's four asks in each of the step's four runs; then each half
-    # once, with no merge (one entity an answer).
-    whole = stand.door.requests[: RUNS_OF_A_STEP * ASKS_OF_AN_EXTRACTION]
-    assert all(sorted(request.names) == ["anna", "boris"] for request in whole)
-    halves = stand.door.requests[RUNS_OF_A_STEP * ASKS_OF_AN_EXTRACTION :]
+    # The whole part is asked once and not again; then each half once, with no merge (one
+    # entity an answer).
+    whole = stand.door.requests[:1]
+    assert sorted(whole[0].names) == ["anna", "boris"]
+    halves = stand.door.requests[1:]
     assert [request.names for request in halves] == [["anna"], ["boris"]]
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * (
-        RUNS_OF_A_STEP * ASKS_OF_AN_EXTRACTION + 2
-    )
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] * 3
     # The cut reaches the loop on either way the answer comes back.
     assert {bool(request.tools) for request in whole} == tools_given
 
 
 @pytest.mark.asyncio
-async def test_a_cut_extraction_asked_again_in_the_loop_keeps_every_fact(monkeypatch, tmp_path):
-    # Cut once: the loop asks again at once, as for an empty answer, and the next answer fits.
-    answers = [True]
+async def test_the_message_whose_answer_never_fits_is_left_out_with_a_record(monkeypatch, tmp_path):
+    # The answer for one message runs into the limit whatever stands beside it. The part is
+    # cut down to that message, one request a part; the others give their facts, and the one
+    # left out is written into the archive's meta, as for an answer that cannot be used.
+    def long_for_boris(request: Request):
+        answer = honest(request)
+        if any("long" in words for words in request.said):
+            return Cut(answer[: len(answer) // 2])
+        return answer
 
-    def cut_once(request: Request):
-        if answers:
-            answers.pop()
-            return cut_short(honest(request))
-        return honest(request)
-
-    stand = SessionStand(monkeypatch, tmp_path, door=Door(extraction=cut_once))
-    turn = [remember(1, "anna", "boris"), assistant(1)]
-    await stand.run(1, turn, "t1")
+    stand = SessionStand(monkeypatch, tmp_path, door=Door(extraction=long_for_boris))
+    turns = [
+        remember(1, "anna"),
+        assistant(1),
+        user(2, "long remember boris"),
+        assistant(2),
+        remember(3, "vera"),
+        assistant(3),
+    ]
+    await stand.run(1, turns, "t1")
     await stand.close()
 
-    assert stand.storage.memories() == [entity("anna"), entity("boris")]
-    # Two entities of one kind in one answer go to the door to be merged.
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION, EXTRACTION, MERGE]
-    assert refused(stand) == []
+    assert stand.storage.memories() == [entity("anna"), entity("vera")]
+    records = refused(stand)
+    assert [(record["step"], record["message_id"]) for record in records] == [
+        ("long_term_memory_extraction", "u2")
+    ]
+    assert records[0]["reason"] == f"{EXTRACTION_UNUSABLE} (length)"
+    assert done_ids(stand) == ["a1", "a2", "a3", "u1", "u2", "u3"]
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+    # Four parts hold the long one on the way down (all six, the last two turns, the second
+    # turn, its question alone), one request each; three parts fit, one request each.
+    assert len(stand.door.requests) == 4 + 3
 
 
 @pytest.mark.asyncio
-async def test_a_cut_merge_is_asked_again_then_its_patches_lie_in_unclassified(
-    monkeypatch, tmp_path
-):
+async def test_a_cut_merge_lays_its_patches_in_unclassified_at_once(monkeypatch, tmp_path):
     stand = SessionStand(
         monkeypatch, tmp_path, door=Door(merge=lambda request: cut_short(honest(request)))
     )
@@ -360,10 +389,11 @@ async def test_a_cut_merge_is_asked_again_then_its_patches_lie_in_unclassified(
     for uri in laid_aside:
         mark = MemoryFileUtils.read(stand.storage.files[uri]).extra_fields["unclassified"]
         assert mark["details"]["error"] == f"{MERGE_UNUSABLE} (length)"
-    # One extraction; then the merge alone, its two asks in each of its four runs.
-    assert [request.kind for request in stand.door.requests] == [EXTRACTION] + [MERGE] * (
-        RUNS_OF_A_STEP * ASKS_OF_A_MERGE
-    )
+        # One attempt, and the record says so.
+        assert mark["details"]["attempts"] == 1
+        assert mark["why"] == f"попыток: 1, годного ответа нет ({MERGE_UNUSABLE} (length))"
+    # One extraction, one merge: the merge is not asked again.
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE]
     assert done_ids(stand) == ["a1", "u1"]
     assert refused(stand) == []
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
@@ -380,3 +410,25 @@ async def test_answers_that_were_not_cut_go_as_they_went(monkeypatch, tmp_path):
     assert [request.kind for request in stand.door.requests] == [EXTRACTION, MERGE]
     assert refused(stand) == []
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answer_that_cannot_be_read_is_still_asked_again_and_says_four(
+    monkeypatch, tmp_path
+):
+    # An answer that cannot be used and was not cut goes as it went: the merge is asked again,
+    # and the record tells the attempts of the main run and the quick repeats.
+    stand = SessionStand(monkeypatch, tmp_path, door=Door(merge=lambda request: GARBAGE))
+    turn = [remember(1, "anna", "boris"), assistant(1)]
+    await stand.run(1, turn, "t1")
+    await stand.close()
+
+    laid_aside = [uri for uri in stand.storage.memories() if "/memories/unclassified/" in uri]
+    assert len(laid_aside) == 2
+    for uri in laid_aside:
+        mark = MemoryFileUtils.read(stand.storage.files[uri]).extra_fields["unclassified"]
+        assert mark["details"]["attempts"] == RUNS_OF_A_STEP
+        assert mark["why"].startswith(f"попыток: {RUNS_OF_A_STEP}, годного ответа нет ")
+    assert [request.kind for request in stand.door.requests] == [EXTRACTION] + [MERGE] * (
+        RUNS_OF_A_STEP * ASKS_OF_A_MERGE
+    )

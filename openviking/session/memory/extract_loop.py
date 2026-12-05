@@ -22,6 +22,7 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
 from openviking.session.memory.merge_op import MergeOp
+from openviking.session.memory.piqnyx_write_losses import SetAsidePatch, set_patches_aside
 from openviking.session.memory.schema_model_generator import SchemaModelGenerator
 from openviking.session.memory.tools import (
     MEMORY_TOOLS_REGISTRY,
@@ -102,6 +103,7 @@ class ExtractLoop:
         isolation_handler: MemoryIsolationHandler = None,
         thinking: bool = False,
         unusable_answer_as: Optional[str] = None,
+        patch_repairs_then_aside: Optional[int] = None,
     ):
         """
         Initialize the ExtractLoop.
@@ -117,6 +119,11 @@ class ExtractLoop:
             unusable_answer_as: piqnyx (PLAN-instrumenty): what to call this loop in the
                 `UnusableAnswer` raised when its final answer cannot be read. None, as by
                 default, keeps upstream's way: such an answer is taken for no operations.
+            patch_repairs_then_aside: piqnyx (PLAN-forma, кусок 4): how many times to ask the
+                model to mend a «find and replace» patch that does not land, after which what
+                still does not land is taken out of the operations and kept in
+                `patches_set_aside` for the step to lay aside. None, as by default, keeps
+                upstream's way: one ask, and the patch goes on as it is.
         """
         self.vlm = vlm
         self.viking_fs = viking_fs or get_viking_fs()
@@ -126,6 +133,9 @@ class ExtractLoop:
         self.context_provider = context_provider
         self.thinking = bool(thinking)
         self.unusable_answer_as = unusable_answer_as
+        self.patch_repairs_then_aside = patch_repairs_then_aside
+        # piqnyx (PLAN-forma, кусок 4): the patches the last run took out of its operations.
+        self.patches_set_aside: List[SetAsidePatch] = []
         # Use provided isolation_handler or create one in run()
         self._isolation_handler = isolation_handler
         # Track format error retry (max 1 retry)
@@ -173,6 +183,7 @@ class ExtractLoop:
         # piqnyx (PLAN-forma, Ш2): no loss of an earlier run stays.
         self.dropped_of_final_answer = []
         self._dropped_of_last_answer = []
+        self.patches_set_aside = []
 
         # 从 provider 获取 schemas（内部自动加载 registry）
         schemas = self.context_provider.get_memory_schemas(self.ctx)
@@ -346,7 +357,11 @@ The final output of the model must strictly follow the JSON Schema format shown 
 
                     continue
                 patch_errors = self._validate_patch_operations(final_operations)
-                if patch_errors and patch_repair_count == 0:
+                # piqnyx (PLAN-forma, кусок 4): upstream asks once; a loop made without the
+                # setting (or not through `__init__`) asks once still.
+                aside_after = getattr(self, "patch_repairs_then_aside", None)
+                repairs = 1 if aside_after is None else aside_after
+                if patch_errors and patch_repair_count < repairs:
                     patch_repair_count += 1
                     max_iterations += 1
                     self._disable_tools_for_iteration = True
@@ -361,6 +376,18 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         console=True,
                     )
                     continue
+                if patch_errors and aside_after is not None:
+                    # piqnyx (PLAN-forma, кусок 4): mended as often as asked, and still not
+                    # landing: out of the operations, kept for the step to lay aside.
+                    self.patches_set_aside = set_patches_aside(
+                        final_operations,
+                        patch_errors,
+                        schemas={
+                            schema.memory_type: schema
+                            for schema in self.context_provider.get_memory_schemas(self.ctx)
+                        },
+                        attempts=patch_repair_count + 1,
+                    )
                 # piqnyx (PLAN-forma, Ш2): the run ends with this answer's operations.
                 self.dropped_of_final_answer = list(self._dropped_of_last_answer)
                 break

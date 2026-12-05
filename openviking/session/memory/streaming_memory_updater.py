@@ -60,6 +60,14 @@ from openviking.session.memory.piqnyx_unclassified import (
     memory_root_of,
     put_unclassified,
 )
+from openviking.session.memory.piqnyx_write_losses import (
+    SetAsidePatch,
+    Source,
+    failure_uris,
+    failure_words,
+    unclassified_of_set_aside,
+    unclassified_of_write_failure,
+)
 from openviking.session.memory.session_extract_context_provider import SessionExtractContextProvider
 from openviking.session.memory.utils.json_parser import DroppedPart
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils, next_memory_version
@@ -165,6 +173,20 @@ class MergeLostParts:
     delete_files: list[MemoryFile]
     dropped: list[DroppedPart]
     attempts: int
+
+
+@dataclass(slots=True)
+class MergePatchesAside:
+    """piqnyx (PLAN-forma, кусок 4): a group whose merge answer held «find and replace»
+    patches that did not find their text after the asks to mend them. The rest of the answer
+    went into the merge; these (`patches`) go to the folder «unclassified». The group's patches
+    tell whose answer it was."""
+
+    peer_id: str | None
+    memory_type: str
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
+    patches: list[SetAsidePatch]
 
 
 @dataclass(slots=True)
@@ -406,11 +428,22 @@ class StreamingMemoryUpdater:
             ctx=request.ctx,
             trace_console=self.config.trace_console,
         )
+        write_failures: list[dict[str, Any]] = []
         apply_result = await self._apply_operations(
             operations=operations,
             request=request,
             messages=request.messages,
+            write_failures=write_failures,
         )
+        # piqnyx (PLAN-forma, кусок 4): what the write could not lay goes to «unclassified»,
+        # after the write (the lock is let go); the submitter is told of it as of anything
+        # written.
+        laid_aside = (
+            await self._lay_write_failures(write_failures, [request]) if write_failures else []
+        )
+        for entry in laid_aside:
+            if entry["uri"] not in apply_result.written_uris:
+                apply_result.add_written(entry["uri"])
         result = StreamingMemoryUpdateResult(
             operations=operations,
             apply_result=apply_result,
@@ -422,6 +455,8 @@ class StreamingMemoryUpdater:
                 "append_only_operation_count": _operation_count(operations),
             },
         )
+        if laid_aside:
+            result.metadata[_LAID_ASIDE] = laid_aside
         tracer.info(
             "StreamingMemoryUpdater fast path finished "
             f"written_uris={apply_result.written_uris} "
@@ -456,14 +491,20 @@ class StreamingMemoryUpdater:
         )
         given_up: list[MergeGivenUp] = []
         shape_losses: list[MergeLostParts] = []
+        patches_aside: list[MergePatchesAside] = []
         merged_operations = await self._merge_requests(
-            requests, given_up=given_up, shape_losses=shape_losses
+            requests,
+            given_up=given_up,
+            shape_losses=shape_losses,
+            patches_aside=patches_aside,
         )
         first_request = requests[0]
+        write_failures: list[dict[str, Any]] = []
         apply_result = await self._apply_operations(
             operations=merged_operations,
             request=first_request,
             messages=_combined_request_messages(requests),
+            write_failures=write_failures,
         )
         # piqnyx (PLAN-neraz): what the merge could not lay in its place is laid aside, and
         # each submitter is told of its own files as of anything written (memory_diff.json of
@@ -472,6 +513,12 @@ class StreamingMemoryUpdater:
         # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
         if shape_losses:
             laid_aside += await self._lay_the_losses_aside(shape_losses, requests)
+        # piqnyx (PLAN-forma, кусок 4): the merge's patches that did not find their text, and
+        # what the write could not lay.
+        if patches_aside:
+            laid_aside += await self._lay_patches_set_aside(patches_aside, requests)
+        if write_failures:
+            laid_aside += await self._lay_write_failures(write_failures, requests)
         for entry in laid_aside:
             if entry["uri"] not in apply_result.written_uris:
                 apply_result.add_written(entry["uri"])
@@ -505,10 +552,13 @@ class StreamingMemoryUpdater:
         operations: ResolvedOperations,
         request: MemoryUpdateRequest,
         messages: list[Message],
+        write_failures: list[dict[str, Any]] | None = None,
     ) -> MemoryUpdateResult:
         updater = MemoryUpdater(
             registry=self.registry,
             vikingdb=self.vikingdb,
+            # piqnyx (PLAN-forma, кусок 4): the write tells what did not land.
+            write_failures=write_failures,
         )
         extract_context = ExtractContext(messages)
         isolation_handler = _make_isolation_handler(request, extract_context)
@@ -704,11 +754,179 @@ class StreamingMemoryUpdater:
             )
         return entries
 
+    async def _lay_patches_set_aside(
+        self,
+        patches_aside: list[MergePatchesAside],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-forma, кусок 4): the «find and replace» patches of a merge's answer that
+        did not find their text after the asks to mend them go to the folder «unclassified» of
+        their file's memory, a file a patch (`unclassified_of_set_aside`). An answer of the merge
+        speaks for its whole group, as `_lay_the_losses_aside` takes it: its source is every
+        request whose patches were in the group (none found -- every request of the batch);
+        each of them is told of each file."""
+        ctx = requests[0].ctx
+        # The merge's answer came in the batch's own trace (`StreamingBatcher.flush`).
+        trace_id = get_trace_id() or None
+        entries: list[dict[str, Any]] = []
+        for group in patches_aside:
+            sources: list[MemoryUpdateRequest] = []
+            for patch in [*group.operations, *group.delete_files]:
+                request = _request_of_patch(patch, requests)
+                if request is not None and not any(request is known for known in sources):
+                    sources.append(request)
+            sources = sources or list(requests)
+            scopes = [_memory_submitter_scope_from_request(request) for request in sources]
+
+            def shared(name: str, scopes=scopes) -> str | None:
+                values = {getattr(scope, name) for scope in scopes}
+                return values.pop() if len(values) == 1 else None
+
+            source = Source(
+                archive_uri=shared("archive_uri"),
+                session_id=shared("session_id"),
+                message_ids=list(
+                    dict.fromkeys(
+                        str(message.id) for request in sources for message in request.messages or []
+                    )
+                ),
+                extraction_id=shared("extraction_id"),
+                trace_id=trace_id,
+            )
+            items = [
+                unclassified_of_set_aside(
+                    patch,
+                    step="слияние памяти",
+                    memory_root=(
+                        memory_root_of(patch.uri) or _memory_root_of_group(ctx, group.peer_id)
+                    ),
+                    source=source,
+                    peer_id=group.peer_id,
+                )
+                for patch in group.patches
+            ]
+            uris = list(dict.fromkeys(await self.lay_unclassified(items, ctx=ctx)))
+            for uri in uris:
+                for scope in scopes:
+                    entries.append(
+                        {
+                            "extraction_id": scope.extraction_id,
+                            "archive_uri": scope.archive_uri,
+                            "session_id": scope.session_id,
+                            "uri": uri,
+                        }
+                    )
+            logger.warning(
+                "[streaming_memory_updater] memory merge of %s (%s): %d patch(es) found no text "
+                "to replace after %d attempts; laid in unclassified: %s",
+                group.memory_type,
+                f"peer={group.peer_id}" if group.peer_id else "peer=self",
+                len(group.patches),
+                max(patch.attempts for patch in group.patches),
+                uris,
+            )
+        return entries
+
+    async def _lay_write_failures(
+        self,
+        write_failures: list[dict[str, Any]],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-forma, кусок 4): what the write could not lay goes to the folder
+        «unclassified» of its file's memory, a file an address (`unclassified_of_write_failure`):
+        a field (the rest of its patch was written), a whole patch, a delete. A field of a patch
+        that failed whole is in that patch. The source of each is its patch's, as stage 9 finds
+        it (`_request_of_patch`), and that request is told of the file. The failure itself is
+        not raised: the step is not repeated for it (its events would be written twice); a
+        WARNING a thing. A failure to lay aside goes up as it came, as stage 9's does."""
+        registry = self.registry or create_default_registry()
+        ctx = requests[0].ctx
+        failed_whole = [
+            failure["operation"] for failure in write_failures if failure["what"] == "operation"
+        ]
+        items: list[Unclassified] = []
+        entries: list[dict[str, Any]] = []
+        told: list[tuple[str, str]] = []
+        for failure in write_failures:
+            if failure["what"] == "field" and any(
+                failure["operation"] is op for op in failed_whole
+            ):
+                continue
+            patch = failure["file"] if failure["what"] == "delete" else failure["operation"]
+            request = _request_of_patch(patch, requests)
+            source_of_patch = getattr(patch, "source", None)
+            metadata = dict(getattr(request, "metadata", None) or {})
+            extraction_id = _optional_str(
+                getattr(source_of_patch, "extraction_id", None)
+                or (
+                    source_extraction_id_for_operation(patch)
+                    if failure["what"] != "delete"
+                    else None
+                )
+                or metadata.get("source_extraction_id")
+                or metadata.get("extraction_id")
+            )
+            archive_uri = _optional_str(
+                getattr(source_of_patch, "archive_uri", None) or metadata.get("archive_uri")
+            )
+            session_id = _optional_str(
+                getattr(source_of_patch, "session_id", None) or metadata.get("session_id")
+            )
+            trace_id = _optional_str(
+                getattr(source_of_patch, "trace_id", None) or metadata.get("trace_id")
+            )
+            messages = (
+                request.messages if request is not None else _combined_request_messages(requests)
+            )
+            source = Source(
+                archive_uri=archive_uri,
+                session_id=session_id,
+                message_ids=[str(message.id) for message in messages or []],
+                extraction_id=extraction_id,
+                trace_id=trace_id,
+            )
+            memory_type = getattr(patch, "memory_type", None) or (
+                getattr(patch, "extra_fields", None) or {}
+            ).get("memory_type")
+            for uri in failure_uris(failure):
+                peer_id = _peer_id_from_uri(uri)
+                item = unclassified_of_write_failure(
+                    failure,
+                    uri,
+                    schema=registry.get(memory_type) if memory_type else None,
+                    memory_root=memory_root_of(uri) or _memory_root_of_group(ctx, peer_id),
+                    source=source,
+                    peer_id=peer_id,
+                )
+                items.append(item)
+                told.append((failure_words(failure, uri), item.why))
+                entries.append(
+                    {
+                        "extraction_id": extraction_id,
+                        "archive_uri": archive_uri,
+                        "session_id": session_id,
+                    }
+                )
+        if not items:
+            return []
+        uris = await self.lay_unclassified(items, ctx=ctx)
+        for entry, uri, (what, why) in zip(entries, uris, told, strict=True):
+            entry["uri"] = uri
+            logger.warning(
+                "[streaming_memory_updater] the write of memory: %s did not land (%s); laid in "
+                "unclassified: %s",
+                what,
+                why,
+                uri,
+            )
+        return entries
+
     async def _merge_requests(
         self,
         requests: list[MemoryUpdateRequest],
         given_up: list[MergeGivenUp] | None = None,
         shape_losses: list[MergeLostParts] | None = None,
+        patches_aside: list[MergePatchesAside] | None = None,
     ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
@@ -733,6 +951,7 @@ class StreamingMemoryUpdater:
             trace_console=self.config.trace_console,
             given_up=given_up,
             shape_losses=shape_losses,
+            patches_aside=patches_aside,
         )
 
 
@@ -833,6 +1052,7 @@ async def merge_memory_operations(
     trace_console: bool = False,
     given_up: list[MergeGivenUp] | None = None,
     shape_losses: list[MergeLostParts] | None = None,
+    patches_aside: list[MergePatchesAside] | None = None,
 ) -> ResolvedOperations:
     """Merge resolved memory operations by memory type/URI using patch context.
 
@@ -845,6 +1065,12 @@ async def merge_memory_operations(
     the last attempt still lost parts of it, what it read goes into the result as a good
     answer, and the group with what was lost goes to `shape_losses`: the caller lays the
     losses aside. Without `shape_losses` the losses are not kept, as before.
+
+    piqnyx (PLAN-forma, кусок 4): with `patches_aside`, the merge's loop asks the model to mend
+    a «find and replace» patch that does not land the main time and three more, and takes out
+    of its answer what still does not land; the group with these patches goes to
+    `patches_aside`, the caller lays them aside. Without it the loop mends once and the patch
+    goes on as it is, as before.
     """
 
     if operations.has_errors():
@@ -895,6 +1121,11 @@ async def merge_memory_operations(
     merged_delete_replacements: dict[str, str] = {}
     merged_links = merge_link_lists(list(getattr(operations, "resolved_links", []) or []))
     registry = registry or create_default_registry()
+    # piqnyx (PLAN-forma, кусок 4): what each group's merge took out of its answer, when the
+    # caller lays it aside.
+    set_aside_of: dict[tuple[str | None, str], list[SetAsidePatch]] = {
+        key: [] for key in all_group_keys
+    }
     merge_results = await asyncio.gather(
         *[
             _merge_asking_again(
@@ -906,6 +1137,11 @@ async def merge_memory_operations(
                 registry=registry,
                 peer_id=peer_id,
                 trace_console=trace_console,
+                **(
+                    {"set_aside": set_aside_of[(peer_id, memory_type)]}
+                    if patches_aside is not None
+                    else {}
+                ),
             )
             for (peer_id, memory_type) in all_group_keys
         ],
@@ -941,6 +1177,17 @@ async def merge_memory_operations(
                 merged_links,
                 list(getattr(merged, "resolved_links", []) or []),
             )
+            if patches_aside is not None and set_aside_of[group_key]:
+                # piqnyx (PLAN-forma, кусок 4): the caller lays these patches aside.
+                patches_aside.append(
+                    MergePatchesAside(
+                        peer_id=peer_id,
+                        memory_type=memory_type,
+                        operations=list(ops_list),
+                        delete_files=list(delete_groups.get(group_key, [])),
+                        patches=list(set_aside_of[group_key]),
+                    )
+                )
             if lost and shape_losses is not None:
                 # piqnyx (PLAN-forma, Ш5): the caller lays what was lost aside; the group's
                 # patches tell whose answer it was.
@@ -1047,7 +1294,11 @@ async def merge_one_memory_type_operations(
     registry: MemoryTypeRegistry | None = None,
     peer_id: str | None = None,
     trace_console: bool = False,
+    set_aside: list[SetAsidePatch] | None = None,
 ) -> ResolvedOperations:
+    """piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
+    patch the main time and three more, and what it then takes out of the answer is put in
+    `set_aside` (the list is filled anew by each run). Without it -- upstream's one ask."""
     registry = registry or create_default_registry()
     schema = registry.get(memory_type)
     delete_files = list(delete_files or [])
@@ -1214,16 +1465,25 @@ async def merge_one_memory_type_operations(
         # `strict_extract_errors` or for a group of several extractions, else the patches are
         # laid unmerged.
         unusable_answer_as="memory merge",
+        # piqnyx (PLAN-forma, кусок 4): asks to mend a patch by the step's own numbers, when the
+        # caller lays aside what still does not land.
+        patch_repairs_then_aside=(_the_steps_quick_repeats()[0] if set_aside is not None else None),
     )
     merged, _ = await orchestrator.run()
     merged = merged or ResolvedOperations(upsert_operations=[], delete_file_contents=[], errors=[])
+    taken_out = getattr(orchestrator, "patches_set_aside", None)
+    taken_out = list(taken_out) if isinstance(taken_out, list) else []
+    if set_aside is not None:
+        set_aside[:] = taken_out
     tracer.info(
         "[streaming_memory_updater] llm merge output "
         f"memory_type={memory_type} upserts={len(merged.upsert_operations)} "
         f"deletes={len(merged.delete_file_contents)} errors={len(merged.errors)}",
         console=trace_console,
     )
-    if not merged.upsert_operations and not merged.delete_file_contents:
+    if not merged.upsert_operations and not merged.delete_file_contents and not taken_out:
+        # piqnyx (PLAN-forma, кусок 4): an answer whose patches were taken out to be laid aside
+        # is not one that holds nothing.
         # piqnyx (PLAN-neraz): an answer that can be read and holds nothing lays an empty list
         # in place of the group's patches. That is lawful only when the patches change
         # nothing; when they would change the memory, it is an answer that cannot be used,
@@ -1283,12 +1543,17 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     attempt = 0
     memory_type = kwargs.get("memory_type")
     peer_id = kwargs.get("peer_id")
+    # piqnyx (PLAN-forma, кусок 4): the caller's list gets what the last attempt set aside.
+    set_aside = kwargs.pop("set_aside", None)
+    set_aside_of_last: list[SetAsidePatch] = []
 
     async def one_attempt() -> ResolvedOperations:
-        nonlocal attempt
+        nonlocal attempt, set_aside_of_last
         attempt += 1
+        set_aside_of_last = []
+        more = {} if set_aside is None else {"set_aside": set_aside_of_last}
         try:
-            return await merge_one_memory_type_operations(**kwargs)
+            return await merge_one_memory_type_operations(**kwargs, **more)
         except LossyAnswer as lossy:
             logger.warning(
                 "[streaming_memory_updater] memory merge of %s (%s), attempt %d of %d: the parse "
@@ -1302,20 +1567,24 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
             )
             raise
 
-    return await retry_async(
-        one_attempt,
-        max_retries=retries,
-        base_delay=base_delay,
-        max_delay=max_delay,
-        # piqnyx (PLAN-forma, кусок 3): not an answer cut at the output limit -- the same
-        # request runs into it again.
-        is_retryable=lambda error: (
-            isinstance(error, (UnusableAnswer, LossyAnswer))
-            and not isinstance(error, AnswerCutAtTheLimit)
-        ),
-        logger=_RepeatLines(),
-        operation_name=f"memory merge of {memory_type}",
-    )
+    try:
+        return await retry_async(
+            one_attempt,
+            max_retries=retries,
+            base_delay=base_delay,
+            max_delay=max_delay,
+            # piqnyx (PLAN-forma, кусок 3): not an answer cut at the output limit -- the same
+            # request runs into it again.
+            is_retryable=lambda error: (
+                isinstance(error, (UnusableAnswer, LossyAnswer))
+                and not isinstance(error, AnswerCutAtTheLimit)
+            ),
+            logger=_RepeatLines(),
+            operation_name=f"memory merge of {memory_type}",
+        )
+    finally:
+        if set_aside is not None:
+            set_aside[:] = set_aside_of_last
 
 
 def _the_steps_quick_repeats() -> tuple[int, float, float]:

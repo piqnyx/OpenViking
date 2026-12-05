@@ -49,12 +49,19 @@ from openviking.session.memory.piqnyx_answer_shape import (
     NoPlace,
     unclassified_of_loss,
 )
+from openviking.session.memory.piqnyx_unclassified import memory_root_of
+from openviking.session.memory.piqnyx_write_losses import (
+    SetAsidePatch,
+    Source,
+    unclassified_of_set_aside,
+)
 from openviking.session.memory.session_extract_context_provider import (
     SessionExtractContextProvider,
 )
 from openviking.session.memory.streaming_memory_updater import (
     MemoryUpdateRequest,
     _memory_root_of_group,
+    _peer_id_from_uri,
     _the_steps_quick_repeats,
     get_streaming_memory_updater,
     make_streaming_memory_updater_key,
@@ -200,6 +207,9 @@ class SessionCompressorV3:
             # piqnyx (PLAN-instrumenty): an answer that cannot be read is raised, not taken
             # for «nothing to remember»; the session's step repeats it and cuts the part.
             unusable_answer_as="memory extraction",
+            # piqnyx (PLAN-forma, кусок 4): a «find and replace» patch that does not land is
+            # mended the main time and three more (the step's own numbers), then set aside.
+            patch_repairs_then_aside=_the_steps_quick_repeats()[0],
         )
 
     def _get_or_create_updater(self, registry, transaction_handle=None) -> MemoryUpdater:
@@ -581,10 +591,13 @@ class SessionCompressorV3:
         attempts = retries + 1
         attempt = 0
         isolation_handler: Optional[MemoryIsolationHandler] = None
+        # piqnyx (PLAN-forma, кусок 4): the patches the last attempt's loop set aside.
+        set_aside: List[SetAsidePatch] = []
 
         async def one_attempt():
-            nonlocal attempt, isolation_handler
+            nonlocal attempt, isolation_handler, set_aside
             attempt += 1
+            set_aside = []
             extract_context = ExtractContext(messages)
             isolation_handler = MemoryIsolationHandler(
                 ctx,
@@ -603,6 +616,8 @@ class SessionCompressorV3:
                 transaction_handle=None,
             )
             operations, _tools_used = await orchestrator.run()
+            taken_out = getattr(orchestrator, "patches_set_aside", None)
+            set_aside = list(taken_out) if isinstance(taken_out, list) else []
             # A loop made elsewhere (a test's) may hold no list of losses: none then. The loop
             # keeps losses only of an answer it returns operations of (`ExtractLoop.run`).
             dropped = getattr(orchestrator, "dropped_of_final_answer", None)
@@ -662,6 +677,17 @@ class SessionCompressorV3:
             if losses
             else []
         )
+        # piqnyx (PLAN-forma, кусок 4): so are the patches that did not find their text.
+        if set_aside:
+            laid += await _lay_the_patches_aside(
+                updater,
+                set_aside,
+                ctx=ctx,
+                archive_uri=archive_uri,
+                session_id=session_id,
+                messages=messages,
+                extraction_id=extraction_id,
+            )
         update_result = await updater.submit(
             MemoryUpdateRequest(
                 operations=operations,
@@ -1267,6 +1293,50 @@ async def _lay_the_losses_aside(
         "of the answer out; laid in unclassified: %s",
         attempts,
         len(losses),
+        list(dict.fromkeys(uris)),
+    )
+    return uris
+
+
+async def _lay_the_patches_aside(
+    updater: Any,
+    set_aside: List[SetAsidePatch],
+    *,
+    ctx: RequestContext,
+    archive_uri: Optional[str],
+    session_id: Optional[str],
+    messages: List[Message],
+    extraction_id: str,
+) -> list[str]:
+    """piqnyx (PLAN-forma, кусок 4): the extraction's «find and replace» patches that did not
+    find their text after the asks to mend them go to the folder «unclassified» of their file's
+    memory, a file a patch, through the updater (`lay_unclassified`). Laid before `submit`, as
+    the losses of step Ш4 are. Gives back the address of each file."""
+    source = Source(
+        archive_uri=archive_uri,
+        session_id=session_id,
+        message_ids=[str(message.id) for message in messages],
+        extraction_id=extraction_id,
+        trace_id=tracer.get_trace_id(),
+    )
+    items = []
+    for patch in set_aside:
+        peer_id = _peer_id_from_uri(patch.uri)
+        items.append(
+            unclassified_of_set_aside(
+                patch,
+                step="вытаскивание памяти",
+                memory_root=memory_root_of(patch.uri) or _memory_root_of_group(ctx, peer_id),
+                source=source,
+                peer_id=peer_id,
+            )
+        )
+    uris = await updater.lay_unclassified(items, ctx=ctx)
+    logger.warning(
+        "[v3_patch_merge] memory extraction: %d patch(es) found no text to replace after %d "
+        "attempts; laid in unclassified: %s",
+        len(set_aside),
+        max(patch.attempts for patch in set_aside),
         list(dict.fromkeys(uris)),
     )
     return uris

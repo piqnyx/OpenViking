@@ -716,12 +716,19 @@ class MemoryUpdater:
         registry: Optional[MemoryTypeRegistry] = None,
         vikingdb=None,
         transaction_handle: Any = None,
+        write_failures: Optional[List[Dict[str, Any]]] = None,
     ):
-        """Create a memory updater with an optional pathlock transaction handle."""
+        """Create a memory updater with an optional pathlock transaction handle.
+
+        piqnyx (PLAN-forma, кусок 4): `write_failures`, when given, is a list the write tells of
+        what did not land, a record a failure (`what`: `field`, `operation`, `delete`); the write
+        itself goes as it always went. None, as by default, tells nobody.
+        """
         self._viking_fs = None
         self._registry = registry
         self._vikingdb = vikingdb
         self._transaction_handle = transaction_handle
+        self._write_failures = write_failures
 
     def _get_viking_fs(self):
         """Get or create VikingFS instance."""
@@ -867,6 +874,7 @@ class MemoryUpdater:
                 )
                 for uri in resolved_op.uris:
                     result.add_error(uri, e)
+                self._tell_write_failure(what="operation", operation=resolved_op, error=e)
 
         operations.resolved_links = remap_stored_links(
             list(getattr(operations, "resolved_links", []) or []),
@@ -912,6 +920,7 @@ class MemoryUpdater:
             except Exception as e:
                 tracer.error(f"Failed to delete memory {delete_uri}", e)
                 result.add_error(delete_uri, e)
+                self._tell_write_failure(what="delete", uri=delete_uri, file=file_content, error=e)
 
         await self._sync_resource_refs_for_result(result, ctx, lease_ref=self._transaction_handle)
 
@@ -1058,6 +1067,14 @@ class MemoryUpdater:
                             metadata.pop(field.name, None)
                         else:
                             metadata[field.name] = current_value
+                        self._tell_write_failure(
+                            what="field",
+                            uri=uri,
+                            operation=resolved_op,
+                            field=field.name,
+                            value=patch_value,
+                            error=e,
+                        )
                         continue
                     metadata[field.name] = new_value
 
@@ -1121,6 +1138,12 @@ class MemoryUpdater:
                 ctx=ctx,
                 lease_ref=lease_ref,
             )
+
+    def _tell_write_failure(self, **failure: Any) -> None:
+        """piqnyx (PLAN-forma, кусок 4): tell the collector given, if any, of what did not land."""
+        collector = getattr(self, "_write_failures", None)
+        if collector is not None:
+            collector.append(failure)
 
     def _distribute_links_to_operations(self, operations: ResolvedOperations) -> None:
         """Distribute resolved_links to corresponding upsert operations by URI.

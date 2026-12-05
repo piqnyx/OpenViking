@@ -991,3 +991,269 @@ def test_the_write_and_the_loop_take_no_setting_by_default():
     assert MemoryUpdater()._write_failures is None
     setting = inspect.signature(ExtractLoop.__init__).parameters["patch_repairs_then_aside"]
     assert setting.default is None
+
+
+# Step 2: blocks of a patch that did not land -- a part of them, an empty search, a new file.
+
+
+def patching_blocks(*pairs):
+    """The honest answer, anna's card patched with the blocks given."""
+
+    def answer(request):
+        body_ = json.loads(honest(request))
+        body_["entities"][0]["content"] = {
+            "blocks": [{"search": search, "replace": replace} for search, replace in pairs]
+        }
+        return json.dumps(body_)
+
+    return answer
+
+
+def only_anna(anna_content) -> str:
+    return json.dumps(
+        {
+            "entities": [
+                {"page_id": 1, "category": "person", "name": "anna", "content": anna_content}
+            ],
+            "delete_ids": [],
+        }
+    )
+
+
+def blocks_of(*pairs) -> dict:
+    return {"blocks": [{"search": search, "replace": replace} for search, replace in pairs]}
+
+
+LANDS = ("anna was spoken of.", "anna has a cat.")
+DOES_NOT = (MISSING, "anna likes tea.")
+PART_WHY = (
+    "правка «найди и замени» поля content не нашла текст в файле; не легло блоков: 1 из 2; "
+    f"попыток: {ATTEMPTS}"
+)
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_patch_whose_one_block_never_lands_writes_the_rest_and_lays_it_aside(
+    sessions,
+):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(patching_blocks(LANDS, DOES_NOT)),
+            merge=lambda request: only_anna("# anna\nanna has a cat."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS + [MERGE]
+    assert body(stand.storage, ANNA) == "# anna\nanna has a cat."
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert NOT_FOUND_FILE.match(file_name(uri))
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {PART_WHY}.\n{FROM_2}\n"
+        f"Задумано: правка файла entities, {ANNA}.\n\n{patch_words(*DOES_NOT)}"
+    )
+    assert file.extra_fields["unclassified"]["intended"]["fields"] == {
+        "content": blocks_of(DOES_NOT)
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_merge_patch_whose_one_block_never_lands_writes_the_rest_and_lays_it_aside(
+    sessions,
+):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(anna_and_bob),
+            merge=merging(blocks_of(LANDS, DOES_NOT)),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
+    assert body(stand.storage, ANNA) == "# anna\nanna has a cat."
+    assert BOB in placed(stand.storage)
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert NOT_FOUND_FILE.match(file_name(uri))
+    assert file.extra_fields["unclassified"]["why"] == PART_WHY
+    assert file.extra_fields["unclassified"]["step"] == "слияние памяти"
+    assert file.content.endswith(f"\n\n{patch_words(*DOES_NOT)}")
+
+
+@pytest.mark.asyncio
+async def test_a_block_with_no_text_to_search_is_mended_three_times_and_laid_aside(sessions):
+    stand = sessions(Door(extraction=first_honest_then(patching_blocks(("", NEW_WORDS)))))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS
+    assert stand.door.requests[-1].text.count(MEND) == ATTEMPTS - 1
+    assert stand.storage.files[ANNA] == before
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert NOT_FOUND_FILE.match(file_name(uri))
+    why = f"в правке «найди и замени» поля content нет текста для поиска; попыток: {ATTEMPTS}"
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {why}.\n{FROM_2}\n"
+        f"Задумано: правка файла entities, {ANNA}.\n\n{patch_words('', NEW_WORDS)}"
+    )
+    assert file.extra_fields["unclassified"]["details"]["reason"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_a_new_file_of_two_blocks_keeps_the_first_and_lays_the_second_aside(sessions):
+    def answer(request):
+        body_ = json.loads(honest(request))
+        body_["entities"][0]["content"] = blocks_of(("", "# anna\nfirst."), ("", "second."))
+        return json.dumps(body_)
+
+    stand = sessions(Door(extraction=answer))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    # Nothing to mend: one request, the first block as the write takes it, the rest aside.
+    assert kinds(stand) == [EXTRACTION]
+    assert body(stand.storage, ANNA) == "# anna\nfirst."
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert NOT_FOUND_FILE.match(file_name(uri))
+    why = "новый файл: взят только первый блок правки поля content; не легло блоков: 1 из 2"
+    assert file.content == (
+        f"Неразобранное. Шаг: вытаскивание памяти. Что не удалось: {why}.\n{FROM_1}\n"
+        f"Задумано: новый файл entities, {ANNA}.\n\n{patch_words('', 'second.')}"
+    )
+    mark = file.extra_fields["unclassified"]
+    assert (mark["intended"]["action"], mark["details"]["reason"]) == ("write", "new_file")
+    assert (uri, "unclassified") in diff_adds(stand.storage, archive(1))
+
+
+@pytest.mark.asyncio
+async def test_a_new_event_of_two_blocks_keeps_the_first_and_lays_the_second_aside(sessions):
+    stand = sessions(
+        Door(extraction=with_an_event(blocks_of(("", "anna was met."), ("", "at noon.")))),
+        kind=EventsStand,
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION]
+    [event] = [uri for uri in placed(stand.storage) if uri.startswith(EVENT_ROOT)]
+    file = MemoryFileUtils.read(stand.storage.files[event], uri=event)
+    assert file.extra_fields["summary"] == "anna was met."
+    [(uri, laid)] = laid_in(stand.storage).items()
+    assert laid.extra_fields["unclassified"]["details"]["field"] == "summary"
+    assert laid.content.endswith(f"\n\n{patch_words('', 'at noon.', 'summary')}")
+
+
+@pytest.mark.asyncio
+async def test_blocks_the_write_cannot_lay_are_laid_aside_and_the_rest_is_written(
+    sessions, merge_journal
+):
+    def changed_on_disk_then_answer(request):
+        stand.storage.files[ANNA] = stand.storage.files[ANNA].replace(
+            "anna was spoken of.", "anna moved away."
+        )
+        return merge_answer(
+            blocks_of(("# anna", "# Anna"), ("anna was spoken of.", "anna likes tea."))
+        )
+
+    stand = sessions(
+        Door(extraction=first_honest_then(anna_and_bob), merge=changed_on_disk_then_answer)
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert body(stand.storage, ANNA) == "# Anna\nanna moved away."
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert FIELD_FILE.match(file_name(uri))
+    why = (
+        "в поле content не легли блоки правки при записи: текст для поиска не найден в файле; "
+        "не легло блоков: 1 из 2"
+    )
+    assert file.content == (
+        f"Неразобранное. Шаг: запись памяти. Что не удалось: {why}.\n{FROM_2}\n"
+        f"Задумано: правка файла entities, {ANNA}.\n\n"
+        f"{patch_words('anna was spoken of.', 'anna likes tea.')}"
+    )
+    assert [line for line in merge_journal if line[1].startswith(WRITE_LINE)] == [
+        (
+            "WARNING",
+            f"{WRITE_LINE}: blocks of the field content of {ANNA} did not land ({why}); laid in "
+            f"unclassified: {uri}",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_loop_without_the_setting_does_not_mend_a_part_that_did_not_land(
+    sessions, upstream_loops
+):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(patching_blocks(LANDS, DOES_NOT)),
+            merge=lambda request: only_anna("# anna\nanna has a cat."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    # As before: no ask to mend it, nothing set aside by the loop.
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert [loop.patches_set_aside for loop in upstream_loops] == [[], []]
+
+
+def test_an_empty_field_of_a_file_that_is_there_keeps_the_first_block_at_once(stands):
+    from openviking.session.memory.piqnyx_write_losses import (
+        Source,
+        blocks_errors,
+        set_patches_aside,
+        unclassified_of_set_aside,
+    )
+
+    stands(Door())
+    schemas = {"events": create_default_registry().get("events")}
+    event = f"{EVENT_ROOT}2026/12/01/meeting.md"
+    old = MemoryFile(
+        uri=event,
+        content="# Summary\nanna was met.",
+        extra_fields={"event_name": "meeting", "summary": "anna was met.", "ranges": "0-1"},
+    )
+    op = ResolvedOperation(
+        old_memory_file_content=old,
+        memory_fields={
+            "event_name": "meeting",
+            "goal": StrPatch(
+                blocks=[
+                    SearchReplaceBlock(search="", replace="meet"),
+                    SearchReplaceBlock(search="", replace="talk"),
+                ]
+            ),
+            "ranges": "0-1",
+        },
+        memory_type="events",
+        uris=[event],
+        page_id=3,
+    )
+    operations = ResolvedOperations(upsert_operations=[op], delete_file_contents=[], errors=[])
+
+    # Nothing to mend: no error for the asks, the second block aside at once.
+    assert blocks_errors(operations, [], schemas=schemas, read_files={event: old}) == []
+    [item] = set_patches_aside(operations, [], schemas=schemas, attempts=1)
+    assert op.memory_fields["goal"] == StrPatch(
+        blocks=[SearchReplaceBlock(search="", replace="meet")]
+    )
+    assert (item.field, item.reason, item.attempts, item.out_of) == ("goal", "new_file", None, 2)
+    laid = unclassified_of_set_aside(
+        item, step="вытаскивание памяти", memory_root=USER_ROOT, source=Source()
+    )
+    assert (
+        laid.why == "поле goal было пустым: взят только первый блок правки; не легло блоков: 1 из 2"
+    )
+    assert laid.content == patch_words("", "talk", "goal")
+    assert laid.intended_action == "edit"

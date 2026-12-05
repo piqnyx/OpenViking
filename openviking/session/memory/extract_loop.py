@@ -22,7 +22,11 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
 from openviking.session.memory.merge_op import MergeOp
-from openviking.session.memory.piqnyx_write_losses import SetAsidePatch, set_patches_aside
+from openviking.session.memory.piqnyx_write_losses import (
+    SetAsidePatch,
+    blocks_errors,
+    set_patches_aside,
+)
 from openviking.session.memory.schema_model_generator import SchemaModelGenerator
 from openviking.session.memory.tools import (
     MEMORY_TOOLS_REGISTRY,
@@ -360,6 +364,15 @@ The final output of the model must strictly follow the JSON Schema format shown 
                 # piqnyx (PLAN-forma, кусок 4): upstream asks once; a loop made without the
                 # setting (or not through `__init__`) asks once still.
                 aside_after = getattr(self, "patch_repairs_then_aside", None)
+                if aside_after is not None:
+                    # piqnyx (PLAN-forma, кусок 4, шаг 2): and the patches the write would lay
+                    # in part, or not at all for want of a text to search, are mended too.
+                    patch_errors = patch_errors + blocks_errors(
+                        final_operations,
+                        patch_errors,
+                        schemas=self._schemas_by_type(),
+                        read_files=self.context_provider.read_file_contents or {},
+                    )
                 repairs = 1 if aside_after is None else aside_after
                 if patch_errors and patch_repair_count < repairs:
                     patch_repair_count += 1
@@ -376,16 +389,14 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         console=True,
                     )
                     continue
-                if patch_errors and aside_after is not None:
+                if aside_after is not None:
                     # piqnyx (PLAN-forma, кусок 4): mended as often as asked, and still not
-                    # landing: out of the operations, kept for the step to lay aside.
+                    # landing: out of the operations, kept for the step to lay aside; and the
+                    # blocks of a new file but the first, at once (шаг 2).
                     self.patches_set_aside = set_patches_aside(
                         final_operations,
                         patch_errors,
-                        schemas={
-                            schema.memory_type: schema
-                            for schema in self.context_provider.get_memory_schemas(self.ctx)
-                        },
+                        schemas=self._schemas_by_type(),
                         attempts=patch_repair_count + 1,
                     )
                 # piqnyx (PLAN-forma, Ш2): the run ends with this answer's operations.
@@ -884,6 +895,13 @@ The final output of the model must strictly follow the JSON Schema format shown 
                 ),
             }
         )
+
+    def _schemas_by_type(self) -> Dict[str, Any]:
+        """piqnyx (PLAN-forma, кусок 4): the kinds of memory the loop writes, by name."""
+        return {
+            schema.memory_type: schema
+            for schema in self.context_provider.get_memory_schemas(self.ctx)
+        }
 
     def _tools_given_now(self) -> bool:
         """piqnyx (PLAN-instrumenty): whether the next request carries tools -- the very

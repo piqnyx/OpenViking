@@ -848,7 +848,7 @@ class StreamingMemoryUpdater:
         entries: list[dict[str, Any]] = []
         told: list[tuple[str, str]] = []
         for failure in write_failures:
-            if failure["what"] == "field" and any(
+            if failure["what"] in ("field", "blocks") and any(
                 failure["operation"] is op for op in failed_whole
             ):
                 continue

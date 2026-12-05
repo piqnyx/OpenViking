@@ -33,7 +33,7 @@ from openviking.session.memory.dataclass import (
     ResolvedOperations,
 )
 from openviking.session.memory.merge_op import MergeOp, MergeOpFactory
-from openviking.session.memory.merge_op.base import SearchReplaceBlock, StrPatch
+from openviking.session.memory.merge_op.base import FieldType, SearchReplaceBlock, StrPatch
 from openviking.session.memory.merge_op.patch_handler import (
     PatchParseError,
     apply_str_patch,
@@ -43,6 +43,8 @@ from openviking.session.memory.piqnyx_unclassified import Unclassified
 
 NOT_FOUND = "not_found"
 MANY = "many"
+EMPTY = "empty"
+NEW_FILE = "new_file"
 
 _STEP_OF_THE_WRITE = "запись памяти"
 _KIND_NOT_FOUND = "memory_patch_not_found"
@@ -66,17 +68,31 @@ _NOT_THE_MEMORY = frozenset(
 
 @dataclass
 class SetAsidePatch:
-    """One field of an operation whose «find and replace» patch did not land on the file the
-    loop checked it against, after the asks to mend it. `operation` is the operation as it was
-    before the field was taken out of it."""
+    """Blocks of a «find and replace» patch of one field that did not land on the file the loop
+    checked it against: after the asks to mend them (`attempts`), or at once for a new file,
+    whose write takes the first block alone (`attempts` None). `operation` is the operation as it
+    was before the blocks were taken out of it; `value` holds only the blocks that did not land.
+    `out_of` is the number of the field's blocks when some of them did land, else None."""
 
     operation: ResolvedOperation
     uri: Optional[str]
     field: str
     value: Any
     reason: str
-    attempts: int
+    attempts: Optional[int]
     found_in_other_uris: List[str] = field(default_factory=list)
+    out_of: Optional[int] = None
+
+
+@dataclass
+class LeftOut:
+    """Blocks of a patch the write would not lay (`left_out`): which, out of how many, whether
+    any other block did land, and why (`NOT_FOUND`, `MANY`, `EMPTY`, `NEW_FILE`)."""
+
+    blocks: List[SearchReplaceBlock]
+    out_of: int
+    some_landed: bool
+    reason: str
 
 
 def _blocks_of(value: Any) -> List[SearchReplaceBlock]:
@@ -94,17 +110,23 @@ def _blocks_of(value: Any) -> List[SearchReplaceBlock]:
     return blocks
 
 
+def _puts_back(block: SearchReplaceBlock) -> bool:
+    """The block puts back what it searches for (the way `apply_str_patch` compares them)."""
+    return unescape_markers(block.search) == unescape_markers(block.replace)
+
+
 def _changes_nothing(blocks: Sequence[SearchReplaceBlock]) -> bool:
-    """Every block puts back what it searches for (the way `apply_str_patch` compares them)."""
-    return all(
-        unescape_markers(block.search) == unescape_markers(block.replace) for block in blocks
-    )
+    return all(_puts_back(block) for block in blocks)
 
 
 def _why_it_did_not_land(current: str, blocks: Sequence[SearchReplaceBlock]) -> str:
-    """`MANY` when the patch raises for a text found more than once, else `NOT_FOUND`."""
+    """`EMPTY` when no block has a text to search; `MANY` when the blocks with one raise for a
+    text found more than once; else `NOT_FOUND`."""
+    searched = [block for block in blocks if block.search]
+    if not searched:
+        return EMPTY
     try:
-        apply_str_patch(current, StrPatch(blocks=list(blocks)))
+        apply_str_patch(current, StrPatch(blocks=searched))
     except PatchParseError as error:
         if str(error).startswith("SEARCH content matched"):
             return MANY
@@ -113,18 +135,128 @@ def _why_it_did_not_land(current: str, blocks: Sequence[SearchReplaceBlock]) -> 
     return NOT_FOUND
 
 
+def left_out(merge_op: Any, current: Any, value: Any) -> Optional[LeftOut]:
+    """The blocks of a «find and replace» patch the write would not lay, judged by the very
+    merge the write runs (`merge_op.apply`, `MemoryUpdater._apply_upsert`) on the value it runs
+    it on (`current`; None -- a new file). A new file takes the first block alone: the others
+    are left out. A file that is there: a patch that changes nothing (or fails) leaves out every
+    block but those that put back what they search for; one that changes something leaves out
+    each block without which it ends the same. None -- nothing is left out, or the value is no
+    patch."""
+    blocks = _blocks_of(value) if isinstance(value, (StrPatch, dict)) else []
+    if not blocks:
+        return None
+    if current is None:
+        if len(blocks) < 2:
+            return None
+        return LeftOut(list(blocks[1:]), len(blocks), True, NEW_FILE)
+    counted = [block for block in blocks if not _puts_back(block)]
+    if not counted:
+        return None
+
+    def laid(kept: List[SearchReplaceBlock]) -> Any:
+        try:
+            return merge_op.apply(current, StrPatch(blocks=kept))
+        except Exception:
+            return current
+
+    whole = laid(blocks)
+    if whole == current:
+        missing = counted
+    else:
+        missing = [
+            block
+            for block in counted
+            if laid([other for other in blocks if other is not block]) == whole
+        ]
+    if not missing:
+        return None
+    text = current if isinstance(current, str) else ""
+    return LeftOut(
+        missing,
+        len(blocks),
+        len(missing) < len(counted),
+        _why_it_did_not_land(text, missing),
+    )
+
+
+def _current_of(op: ResolvedOperation, name: str) -> Any:
+    """The value of a field the write merges a patch onto (`MemoryUpdater._apply_upsert`), as
+    the file the loop checked the operation against holds it; None -- a new file."""
+    old = op.old_memory_file_content
+    if old is None:
+        return None
+    if name == "content":
+        return old.plain_content()
+    return old.extra_fields.get(name)
+
+
+def _patch_fields(op: ResolvedOperation, schema: Optional[MemoryTypeSchema]) -> List[Any]:
+    """The fields of the kind a «find and replace» patch can be given for, that the operation
+    carries."""
+    return [
+        field_def
+        for field_def in getattr(schema, "fields", None) or []
+        if field_def.merge_op == MergeOp.PATCH
+        and field_def.field_type == FieldType.STRING
+        and field_def.name in op.memory_fields
+    ]
+
+
+def blocks_errors(
+    operations: ResolvedOperations,
+    known: List[Dict[str, Any]],
+    *,
+    schemas: Dict[str, MemoryTypeSchema],
+    read_files: Dict[str, MemoryFile],
+) -> List[Dict[str, Any]]:
+    """Fields of the files that are there whose patch the write would lay only in part, or not
+    at all for want of a text to search, that the loop's check (`known`) does not name: in the
+    check's own form, the first block left out named, for the same asks to mend them."""
+    named = {(error["uri"], error["page_id"], error["field"]) for error in known}
+    errors: List[Dict[str, Any]] = []
+    for op in operations.upsert_operations:
+        if op.old_memory_file_content is None:
+            continue
+        uri = op.uris[0] if op.uris else op.old_memory_file_content.uri
+        for field_def in _patch_fields(op, schemas.get(op.memory_type)):
+            if (uri, op.page_id, field_def.name) in named:
+                continue
+            if _current_of(op, field_def.name) is None:
+                # An empty field takes the first block alone: nothing to mend, laid at once.
+                continue
+            out = left_out(
+                MergeOpFactory.from_field(field_def),
+                _current_of(op, field_def.name),
+                op.memory_fields[field_def.name],
+            )
+            if out is None:
+                continue
+            search = out.blocks[0].search or ""
+            errors.append(
+                {
+                    "uri": uri,
+                    "page_id": op.page_id,
+                    "field": field_def.name,
+                    "search": search,
+                    "found_in_other_uris": [
+                        other
+                        for other, memory_file in (read_files or {}).items()
+                        if search and other != uri and search in (memory_file.content or "")
+                    ],
+                }
+            )
+    return errors
+
+
 def _would_change(op: ResolvedOperation, schema: MemoryTypeSchema) -> bool:
     """Whether the fields the operation still carries change the file it was checked against,
     each merged as the write merges it (`MemoryUpdater._apply_upsert`). A field whose merge
     fails would change it: the write tries it, and tells of it if it fails."""
-    old = op.old_memory_file_content
     for field_def in schema.fields:
         if field_def.merge_op != MergeOp.PATCH or field_def.name not in op.memory_fields:
             continue
-        if field_def.name == "content":
-            current = old.plain_content()
-        else:
-            current = old.extra_fields.get(field_def.name)
+        current = _current_of(op, field_def.name)
         try:
             new = MergeOpFactory.from_field(field_def).apply(
                 current, op.memory_fields[field_def.name]
@@ -143,11 +275,18 @@ def set_patches_aside(
     schemas: Dict[str, MemoryTypeSchema],
     attempts: int,
 ) -> List[SetAsidePatch]:
-    """Take out of `operations` every field the loop's check found not landing after the asks
-    to mend it (`patch_errors`, `ExtractLoop._validate_patch_operations`), and give back those
-    that carry something to lose. A field whose every block puts back what it searches for
-    carries nothing and is only taken out. An operation left with nothing that changes its file
-    is taken out whole: it is not written for nothing."""
+    """Take out of `operations` the blocks the write would not lay, and give back those that
+    carry something to lose.
+
+    The fields the loop's checks found not landing after the asks to mend them (`patch_errors`):
+    the blocks left out (`left_out`) are taken out, the others stay in the patch and are
+    written; a field with no block left that changes anything is taken out whole. A field
+    whose every block puts back what it searches for carries nothing and is only taken out;
+    one the write would lay after all stays as it is. An operation left with nothing that
+    changes its file is taken out whole: it is not written for nothing.
+
+    New files and empty fields, at once (nothing to mend): a patch of several blocks keeps the
+    first, as the write takes it, and the others are given back."""
     set_aside: List[SetAsidePatch] = []
     touched: List[ResolvedOperation] = []
     for error in patch_errors:
@@ -165,24 +304,71 @@ def set_patches_aside(
         )
         if op is None:
             continue
-        before = op.model_copy(deep=True)
-        value = op.memory_fields.pop(error["field"])
-        if not any(op is known for known in touched):
-            touched.append(op)
+        name = error["field"]
+        value = op.memory_fields[name]
         blocks = _blocks_of(value)
         if not blocks or _changes_nothing(blocks):
+            op.memory_fields.pop(name)
+            if not any(op is known for known in touched):
+                touched.append(op)
             continue
+        field_def = next(
+            (
+                candidate
+                for candidate in getattr(schemas.get(op.memory_type), "fields", None) or []
+                if candidate.name == name
+            ),
+            None,
+        )
+        if field_def is None:
+            continue
+        out = left_out(
+            MergeOpFactory.from_field(field_def), _current_of(op, name), StrPatch(blocks=blocks)
+        )
+        if out is None:
+            continue
+        before = op.model_copy(deep=True)
+        if out.some_landed:
+            op.memory_fields[name] = StrPatch(
+                blocks=[block for block in blocks if not any(block is gone for gone in out.blocks)]
+            )
+        else:
+            op.memory_fields.pop(name)
+        if not any(op is known for known in touched):
+            touched.append(op)
         set_aside.append(
             SetAsidePatch(
                 operation=before,
                 uri=error["uri"],
-                field=error["field"],
-                value=value,
-                reason=_why_it_did_not_land(op.old_memory_file_content.content or "", blocks),
+                field=name,
+                value=StrPatch(blocks=list(out.blocks)),
+                reason=out.reason,
                 attempts=attempts,
                 found_in_other_uris=list(error.get("found_in_other_uris") or []),
+                out_of=out.out_of if out.some_landed else None,
             )
         )
+    for op in operations.upsert_operations:
+        for field_def in _patch_fields(op, schemas.get(op.memory_type)):
+            if _current_of(op, field_def.name) is not None:
+                continue
+            blocks = _blocks_of(op.memory_fields[field_def.name])
+            out = left_out(MergeOpFactory.from_field(field_def), None, StrPatch(blocks=blocks))
+            if out is None:
+                continue
+            before = op.model_copy(deep=True)
+            op.memory_fields[field_def.name] = StrPatch(blocks=blocks[:1])
+            set_aside.append(
+                SetAsidePatch(
+                    operation=before,
+                    uri=op.uris[0] if op.uris else None,
+                    field=field_def.name,
+                    value=StrPatch(blocks=list(out.blocks)),
+                    reason=out.reason,
+                    attempts=None,
+                    out_of=out.out_of,
+                )
+            )
     for op in touched:
         schema = schemas.get(op.memory_type)
         if schema is not None and not _would_change(op, schema):
@@ -255,10 +441,15 @@ def unclassified_of_set_aside(
     source: Source,
     peer_id: Optional[str] = None,
 ) -> Unclassified:
-    """A patch that did not find its text, as a thing for «unclassified» (case 1). `step` -- the
-    loop it came from, in the words of the mark."""
-    what = "нашла текст в файле не один раз" if item.reason == MANY else "не нашла текст в файле"
-    why = f"правка «найди и замени» поля {item.field} {what}; попыток: {item.attempts}"
+    """Blocks of a patch that did not land, as a thing for «unclassified» (case 1 and its kin).
+    `step` -- the loop it came from, in the words of the mark."""
+    why = _left_out_words(
+        item.field, item.reason, new_file=item.operation.old_memory_file_content is None
+    )
+    if item.out_of is not None:
+        why += f"; не легло блоков: {len(_blocks_of(item.value))} из {item.out_of}"
+    if item.attempts is not None:
+        why += f"; попыток: {item.attempts}"
     if item.found_in_other_uris:
         why += f"; этот текст есть в другом файле: {', '.join(item.found_in_other_uris)}"
     return Unclassified(
@@ -272,7 +463,7 @@ def unclassified_of_set_aside(
         message_ids=list(source.message_ids),
         intended_memory_type=item.operation.memory_type,
         intended_uri=item.uri,
-        intended_action="edit",
+        intended_action="edit" if item.operation.old_memory_file_content is not None else "write",
         intended_fields={item.field: _dumped(item.value)},
         details={
             "field": item.field,
@@ -285,6 +476,27 @@ def unclassified_of_set_aside(
             "peer_id": peer_id,
         },
     )
+
+
+def _left_out_words(name: str, reason: str, *, new_file: bool = False) -> str:
+    """Why blocks of a patch did not land, in the words of the mark of the loop's path."""
+    if reason == MANY:
+        return f"правка «найди и замени» поля {name} нашла текст в файле не один раз"
+    if reason == EMPTY:
+        return f"в правке «найди и замени» поля {name} нет текста для поиска"
+    if reason == NEW_FILE and new_file:
+        return f"новый файл: взят только первый блок правки поля {name}"
+    if reason == NEW_FILE:
+        return f"поле {name} было пустым: взят только первый блок правки"
+    return f"правка «найди и замени» поля {name} не нашла текст в файле"
+
+
+_WRITE_REASON_WORDS = {
+    NOT_FOUND: "текст для поиска не найден в файле",
+    MANY: "текст для поиска встречается в файле не один раз",
+    EMPTY: "нет текста для поиска",
+    NEW_FILE: "поле было пустым, взят только первый блок",
+}
 
 
 def error_words(error: BaseException) -> str:
@@ -300,6 +512,16 @@ def _field_error_words(error: BaseException) -> str:
         if str(error).startswith("Patch application failed"):
             return "текст для поиска не найден в файле"
     return error_words(error)
+
+
+def blocks_left_out_by_the_write(
+    field_def: Any, merge_op: Any, current: Any, value: Any
+) -> Optional[LeftOut]:
+    """What of a field's «find and replace» patch the write did not lay, for the write's
+    collector (`MemoryUpdater`): only a string field merged as a patch."""
+    if field_def.merge_op != MergeOp.PATCH or field_def.field_type != FieldType.STRING:
+        return None
+    return left_out(merge_op, current, value)
 
 
 def failure_uris(failure: Dict[str, Any]) -> List[str]:
@@ -319,15 +541,32 @@ def unclassified_of_write_failure(
     peer_id: Optional[str] = None,
 ) -> Unclassified:
     """A failure of the write at the address `uri`, as a thing for «unclassified»: a field
-    (case 2), a whole operation or a delete (case 3)."""
-    error = failure["error"]
+    (case 2), blocks of a field's patch it did not lay (`blocks`), a whole operation or a delete
+    (case 3)."""
+    error = failure.get("error")
     details: Dict[str, Any] = {
-        "error": error_words(error),
+        "error": error_words(error) if error is not None else None,
         "extraction_id": source.extraction_id,
         "trace_id": source.trace_id,
         "peer_id": peer_id,
     }
-    if failure["what"] == "field":
+    if failure["what"] == "blocks":
+        op = failure["operation"]
+        out: LeftOut = failure["left_out"]
+        why = (
+            f"в поле {failure['field']} не легли блоки правки при записи: "
+            f"{_WRITE_REASON_WORDS[out.reason]}"
+        )
+        if out.some_landed and out.reason != NEW_FILE:
+            why += f"; не легло блоков: {len(out.blocks)} из {out.out_of}"
+        value = StrPatch(blocks=list(out.blocks))
+        content = value_words(failure["field"], value)
+        kind, memory_type = _KIND_FIELD, op.memory_type
+        action = "write" if out.reason == NEW_FILE else "edit"
+        fields = {failure["field"]: _dumped(value)}
+        details["field"] = failure["field"]
+        details["reason"] = out.reason
+    elif failure["what"] == "field":
         op = failure["operation"]
         why = f"поле {failure['field']} не легло при записи: {_field_error_words(error)}"
         content = value_words(failure["field"], failure["value"])
@@ -368,6 +607,8 @@ def unclassified_of_write_failure(
 
 def failure_words(failure: Dict[str, Any], uri: str) -> str:
     """What did not land, in the words of the log line."""
+    if failure["what"] == "blocks":
+        return f"blocks of the field {failure['field']} of {uri}"
     if failure["what"] == "field":
         return f"the field {failure['field']} of {uri}"
     if failure["what"] == "operation":

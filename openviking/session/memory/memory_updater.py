@@ -1076,6 +1076,9 @@ class MemoryUpdater:
                             error=e,
                         )
                         continue
+                    self._tell_blocks_left_out(
+                        uri, resolved_op, field, merge_op, current_value, patch_value
+                    )
                     metadata[field.name] = new_value
 
             # Preserve system-managed metadata from the old file that is not
@@ -1144,6 +1147,27 @@ class MemoryUpdater:
         collector = getattr(self, "_write_failures", None)
         if collector is not None:
             collector.append(failure)
+
+    def _tell_blocks_left_out(
+        self,
+        uri: str,
+        resolved_op: ResolvedOperation,
+        field: Any,
+        merge_op: Any,
+        current_value: Any,
+        patch_value: Any,
+    ) -> None:
+        """piqnyx (PLAN-forma, кусок 4, шаг 2): tell the collector given, if any, of the blocks of
+        a «find and replace» patch the merge of the field did not lay, though it did not fail."""
+        if getattr(self, "_write_failures", None) is None:
+            return
+        from openviking.session.memory.piqnyx_write_losses import blocks_left_out_by_the_write
+
+        out = blocks_left_out_by_the_write(field, merge_op, current_value, patch_value)
+        if out is not None:
+            self._tell_write_failure(
+                what="blocks", uri=uri, operation=resolved_op, field=field.name, left_out=out
+            )
 
     def _distribute_links_to_operations(self, operations: ResolvedOperations) -> None:
         """Distribute resolved_links to corresponding upsert operations by URI.

@@ -536,9 +536,20 @@ async def test_a_merge_answer_of_one_patch_set_aside_is_no_empty_answer(sessions
     # The answer laid its patch (aside): it is not one that holds nothing, asked again four
     # times and given up (stage 9).
     assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
-    [uri] = laid_in(stand.storage)
-    assert NOT_FOUND_FILE.match(file_name(uri))
     assert not any("gave up" in line[1] for line in merge_journal)
+    # It said nothing of bob (кусок 4, три дыры): bob lies aside too, marked so.
+    laid = laid_in(stand.storage)
+    assert sorted(file.extra_fields["unclassified"]["kind"] for file in laid.values()) == [
+        "memory_merge",
+        "memory_patch_not_found",
+    ]
+    [silent] = [
+        file
+        for file in laid.values()
+        if file.extra_fields["unclassified"]["kind"] == "memory_merge"
+    ]
+    assert silent.extra_fields["unclassified"]["why"] == "ответ слияния о ней промолчал"
+    assert silent.extra_fields["unclassified"]["intended"]["uri"] == BOB
 
 
 # 2. A field the write could not lay.
@@ -2158,3 +2169,292 @@ def test_two_patches_of_one_page_that_never_land_are_each_set_aside(stands):
 
     assert [item.value.blocks[0].replace for item in aside] == [NEW_WORDS, "anna likes tea."]
     assert operations.upsert_operations == []
+
+
+# Кусок 4, три дыры из раздела 7 (06.12).
+
+# 1. A patch that still changes its file after a field of it was set aside -- by any field, a
+#    sum among them -- is written; the field set aside stays as it was.
+
+SKILL = f"{USER_ROOT}/skills/cook.md"
+
+
+class SkillsStand(SessionStand):
+    POLICY = {"memory_types": ["entities", "skills"], "working_memory": {"enabled": False}}
+
+
+def skill_answer(**fields):
+    """An answer of the extraction or of the merge: the skill cook with `fields`."""
+
+    def answer(request):
+        return json.dumps(
+            {"entities": [], "skills": [{"skill_name": "cook", **fields}], "delete_ids": []}
+        )
+
+    return answer
+
+
+def skill_of(storage) -> dict:
+    return MemoryFileUtils.read(storage.files[SKILL], uri=SKILL).extra_fields
+
+
+@pytest.mark.asyncio
+async def test_an_extraction_patch_of_a_skill_keeps_its_count_when_a_field_never_lands(sessions):
+    stand = sessions(
+        Door(
+            extraction=skill_answer(page_id=100, total_executions=3, best_for="soup"),
+            merge=skill_answer(page_id=100, total_executions=1),
+        ),
+        kind=SkillsStand,
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    assert (skill_of(stand.storage)["total_executions"], skill_of(stand.storage)["best_for"]) == (
+        3,
+        "soup",
+    )
+    stand.door.extraction = skill_answer(
+        page_id=100, total_executions=1, best_for=blocks(MISSING, "stew")
+    )
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    # The patch is mended three times, its best_for set aside; it still adds to the count, so
+    # it goes on to the merge and is written.
+    assert kinds(stand) == [EXTRACTION] + [EXTRACTION] * ATTEMPTS + [MERGE]
+    after = skill_of(stand.storage)
+    assert (after["total_executions"], after["best_for"]) == (4, "soup")
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert file.extra_fields["unclassified"]["details"]["field"] == "best_for"
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_merge_patch_of_a_skill_keeps_its_count_when_a_field_never_lands(sessions):
+    stand = sessions(
+        Door(
+            extraction=skill_answer(page_id=100, total_executions=3, best_for="soup"),
+            merge=skill_answer(page_id=100, total_executions=1, best_for=blocks(MISSING, "stew")),
+        ),
+        kind=SkillsStand,
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    stand.door.extraction = skill_answer(page_id=100, total_executions=1)
+    await stand.run(2, [remember(2, "anna"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION] + [MERGE] * ATTEMPTS
+    after = skill_of(stand.storage)
+    assert (after["total_executions"], after["best_for"]) == (4, "soup")
+    [(uri, file)] = laid_in(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["step"], mark["details"]["field"]) == ("слияние памяти", "best_for")
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+# 2. A delete of an address whose patch failed on the write in the same batch is not done when
+#    our path gives the collector: the file stays, the patch and a record of the delete lie in
+#    «unclassified». Without the collector -- as before.
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_file_whose_patch_fails_on_the_write_is_held_back(
+    sessions, merge_journal
+):
+    def fail_then_answer(request):
+        armed["on"] = True
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "page_id": 100,
+                        "category": "person",
+                        "name": "anna",
+                        "content": "# anna\nnew.",
+                    },
+                    {"page_id": 101, "category": "person", "name": "bob", "content": "# bob\nbob."},
+                ],
+                "delete_ids": [{"delete_page_id": 1, "replacement_page_id": None}],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(anna_and_bob), merge=fail_then_answer))
+    armed = failing_writes(stand.storage, lambda uri: uri == ANNA)
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert stand.storage.files[ANNA] == before
+    assert BOB in placed(stand.storage)
+    assert diff(stand.storage, archive(2))["deletes"] == []
+    laid = laid_in(stand.storage)
+    [record] = [
+        uri
+        for uri, file in laid.items()
+        if file.extra_fields["unclassified"]["intended"]["action"] == "delete"
+    ]
+    assert laid[record].content == (
+        f"Неразобранное. Шаг: запись памяти. Что не удалось: {HELD_WHY}.\n{FROM_2}\n"
+        f"Задумано: удаление файла entities, {ANNA}.\n\n"
+        f"Предлагалось удалить {ANNA}; файл оставлен на месте."
+    )
+    assert len(laid) == 2
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert (
+        f"{WRITE_LINE}: the delete of {ANNA} did not land ({HELD_WHY}); laid in unclassified: "
+        in ("\n".join(line[1] for line in merge_journal))
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_collector_holds_a_delete_whose_replacement_failed_and_nothing_else(
+    monkeypatch, tmp_path
+):
+    async def write(place, collector):
+        place.mkdir()
+        stand = _write_stand(monkeypatch, place)
+        failing_writes(stand.storage, lambda uri: uri == ANNA)["on"] = True
+        anna = MemoryFileUtils.read(stand.storage.files[ANNA], uri=ANNA)
+        anna.memory_type = "entities"
+        carl = MemoryFileUtils.read(stand.storage.files[CARL], uri=CARL)
+        carl.memory_type = "entities"
+        operations = ResolvedOperations(
+            upsert_operations=[
+                ResolvedOperation(
+                    memory_fields={"category": "person", "name": "anna", "content": "# anna"},
+                    memory_type="entities",
+                    uris=[ANNA],
+                )
+            ],
+            delete_file_contents=[anna, carl],
+            errors=[],
+        )
+        kwargs = {} if collector is None else {"write_failures": collector}
+        result = await MemoryUpdater(registry=create_default_registry(), **kwargs).apply_operations(
+            operations, stand.ctx, extract_context=ExtractContext([])
+        )
+        OpenVikingConfigSingleton.reset_instance()
+        return stand, result
+
+    plain_stand, plain = await write(tmp_path / "plain", None)
+    collector: list = []
+    told_stand, told = await write(tmp_path / "told", collector)
+
+    # Without the collector, as before: anna's patch fails and anna is deleted; carl, whom no
+    # patch replaced, is deleted both ways.
+    assert ANNA not in plain_stand.storage.files and plain.deleted_uris == [ANNA, CARL]
+    assert ANNA in told_stand.storage.files and told.deleted_uris == [CARL]
+    assert CARL not in told_stand.storage.files
+    assert [(entry["what"], entry.get("uri")) for entry in collector] == [
+        ("operation", None),
+        ("delete_skipped", ANNA),
+    ]
+    assert collector[1]["because"] == "replacement_set_aside"
+    assert collector[1]["file"].uri == ANNA
+
+
+# 3. A merge answer silent of some of its group's patches: those that change the memory lie in
+#    «unclassified», without asking again, marked so.
+
+SILENT_WHY = "ответ слияния о ней промолчал"
+
+
+@pytest.mark.asyncio
+async def test_a_patch_the_merge_answer_is_silent_of_is_laid_aside(sessions, merge_journal):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(anna_and_bob),
+            merge=lambda request: only_anna("# anna\nanna likes tea."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    # Asked once; anna is written as the answer says; bob, of whom it said nothing, is laid.
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert body(stand.storage, ANNA) == "# anna\nanna likes tea."
+    assert BOB not in stand.storage.files
+    [(uri, file)] = laid_in(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["kind"], mark["step"], mark["why"]) == (
+        "memory_merge",
+        "слияние памяти",
+        SILENT_WHY,
+    )
+    assert (mark["intended"]["uri"], mark["intended"]["action"]) == (BOB, "write")
+    assert mark["details"]["answer"] == "silent"
+    assert file.content == (
+        f"Неразобранное. Шаг: слияние памяти. Что не удалось: {SILENT_WHY}.\n{FROM_2}\n"
+        f"Задумано: новый файл entities, {BOB}.\n\n# bob\nbob was spoken of."
+    )
+    assert (uri, "unclassified") in diff_adds(stand.storage, archive(2))
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    assert [line[1] for line in merge_journal if "silent" in line[1]] == [
+        "[streaming_memory_updater] the merge answer was silent of 1 patch(es) that change the "
+        f"memory; laid in unclassified: {[uri]}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_the_merge_answer_is_silent_of_is_laid_on_record(sessions):
+    # Two new files and a delete: a group the model merges (one new file alone goes past it).
+    def answer(request):
+        body_ = json.loads(entities("bob", "carl"))
+        body_["delete_ids"] = [
+            {"delete_page_id": page_of(request, "anna"), "replacement_page_id": None}
+        ]
+        return json.dumps(body_)
+
+    def merge(request):
+        return json.dumps(
+            {
+                "entities": [
+                    {"page_id": 100, "category": "person", "name": "bob", "content": "# bob\nbob."},
+                    {"page_id": 101, "category": "person", "name": "carl", "content": "# carl"},
+                ],
+                "delete_ids": [],
+            }
+        )
+
+    stand = sessions(Door(extraction=first_honest_then(answer), merge=merge))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    before = stand.storage.files[ANNA]
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert stand.storage.files[ANNA] == before
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert file.extra_fields["unclassified"]["why"] == SILENT_WHY
+    assert file.content.endswith(f"Предлагалось удалить {ANNA}; файл оставлен на месте.")
+
+
+@pytest.mark.asyncio
+async def test_a_patch_that_changes_nothing_the_merge_answer_is_silent_of_is_not_laid(sessions):
+    def answer(request):
+        body_ = json.loads(entities("anna", "bob"))
+        body_["entities"][0]["content"] = "# anna\nanna was spoken of."
+        return json.dumps(body_)
+
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(answer),
+            merge=lambda request: json.dumps(
+                {
+                    "entities": [
+                        {"page_id": 100, "category": "person", "name": "bob", "content": "# bob"}
+                    ],
+                    "delete_ids": [],
+                }
+            ),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "anna", "bob"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    assert body(stand.storage, BOB) == "# bob"
+    assert everything_laid(stand.storage) == []

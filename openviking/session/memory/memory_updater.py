@@ -852,6 +852,9 @@ class MemoryUpdater:
         # Distribute resolved_links to corresponding upsert operations
         self._distribute_links_to_operations(operations)
 
+        # piqnyx (PLAN-forma, кусок 4, три дыры): the addresses of the patches the write failed
+        # on whole, for the deletes below -- read only when the collector is given.
+        failed_uri_keys: set = set()
         # Apply unified operations - _apply_edit returns True if edited, False if written
         for resolved_op in applicable_upserts:
             try:
@@ -875,6 +878,7 @@ class MemoryUpdater:
                 )
                 for uri in resolved_op.uris:
                     result.add_error(uri, e)
+                    failed_uri_keys.add(_same_batch_delete_conflict_key(uri))
                 self._tell_write_failure(what="operation", operation=resolved_op, error=e)
 
         operations.resolved_links = remap_stored_links(
@@ -916,6 +920,29 @@ class MemoryUpdater:
                 tracer.info(
                     f"[apply_operations] skipping delete for {delete_uri}: "
                     "URI case-conflicts with an upserted URI in the same batch"
+                )
+                continue
+            if (
+                getattr(self, "_write_failures", None) is not None
+                and _same_batch_delete_conflict_key(delete_uri) in failed_uri_keys
+            ):
+                # piqnyx (PLAN-forma, кусок 4, три дыры; Vit's decision of 06.12): the patch of
+                # this address failed on the write and lies in «unclassified» (our path lays
+                # what the collector is told); its file is not deleted, as the guard above keeps
+                # a file a patch of the batch wrote. Without the collector -- as upstream.
+                from openviking.session.memory.piqnyx_write_losses import REPLACEMENT_SET_ASIDE
+
+                delete_error = ValueError(
+                    "Skipped delete because the upsert of the same URI failed in this batch"
+                )
+                result.add_error(delete_uri, delete_error)
+                tracer.error(f"Skipping delete for {delete_uri}: {delete_error}")
+                self._tell_write_failure(
+                    what="delete_skipped",
+                    uri=delete_uri,
+                    file=file_content,
+                    error=delete_error,
+                    because=REPLACEMENT_SET_ASIDE,
                 )
                 continue
             try:

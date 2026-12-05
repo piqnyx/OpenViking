@@ -297,13 +297,13 @@ def _would_change(
     each merged as the write merges it (`MemoryUpdater._apply_upsert`). A field whose merge
     fails would change it: the write tries it, and tells of it if it fails. The fields the
     setting aside left «no change» (`left_unchanged`) are not looked at, as a field taken out
-    of the operation was not."""
+    of the operation was not.
+
+    Every field of the kind is looked at, whatever its merge (кусок 4, три дыры): a sum added
+    to a count changes the file as a patch of a text does. The keys outside the kind's fields
+    are not memory (whose it is, the bookkeeping) and are not looked at."""
     for field_def in schema.fields:
-        if (
-            field_def.merge_op != MergeOp.PATCH
-            or field_def.name not in op.memory_fields
-            or field_def.name in left_unchanged
-        ):
+        if field_def.name not in op.memory_fields or field_def.name in left_unchanged:
             continue
         current = _current_of(op, field_def.name)
         try:

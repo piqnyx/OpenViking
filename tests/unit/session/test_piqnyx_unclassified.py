@@ -568,10 +568,19 @@ async def test_a_merge_answer_with_deletes_alone_is_not_an_empty_one(monkeypatch
     await stand.close()
 
     assert kinds(stand) == [EXTRACTION, MERGE]
-    assert laid_aside(stand.storage) == {}
     assert placed(stand.storage) == [entity("anna")]
     assert "anna was spoken of." in stand.storage.files[entity("anna")]
     assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+    # piqnyx (PLAN-forma, кусок 4, три дыры; Vit, 06.12, «да, делаем Б»): the answer said nothing
+    # of anna's edit, which changes the memory -- it lies aside, marked so, not asked again.
+    [(uri, file)] = laid_aside(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["why"], mark["intended"]["uri"], mark["intended"]["action"]) == (
+        "ответ слияния о ней промолчал",
+        entity("anna"),
+        "edit",
+    )
+    assert "anna moved to Berlin." in file.content
 
 
 @pytest.mark.asyncio

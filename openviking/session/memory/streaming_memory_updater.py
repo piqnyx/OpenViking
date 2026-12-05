@@ -42,6 +42,7 @@ from openviking.session.memory.memory_updater import (
     ExtractContext,
     MemoryUpdater,
     MemoryUpdateResult,
+    _same_batch_delete_conflict_key,
     remap_stored_links,
     write_stored_links,
 )
@@ -192,6 +193,19 @@ class MergePatchesAside:
     operations: list[ResolvedOperation]
     delete_files: list[MemoryFile]
     patches: list[SetAsidePatch | HeldDelete]
+
+
+@dataclass(slots=True)
+class MergeSilent:
+    """piqnyx (PLAN-forma, кусок 4, три дыры; Vit's decision of 06.12, «да, делаем Б»): the
+    patches and the deletes of a group its merge answer said nothing of
+    (`_patches_the_answer_is_silent_of`). They go to the folder «unclassified» by stage 9's way
+    (`_lay_the_silent_aside`), those that change the memory; the answer is not asked again."""
+
+    peer_id: str | None
+    memory_type: str
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
 
 
 @dataclass(slots=True)
@@ -497,11 +511,13 @@ class StreamingMemoryUpdater:
         given_up: list[MergeGivenUp] = []
         shape_losses: list[MergeLostParts] = []
         patches_aside: list[MergePatchesAside] = []
+        silent_patches: list[MergeSilent] = []
         merged_operations = await self._merge_requests(
             requests,
             given_up=given_up,
             shape_losses=shape_losses,
             patches_aside=patches_aside,
+            silent_patches=silent_patches,
         )
         first_request = requests[0]
         write_failures: list[dict[str, Any]] = []
@@ -515,6 +531,9 @@ class StreamingMemoryUpdater:
         # each submitter is told of its own files as of anything written (memory_diff.json of
         # its archive, the count of what was extracted).
         laid_aside = await self._lay_aside(given_up, requests) if given_up else []
+        # piqnyx (PLAN-forma, кусок 4, три дыры): and the patches a merge answer said nothing of.
+        if silent_patches:
+            laid_aside += await self._lay_the_silent_aside(silent_patches, requests)
         # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
         if shape_losses:
             laid_aside += await self._lay_the_losses_aside(shape_losses, requests)
@@ -601,13 +620,81 @@ class StreamingMemoryUpdater:
         not laid: there is nothing of it to lose, and a copy would only double what the memory
         holds. Gives back, for every file, its address and the source it belongs to, for the
         scope of each submitter."""
+
+        def nothing_to_lay(group: MergeGivenUp) -> None:
+            logger.warning(
+                "[streaming_memory_updater] merge of %s (peer=%s) gave up after %d attempts, "
+                "and none of its %d patches changes the memory: nothing to lay aside",
+                group.memory_type,
+                group.peer_id or "self",
+                group.attempts,
+                len(group.operations) + len(group.delete_files),
+            )
+
+        entries, uris = await self._lay_the_effects_aside(
+            given_up,
+            requests,
+            why=lambda group: f"попыток: {group.attempts}, годного ответа нет ({group.error})",
+            details=lambda group: {"error": str(group.error), "attempts": group.attempts},
+            nothing_to_lay=nothing_to_lay,
+        )
+        if not entries:
+            return []
+        logger.warning(
+            "[streaming_memory_updater] the merge gave up: %d patches laid in unclassified: %s",
+            len(uris),
+            list(dict.fromkeys(uris)),
+        )
+        return entries
+
+    async def _lay_the_silent_aside(
+        self,
+        silent_patches: list[MergeSilent],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-forma, кусок 4, три дыры; Vit's decision of 06.12, «да, делаем Б»): the
+        patches and deletes a merge answer said nothing of go to the folder «unclassified», by
+        stage 9's way (`_lay_the_effects_aside`): those that change the memory, one file each,
+        marked «ответ слияния о ней промолчал». A patch the model merged into another file lies
+        there too, a double -- the price Vit took. The answer is not asked again."""
+        entries, uris = await self._lay_the_effects_aside(
+            silent_patches,
+            requests,
+            why=lambda group: "ответ слияния о ней промолчал",
+            details=lambda group: {"answer": "silent"},
+            nothing_to_lay=lambda group: None,
+        )
+        if not entries:
+            return []
+        logger.warning(
+            "[streaming_memory_updater] the merge answer was silent of %d patch(es) that change "
+            "the memory; laid in unclassified: %s",
+            len(uris),
+            list(dict.fromkeys(uris)),
+        )
+        return entries
+
+    async def _lay_the_effects_aside(
+        self,
+        groups: list[Any],
+        requests: list[MemoryUpdateRequest],
+        *,
+        why: Any,
+        details: Any,
+        nothing_to_lay: Any,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """piqnyx (PLAN-neraz; split out in кусок 4, три дыры): the patches of `groups` that
+        change the memory (`_patch_effects_on_the_memory`), laid in «unclassified» one file a
+        patch (`_laid_aside_content`), marked with `why(group)` and `details(group)`; a group of
+        none -- `nothing_to_lay(group)`. Gives back the entries for the submitters and the
+        addresses laid."""
         registry = self.registry or create_default_registry()
         messages = _combined_request_messages(requests)
         extract_context = ExtractContext(messages)
         ctx = requests[0].ctx
         items: list[Unclassified] = []
         entries: list[dict[str, Any]] = []
-        for group in given_up:
+        for group in groups:
             effects = await _patch_effects_on_the_memory(
                 group.operations,
                 group.delete_files,
@@ -616,14 +703,7 @@ class StreamingMemoryUpdater:
                 ctx=ctx,
             )
             if not effects:
-                logger.warning(
-                    "[streaming_memory_updater] merge of %s (peer=%s) gave up after %d attempts, "
-                    "and none of its %d patches changes the memory: nothing to lay aside",
-                    group.memory_type,
-                    group.peer_id or "self",
-                    group.attempts,
-                    len(group.operations) + len(group.delete_files),
-                )
+                nothing_to_lay(group)
             for effect in effects:
                 request = _request_of_patch(effect.patch, requests)
                 source = getattr(effect.patch, "source", None)
@@ -649,7 +729,7 @@ class StreamingMemoryUpdater:
                         content=content,
                         kind="memory_merge",
                         step="слияние памяти",
-                        why=f"попыток: {group.attempts}, годного ответа нет ({group.error})",
+                        why=why(group),
                         memory_root=(
                             memory_root_of(effect.uri) or _memory_root_of_group(ctx, group.peer_id)
                         ),
@@ -661,8 +741,7 @@ class StreamingMemoryUpdater:
                         intended_action=effect.action,
                         intended_fields=fields,
                         details={
-                            "error": str(group.error),
-                            "attempts": group.attempts,
+                            **details(group),
                             "extraction_id": extraction_id,
                             "trace_id": trace_id,
                             "peer_id": group.peer_id,
@@ -677,16 +756,11 @@ class StreamingMemoryUpdater:
                     }
                 )
         if not items:
-            return []
+            return [], []
         uris = await self.lay_unclassified(items, ctx=ctx)
         for entry, uri in zip(entries, uris, strict=True):
             entry["uri"] = uri
-        logger.warning(
-            "[streaming_memory_updater] the merge gave up: %d patches laid in unclassified: %s",
-            len(uris),
-            list(dict.fromkeys(uris)),
-        )
-        return entries
+        return entries, uris
 
     async def _lay_the_losses_aside(
         self,
@@ -945,6 +1019,7 @@ class StreamingMemoryUpdater:
         given_up: list[MergeGivenUp] | None = None,
         shape_losses: list[MergeLostParts] | None = None,
         patches_aside: list[MergePatchesAside] | None = None,
+        silent_patches: list[MergeSilent] | None = None,
     ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
@@ -970,6 +1045,7 @@ class StreamingMemoryUpdater:
             given_up=given_up,
             shape_losses=shape_losses,
             patches_aside=patches_aside,
+            silent_patches=silent_patches,
         )
 
 
@@ -1071,6 +1147,7 @@ async def merge_memory_operations(
     given_up: list[MergeGivenUp] | None = None,
     shape_losses: list[MergeLostParts] | None = None,
     patches_aside: list[MergePatchesAside] | None = None,
+    silent_patches: list[MergeSilent] | None = None,
 ) -> ResolvedOperations:
     """Merge resolved memory operations by memory type/URI using patch context.
 
@@ -1089,6 +1166,10 @@ async def merge_memory_operations(
     of its answer what still does not land; the group with these patches goes to
     `patches_aside`, the caller lays them aside. Without it the loop mends once and the patch
     goes on as it is, as before.
+
+    piqnyx (PLAN-forma, кусок 4, три дыры): with `silent_patches`, the patches and deletes of
+    a group that the model's answer said nothing of go there (`MergeSilent`), the caller lays
+    those that change the memory aside; the answer is not asked again. Without it -- as before.
     """
 
     if operations.has_errors():
@@ -1144,6 +1225,10 @@ async def merge_memory_operations(
     set_aside_of: dict[tuple[str | None, str], list[SetAsidePatch | HeldDelete]] = {
         key: [] for key in all_group_keys
     }
+    # piqnyx (PLAN-forma, кусок 4, три дыры): what each group's answer said nothing of.
+    silent_of: dict[tuple[str | None, str], list[ResolvedOperation | MemoryFile]] = {
+        key: [] for key in all_group_keys
+    }
     merge_results = await asyncio.gather(
         *[
             _merge_asking_again(
@@ -1158,6 +1243,11 @@ async def merge_memory_operations(
                 **(
                     {"set_aside": set_aside_of[(peer_id, memory_type)]}
                     if patches_aside is not None
+                    else {}
+                ),
+                **(
+                    {"silent": silent_of[(peer_id, memory_type)]}
+                    if silent_patches is not None
                     else {}
                 ),
             )
@@ -1204,6 +1294,22 @@ async def merge_memory_operations(
                         operations=list(ops_list),
                         delete_files=list(delete_groups.get(group_key, [])),
                         patches=list(set_aside_of[group_key]),
+                    )
+                )
+            if silent_patches is not None and silent_of[group_key]:
+                # piqnyx (PLAN-forma, кусок 4, три дыры): the caller lays these aside.
+                silent_patches.append(
+                    MergeSilent(
+                        peer_id=peer_id,
+                        memory_type=memory_type,
+                        operations=[
+                            patch
+                            for patch in silent_of[group_key]
+                            if isinstance(patch, ResolvedOperation)
+                        ],
+                        delete_files=[
+                            patch for patch in silent_of[group_key] if isinstance(patch, MemoryFile)
+                        ],
                     )
                 )
             if lost and shape_losses is not None:
@@ -1313,10 +1419,15 @@ async def merge_one_memory_type_operations(
     peer_id: str | None = None,
     trace_console: bool = False,
     set_aside: list[SetAsidePatch | HeldDelete] | None = None,
+    silent: list[ResolvedOperation | MemoryFile] | None = None,
 ) -> ResolvedOperations:
     """piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
     patch the main time and three more, and what it then takes out of the answer is put in
-    `set_aside` (the list is filled anew by each run). Without it -- upstream's one ask."""
+    `set_aside` (the list is filled anew by each run). Without it -- upstream's one ask.
+
+    (кусок 4, три дыры): with `silent`, the patches and deletes of the group the model's answer
+    said nothing of are put there (`_patches_the_answer_is_silent_of`), filled anew by each run
+    that came to the model's answer and past the check of an empty one. Without it -- nothing."""
     registry = registry or create_default_registry()
     schema = registry.get(memory_type)
     delete_files = list(delete_files or [])
@@ -1527,6 +1638,10 @@ async def merge_one_memory_type_operations(
                 "memory merge: the model's answer laid none of the patches, "
                 "and they change the memory"
             )
+    if silent is not None:
+        # piqnyx (PLAN-forma, кусок 4, три дыры): before a loss of the parse is raised -- the
+        # answer read with it is the one merged.
+        silent[:] = _patches_the_answer_is_silent_of(operations, delete_files, merged, taken_out)
     # piqnyx (PLAN-forma, Ш5): an answer the parse read with losses is asked again -- after the
     # check above, which comes first: an answer that lays none of the patches that change the
     # memory cannot be used, losses or not. A wrapper of the loop's run (a test's) may leave
@@ -1535,6 +1650,40 @@ async def merge_one_memory_type_operations(
     if isinstance(dropped, list) and dropped:
         raise LossyAnswer(MERGE, merged, dropped)
     return merged
+
+
+def _patches_the_answer_is_silent_of(
+    operations: list[ResolvedOperation],
+    delete_files: list[MemoryFile],
+    answer: ResolvedOperations,
+    taken_out: list[Any],
+) -> list[ResolvedOperation | MemoryFile]:
+    """piqnyx (PLAN-forma, кусок 4, три дыры): the patches and the deletes of a group whose
+    address the model's merge answer names nowhere: no patch of the answer writes it, no delete
+    of it removes it, and the loop took nothing of the answer about it out to lay aside
+    (`SetAsidePatch`, `HeldDelete`). Addresses are matched as upstream's guard matches a delete
+    with what a batch wrote (`_same_batch_delete_conflict_key`). Nothing is guessed of the
+    words: a patch the model merged into another file is «silent» here too."""
+    named: set[str] = set()
+    for op in answer.upsert_operations:
+        named.update(_same_batch_delete_conflict_key(uri) for uri in op.uris or [])
+    for file in answer.delete_file_contents:
+        if file.uri:
+            named.add(_same_batch_delete_conflict_key(file.uri))
+    for item in taken_out:
+        uris = [item.uri] if isinstance(item, HeldDelete) else [item.uri, *item.operation.uris]
+        named.update(_same_batch_delete_conflict_key(uri) for uri in uris if uri)
+    silent: list[ResolvedOperation | MemoryFile] = [
+        op
+        for op in operations
+        if op.uris and not any(_same_batch_delete_conflict_key(uri) in named for uri in op.uris)
+    ]
+    silent += [
+        file
+        for file in delete_files
+        if file.uri and _same_batch_delete_conflict_key(file.uri) not in named
+    ]
+    return silent
 
 
 class _RepeatLines:
@@ -1565,12 +1714,18 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     # piqnyx (PLAN-forma, кусок 4): the caller's list gets what the last attempt set aside.
     set_aside = kwargs.pop("set_aside", None)
     set_aside_of_last: list[SetAsidePatch | HeldDelete] = []
+    # (кусок 4, три дыры): and what the last attempt's answer said nothing of.
+    silent = kwargs.pop("silent", None)
+    silent_of_last: list[ResolvedOperation | MemoryFile] = []
 
     async def one_attempt() -> ResolvedOperations:
-        nonlocal attempt, set_aside_of_last
+        nonlocal attempt, set_aside_of_last, silent_of_last
         attempt += 1
         set_aside_of_last = []
+        silent_of_last = []
         more = {} if set_aside is None else {"set_aside": set_aside_of_last}
+        if silent is not None:
+            more["silent"] = silent_of_last
         try:
             return await merge_one_memory_type_operations(**kwargs, **more)
         except LossyAnswer as lossy:
@@ -1604,6 +1759,8 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     finally:
         if set_aside is not None:
             set_aside[:] = set_aside_of_last
+        if silent is not None:
+            silent[:] = silent_of_last
 
 
 def _the_steps_quick_repeats() -> tuple[int, float, float]:

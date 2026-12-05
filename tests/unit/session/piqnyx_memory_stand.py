@@ -256,6 +256,11 @@ def entities(*names: str) -> str:
 NOTHING = json.dumps({"entities": [], "delete_ids": []})
 
 
+class Cut(str):
+    """An answer the door cut at the output limit (PLAN-forma, кусок 3): the door sends these
+    words and ends the answer with `finish_reason` "length"."""
+
+
 def call_read(uri: str) -> Dict[str, Any]:
     """An answer that calls the read tool instead of answering."""
     return {"tool": "read", "arguments": {"uri": uri}}
@@ -308,6 +313,9 @@ class Door:
                 ],
             )
             finish = "tool_calls"
+        elif isinstance(answer, Cut):
+            message = SimpleNamespace(content=str(answer), tool_calls=None)
+            finish = "length"
         else:
             message = SimpleNamespace(content=answer, tool_calls=None)
             finish = "stop"

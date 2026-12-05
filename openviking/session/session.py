@@ -49,6 +49,7 @@ from openviking.telemetry import get_current_telemetry, tracer
 from openviking.telemetry.request_wait_tracker import get_request_wait_tracker
 from openviking.utils.model_retry import is_retryable_api_error, retry_async
 from openviking.utils.piqnyx_persistence import (
+    AnswerCutAtTheLimit,
     UnusableAnswer,
     queue_survives_a_stop,
     refused_for_its_content,
@@ -2517,9 +2518,14 @@ class Session:
                                 max_delay=_MEMORY_EXTRACTION_RETRY_MAX_DELAY_SECONDS,
                                 # piqnyx (PLAN-gorizont 3ж): an answer that could not be
                                 # used is a thing to ask again, a few times at once.
+                                # (PLAN-forma, кусок 3): not one cut at the output limit --
+                                # the same request runs into it again; the part is cut.
                                 is_retryable=lambda error: (
                                     is_retryable_api_error(error)
-                                    or isinstance(error, UnusableAnswer)
+                                    or (
+                                        isinstance(error, UnusableAnswer)
+                                        and not isinstance(error, AnswerCutAtTheLimit)
+                                    )
                                 ),
                                 logger=logger,
                                 operation_name=operation_name,

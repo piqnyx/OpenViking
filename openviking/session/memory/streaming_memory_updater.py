@@ -71,7 +71,7 @@ from openviking.storage.viking_fs import get_viking_fs
 from openviking.telemetry import tracer
 from openviking.telemetry.tracer import get_trace_id
 from openviking.utils.model_retry import retry_async
-from openviking.utils.piqnyx_persistence import UnusableAnswer
+from openviking.utils.piqnyx_persistence import AnswerCutAtTheLimit, UnusableAnswer
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
@@ -962,7 +962,13 @@ async def merge_memory_operations(
             # no answer that can be used. Not raised: the step would repeat the extraction and
             # write its events again; not laid unmerged in their places either. The caller
             # lays the group's patches into «unclassified».
-            attempts = _the_steps_quick_repeats()[0] + 1
+            # piqnyx (PLAN-forma, кусок 3): an answer cut at the output limit is not asked
+            # again (`_merge_asking_again`): one attempt, and the record says so.
+            attempts = (
+                1
+                if isinstance(merge_result, AnswerCutAtTheLimit)
+                else _the_steps_quick_repeats()[0] + 1
+            )
             given_up.append(
                 MergeGivenUp(
                     peer_id=peer_id,
@@ -1301,7 +1307,12 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
         max_retries=retries,
         base_delay=base_delay,
         max_delay=max_delay,
-        is_retryable=lambda error: isinstance(error, (UnusableAnswer, LossyAnswer)),
+        # piqnyx (PLAN-forma, кусок 3): not an answer cut at the output limit -- the same
+        # request runs into it again.
+        is_retryable=lambda error: (
+            isinstance(error, (UnusableAnswer, LossyAnswer))
+            and not isinstance(error, AnswerCutAtTheLimit)
+        ),
         logger=_RepeatLines(),
         operation_name=f"memory merge of {memory_type}",
     )

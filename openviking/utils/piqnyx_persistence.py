@@ -178,6 +178,13 @@ class UnusableAnswer(ValueError):
     repeated a few times at once, then a refusal of that content (PLAN-gorizont 3ж)."""
 
 
+class AnswerCutAtTheLimit(UnusableAnswer):
+    """piqnyx (PLAN-forma, кусок 3): the model's answer the door cut at the output limit
+    (`finish_reason` "length"). Not repeated: the same request runs into the same limit.
+    Cut at once like any refusal of its content -- the step cuts its part in two, the
+    merge lays the group's patches into «unclassified»."""
+
+
 def refused_for_its_content(error: BaseException) -> bool:
     """Whether a step failed over the request's own content: a moderation refusal, a 400
     that is not a weight, or an answer of the model's that could not be used. Cutting the

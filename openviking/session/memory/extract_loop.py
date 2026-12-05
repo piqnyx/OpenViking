@@ -34,7 +34,7 @@ from openviking.session.memory.utils import (
 from openviking.session.memory.utils.json_parser import DroppedPart, JsonUtils
 from openviking.storage.viking_fs import VikingFS, get_viking_fs
 from openviking.telemetry import bind_telemetry_stage, tracer
-from openviking.utils.piqnyx_persistence import UnusableAnswer
+from openviking.utils.piqnyx_persistence import AnswerCutAtTheLimit, UnusableAnswer
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
@@ -768,20 +768,21 @@ The final output of the model must strictly follow the JSON Schema format shown 
 
         # piqnyx (PLAN-forma, кусок 3): an answer the door cut at the output limit is not
         # parsed where a step stands over the loop: the parse would mend the cut JSON and
-        # half of the memory would be written, the rest lost in silence. It goes the way of
-        # an empty answer -- asked again, then `UnusableAnswer`, and the step cuts its part.
-        # The mark comes on a `VLMResponse` and on the text of a request with no tools alike.
+        # half of the memory would be written, the rest lost in silence. Nor is it asked
+        # again: the same request runs into the same limit. Raised at once, in our words
+        # alone; the step cuts its part in two, the merge lays its patches aside. The mark
+        # comes on a `VLMResponse` and on the text of a request with no tools alike.
         if (
             self.unusable_answer_as is not None
             and getattr(response, "finish_reason", None) == "length"
         ):
-            self._last_llm_failure_kind = "length"
-            self._last_llm_failure_content = content
             tracer.error(
                 "Answer cut at the output limit, not parsed "
                 f"failure_kind=length response_preview={_preview_text(content)!r}"
             )
-            return (None, None)
+            raise AnswerCutAtTheLimit(
+                f"{self.unusable_answer_as}: the model's final answer could not be used (length)"
+            )
 
         # Parse operations from content
         if content:

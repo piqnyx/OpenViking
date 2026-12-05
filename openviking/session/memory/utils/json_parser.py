@@ -279,6 +279,8 @@ FOREIGN_KEY = "foreign_key"  # a top-level key the schema does not keep
 INVALID_ITEM = "invalid_item"  # an item of a list field that does not validate
 INVALID_FIELD = "invalid_field"  # a field that does not validate at all
 ITEM_FOREIGN_KEY = "item_foreign_key"  # keys the schema does not keep, inside a kept item
+# (Ш9) a value of a key given more than once, not kept: not lists all, and another than the kept
+DUPLICATE_KEY = "duplicate_key"
 
 _AS_GIVEN = object()
 
@@ -294,6 +296,12 @@ class DroppedPart:
     `content.search`, `content.blocks[0].why`). `index` is the place in the answer's list
     (LIST_EXTRA) or in the field's list (the items; None for a field holding one object).
     `error` is pydantic's text, for the two kinds born of a failed validation.
+
+    (Ш9) For DUPLICATE_KEY `raw` is the value not kept, `keys` its one path in the answer as
+    merged (`entities[1].content`), `field` the key at the top of the answer it lies under (None
+    inside an element of a list that is no object), `index` the place in the answer's list of
+    the object the value came from, when the objects were merged or the value lies inside an
+    element that is no object (None otherwise).
     """
 
     kind: str
@@ -451,6 +459,169 @@ def _note_foreign_keys(dropped: list, data: dict, model_class, expected_fields) 
         not_kept = not keeps_any and key not in names
         if (filtered_out or not_kept) and not _carries_nothing(value):
             dropped.append(DroppedPart(FOREIGN_KEY, _copy_sent(value), field=key))
+
+
+# piqnyx (PLAN-forma, Ш9; Vit 05.12): a key the model gives more than once, on any level, and an
+# answer sent as a list of objects. `json.loads` and `json_repair.loads` keep the last value of
+# such a key alone: the others were gone before the parse began. An answer `json.loads` reads is
+# read here with every pair of its objects; lists under one key are put together, in order, and
+# the objects of an answer sent as a list are merged by the same rule; another value that
+# differs is a loss (DUPLICATE_KEY). An answer only `json_repair` reads goes as it went.
+
+
+def _same_value(one, other) -> bool:
+    """Two pieces of the answer are the same JSON: of the same kind at every place (`1`, `1.0`
+    and `true` are three values, though equal to Python), an object with the same keys in any
+    order, a list in the same order. Walked without recursion, as `_carries_nothing`."""
+    pending = [(one, other)]
+    while pending:
+        one, other = pending.pop()
+        if type(one) is not type(other):
+            return False
+        if type(one) is dict:
+            if one.keys() != other.keys():
+                return False
+            pending.extend((value, other[key]) for key, value in one.items())
+        elif type(one) is list:
+            if len(one) != len(other):
+                return False
+            pending.extend(zip(one, other, strict=True))
+        elif one != other:
+            return False
+    return True
+
+
+def _one_of(values: list, *, last: bool) -> Tuple[Any, List[int]]:
+    """What a key given more than once keeps, and the places of the values it does not keep.
+
+    Lists, all of them: one list, in order. Otherwise a value that carries nothing does not push
+    out one that carries something (it is no loss); of those that carry something, lists alone
+    are one list again, and anything else keeps one of them -- the last (`last`), as `json.loads`
+    keeps it, or the first, as the parse kept the first object of a list."""
+    if all(type(value) is list for value in values):
+        return [item for value in values for item in value], []
+    places = [place for place, value in enumerate(values) if not _carries_nothing(value)]
+    if not places:
+        places = list(range(len(values)))
+    if all(type(values[place]) is list for place in places):
+        kept_places = places
+        kept = [item for place in places for item in values[place]]
+    else:
+        kept_places = [places[-1] if last else places[0]]
+        kept = values[kept_places[0]]
+    return kept, [place for place in range(len(values)) if place not in kept_places]
+
+
+class _Repeats:
+    """The `object_pairs_hook` of `json.loads`: every object of the answer is read with all its
+    pairs, and a key given more than once keeps what `_one_of` keeps. What it does not keep is
+    written down against the object made (`of`, by its id: the object is held there, so the id
+    stays its own) for `_note_repeats`, with the place of the object of a list it came from
+    (None for a key given again in one object). An object without a repeat is `dict(pairs)`, as
+    `json.loads` makes it."""
+
+    def __init__(self):
+        self.of: Dict[int, Tuple[dict, list]] = {}
+
+    def __call__(self, pairs: list) -> dict:
+        read = dict(pairs)
+        if len(read) == len(pairs):
+            return read
+        given: Dict[str, list] = {}
+        for key, value in pairs:
+            given.setdefault(key, []).append((value, None))
+        return self._merged(given, last=True)
+
+    def merge(self, objects: List[Tuple[int, dict]]) -> dict:
+        """The objects of an answer sent as a list, (place, object), as one object."""
+        given: Dict[str, list] = {}
+        for place, value in objects:
+            for key, item in value.items():
+                given.setdefault(key, []).append((item, place))
+        return self._merged(given, last=False)
+
+    def _merged(self, given: Dict[str, list], *, last: bool) -> dict:
+        merged: dict = {}
+        others = []
+        for key, values in given.items():
+            if len(values) == 1:
+                merged[key] = values[0][0]
+                continue
+            kept, places = _one_of([value for value, _ in values], last=last)
+            merged[key] = kept
+            if places:
+                others.append((key, kept, [values[place] for place in places]))
+        if others:
+            self.of[id(merged)] = (merged, others)
+        return merged
+
+
+def _read_every_pair(text: str) -> Tuple[Any, Optional[_Repeats]]:
+    """The answer as `json.loads` reads it, every pair of its objects seen (`_Repeats`); (None,
+    None) when `json.loads` cannot read it -- the repair reads it then, as before. What
+    `json.loads` reads, `json_repair.loads` gives as `json.loads` gives it (it tries `json.loads`
+    first), so only a key given more than once reads otherwise."""
+    repeats = _Repeats()
+    try:
+        return json.loads(text, object_pairs_hook=repeats), repeats
+    except Exception:
+        return None, None
+
+
+def _merge_objects_of_a_list(answer: list, repeats: _Repeats, found) -> Tuple[dict, list]:
+    """An answer sent as a list, its first element an object, as one object: the objects merged
+    by the rule of a key given more than once; an element that is no object is a loss, as before
+    (LIST_EXTRA). Gives the object, and the parts the walk of `_note_repeats` starts from."""
+    objects = []
+    parts = []
+    for place, element in enumerate(answer):
+        if isinstance(element, dict):
+            objects.append((place, element))
+            parts.append((element, None, False))
+        else:
+            if found is not None and not _carries_nothing(element):
+                found.append(DroppedPart(LIST_EXTRA, _copy_sent(element), index=place))
+            parts.append((element, place, True))
+    merged = repeats.merge(objects)
+    return merged, [(merged, None, True), *parts]
+
+
+def _note_repeats(dropped: list, parts: list, repeats: _Repeats) -> None:
+    """A record for every value a key given more than once did not keep, that carries something
+    and is not the same as the one kept; equal ones are told once. The walk starts from `parts`
+    -- (piece, place in the answer's list or None, whether to go inside it): the answer as merged,
+    and for a list the objects merged (their own repeats alone) and the elements that are no
+    object -- and goes through the values not kept as well (a key may be given again inside them
+    too), without recursion. The value is not in what the parse returns: it is taken as it is."""
+    pending = [(piece, "", None, place, inside, True) for piece, place, inside in reversed(parts)]
+    while pending:
+        piece, path, field, place, inside, top = pending.pop()
+        later = []
+        if type(piece) is dict:
+            written = repeats.of.get(id(piece))
+            for key, kept, others in written[1] if written is not None else ():
+                where = f"{path}.{key}" if path else key
+                at_top = key if top else field
+                told: list = []
+                for value, of_object in others:
+                    at = place if of_object is None else of_object
+                    later.append((value, where, at_top, at, True, False))
+                    if _carries_nothing(value) or _same_value(value, kept):
+                        continue
+                    if any(_same_value(value, one) for one in told):
+                        continue
+                    told.append(value)
+                    dropped.append(
+                        DroppedPart(DUPLICATE_KEY, value, field=at_top, index=at, keys=(where,))
+                    )
+            if inside:
+                for key, value in piece.items():
+                    where = f"{path}.{key}" if path else key
+                    later.append((value, where, key if top else field, place, True, False))
+        elif type(piece) is list and inside:
+            for index, value in enumerate(piece):
+                later.append((value, f"{path}[{index}]", field, place, True, False))
+        pending.extend(reversed(later))
 
 
 def parse_value_with_tolerance(
@@ -635,9 +806,12 @@ def _parse_json_with_stability(
         cleaned_content = content
 
     # Layer 2: Parse with json_repair
-    parsed_data = None
+    # piqnyx (PLAN-forma, Ш9): an answer `json.loads` reads is read with every pair (`repeats`);
+    # the repair reads only what `json.loads` cannot.
+    parsed_data, repeats = _read_every_pair(cleaned_content)
     try:
-        parsed_data = json_repair.loads(cleaned_content)
+        if repeats is None:
+            parsed_data = json_repair.loads(cleaned_content)
     except Exception as e:
         tracer.error(f"Layer 2 json_repair failed: {e}")
         # Fallback: try regular json.loads
@@ -648,7 +822,18 @@ def _parse_json_with_stability(
 
     # Layer 3: Structure tolerance
     # Handle case where model returns [{"xxx": ...}] instead of {"xxx": ...}
-    if isinstance(parsed_data, list) and len(parsed_data) > 0:
+    # piqnyx (PLAN-forma, Ш9): read by `json.loads`, its first element an object -- the objects
+    # are merged into one; read by the repair -- the first object, as before.
+    answer_parts = None
+    if (
+        repeats is not None
+        and isinstance(parsed_data, list)
+        and len(parsed_data) > 0
+        and isinstance(parsed_data[0], dict)
+    ):
+        parsed_data, answer_parts = _merge_objects_of_a_list(parsed_data, repeats, found)
+        tracer.info("Merged the objects of a list response")
+    elif isinstance(parsed_data, list) and len(parsed_data) > 0:
         if found is not None:
             for index, extra in enumerate(parsed_data[1:], start=1):
                 if not _carries_nothing(extra):
@@ -669,6 +854,9 @@ def _parse_json_with_stability(
 
     if not isinstance(parsed_data, dict):
         return None, f"Expected dict after parsing, got {parsed_data}"
+
+    if found is not None and repeats is not None and repeats.of:
+        _note_repeats(found, answer_parts or [(parsed_data, None, True)], repeats)
 
     if found is not None:
         _note_foreign_keys(found, parsed_data, model_class, expected_fields)

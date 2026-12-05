@@ -21,6 +21,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence
 
 from openviking.session.memory.piqnyx_unclassified import Unclassified
 from openviking.session.memory.utils.json_parser import (
+    DUPLICATE_KEY,
     FOREIGN_KEY,
     INVALID_FIELD,
     INVALID_ITEM,
@@ -97,6 +98,9 @@ def _what_was_thrown_away(part: DroppedPart) -> str:
     if part.kind == ITEM_FOREIGN_KEY:
         keys = "ключ" if len(part.keys) == 1 else "ключи"
         return f"{keys} вне схемы в элементе {where}: {', '.join(part.keys)}"
+    if part.kind == DUPLICATE_KEY:  # Ш9
+        of_a_list = "" if part.index is None else f" из объекта списка №{part.index + 1}"
+        return f"иное значение повторённого ключа «{', '.join(part.keys)}»{of_a_list}"
     raise ValueError(f"[answer shape] a loss of a kind not known: {part.kind!r}")
 
 

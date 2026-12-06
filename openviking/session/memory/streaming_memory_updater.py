@@ -240,6 +240,18 @@ class MergeFieldsApart:
 
 
 @dataclass(slots=True)
+class MergeTextAside:
+    """piqnyx (третий проверяющий, 06.12): the text of the extraction's patches of an address
+    whose merge patch the loop took out whole while laying none of its text aside (its «find
+    and replace» changed nothing) -- patches of the text alone, to the folder «unclassified»."""
+
+    peer_id: str | None
+    memory_type: str
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
+
+
+@dataclass(slots=True)
 class StreamingMemoryUpdater:
     """Long-lived ordinary-memory updater with count/time window batching."""
 
@@ -544,6 +556,7 @@ class StreamingMemoryUpdater:
         patches_aside: list[MergePatchesAside] = []
         silent_patches: list[MergeSilent] = []
         fields_apart: list[MergeFieldsApart] = []
+        text_aside: list[MergeTextAside] = []
         merged_operations = await self._merge_requests(
             requests,
             given_up=given_up,
@@ -551,6 +564,7 @@ class StreamingMemoryUpdater:
             patches_aside=patches_aside,
             silent_patches=silent_patches,
             fields_apart=fields_apart,
+            text_aside=text_aside,
         )
         first_request = requests[0]
         write_failures: list[dict[str, Any]] = []
@@ -572,6 +586,10 @@ class StreamingMemoryUpdater:
         # extraction's patches disagree on and the merge answer does not give.
         if fields_apart:
             laid_aside += await self._lay_the_fields_apart_aside(fields_apart, requests)
+        # (третий проверяющий, 06.12): and the extraction's text of an address whose merge patch
+        # was taken out whole with none of its text laid aside.
+        if text_aside:
+            laid_aside += await self._lay_the_text_aside(text_aside, requests)
         # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
         if shape_losses:
             laid_aside += await self._lay_the_losses_aside(shape_losses, requests)
@@ -753,6 +771,41 @@ class StreamingMemoryUpdater:
                     else "does not give it"
                 ),
                 list(group.values),
+            )
+        return entries
+
+    async def _lay_the_text_aside(
+        self,
+        text_aside: list[MergeTextAside],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (третий проверяющий, 06.12): the extraction's text that did not reach the file,
+        its merge patch taken out whole, goes to the folder «unclassified» (stage 9's way,
+        `_lay_the_effects_aside`); a group with nothing to lay is told of by a WARNING, not
+        dropped silently."""
+
+        def nothing_to_lay(group: MergeTextAside) -> None:
+            logger.warning(
+                "[streaming_memory_updater] the merge patch of %s was taken out whole, and the "
+                "text of the extraction's patches of it changes nothing to lay aside",
+                [uri for op in group.operations for uri in op.uris or []],
+            )
+
+        entries, uris = await self._lay_the_effects_aside(
+            text_aside,
+            requests,
+            why=lambda group: (
+                "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл "
+                "не лёг"
+            ),
+            details=lambda group: {"answer": "merge patch taken out whole"},
+            nothing_to_lay=nothing_to_lay,
+        )
+        if entries:
+            logger.warning(
+                "[streaming_memory_updater] the merge patch of an address was taken out whole; "
+                "the text of the extraction laid in unclassified: %s",
+                list(dict.fromkeys(uris)),
             )
         return entries
 
@@ -1103,6 +1156,7 @@ class StreamingMemoryUpdater:
         patches_aside: list[MergePatchesAside] | None = None,
         silent_patches: list[MergeSilent] | None = None,
         fields_apart: list[MergeFieldsApart] | None = None,
+        text_aside: list[MergeTextAside] | None = None,
     ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
@@ -1136,6 +1190,7 @@ class StreamingMemoryUpdater:
             patches_aside=patches_aside,
             silent_patches=silent_patches,
             fields_apart=fields_apart,
+            text_aside=text_aside,
         )
 
 
@@ -1266,6 +1321,7 @@ async def merge_memory_operations(
     patches_aside: list[MergePatchesAside] | None = None,
     silent_patches: list[MergeSilent] | None = None,
     fields_apart: list[MergeFieldsApart] | None = None,
+    text_aside: list[MergeTextAside] | None = None,
 ) -> ResolvedOperations:
     """Merge resolved memory operations by memory type/URI using patch context.
 
@@ -1352,6 +1408,10 @@ async def merge_memory_operations(
     # piqnyx (PLAN-forma, кусок 4, три дыры): whether each group's merge came to the model's
     # answer.
     answered_of: dict[tuple[str | None, str], list[bool]] = {key: [] for key in all_group_keys}
+    # (третий проверяющий, 06.12): the patches of each group's answer its loop took out whole.
+    taken_out_of: dict[tuple[str | None, str], list[ResolvedOperation]] = {
+        key: [] for key in all_group_keys
+    }
     merge_results = await asyncio.gather(
         *[
             _merge_asking_again(
@@ -1371,6 +1431,11 @@ async def merge_memory_operations(
                 **(
                     {"answered": answered_of[(peer_id, memory_type)]}
                     if silent_patches is not None
+                    else {}
+                ),
+                **(
+                    {"taken_out": taken_out_of[(peer_id, memory_type)]}
+                    if patches_aside is not None
                     else {}
                 ),
             )
@@ -1415,12 +1480,22 @@ async def merge_memory_operations(
                 )
                 # (второй проверяющий, п. 2; (А1)) a patch of the merge its loop took out whole
                 # loses no field of the extraction: a patch of the fields alone is written.
-                written, apart_of_taken_out = fields_of_taken_out(
+                written, apart_of_taken_out, text_of_taken_out = fields_of_taken_out(
+                    taken_out_of[group_key],
                     set_aside_of[group_key],
                     merged.upsert_operations,
                     ops_list,
                     registry.get(memory_type),
                 )
+                if text_of_taken_out and text_aside is not None:
+                    text_aside.append(
+                        MergeTextAside(
+                            peer_id=peer_id,
+                            memory_type=memory_type,
+                            operations=text_of_taken_out,
+                            delete_files=[],
+                        )
+                    )
                 if written:
                     enforce_merge_group_peer_id(
                         written,
@@ -1591,8 +1666,13 @@ async def merge_one_memory_type_operations(
     trace_console: bool = False,
     set_aside: list[SetAsidePatch | HeldDelete] | None = None,
     answered: list[bool] | None = None,
+    taken_out: list[ResolvedOperation] | None = None,
 ) -> ResolvedOperations:
-    """piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
+    """piqnyx (третий проверяющий, 06.12): with `taken_out`, the patches of the answer the loop
+    took out whole go there -- and an answer whose patches were all taken out so is not one that
+    holds nothing (the model answered «no change»).
+
+    piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
     patch the main time and three more, and what it then takes out of the answer is put in
     `set_aside` (the list is filled anew by each run). Without it -- upstream's one ask.
 
@@ -1778,6 +1858,12 @@ async def merge_one_memory_type_operations(
     )
     merged, _ = await orchestrator.run()
     merged = merged or ResolvedOperations(upsert_operations=[], delete_file_contents=[], errors=[])
+    taken_out_whole = getattr(orchestrator, "patches_taken_out", None)
+    taken_out_whole = list(taken_out_whole) if isinstance(taken_out_whole, list) else []
+    if taken_out is not None:
+        taken_out[:] = taken_out_whole
+    else:
+        taken_out_whole = []
     taken_out = getattr(orchestrator, "patches_set_aside", None)
     taken_out = list(taken_out) if isinstance(taken_out, list) else []
     if set_aside is not None:
@@ -1788,7 +1874,12 @@ async def merge_one_memory_type_operations(
         f"deletes={len(merged.delete_file_contents)} errors={len(merged.errors)}",
         console=trace_console,
     )
-    if not merged.upsert_operations and not merged.delete_file_contents and not taken_out:
+    if (
+        not merged.upsert_operations
+        and not merged.delete_file_contents
+        and not taken_out
+        and not taken_out_whole
+    ):
         # piqnyx (PLAN-forma, кусок 4): an answer whose patches were taken out to be laid aside
         # is not one that holds nothing; nor is one whose delete was held back with them
         # (кусок 4, починка: the delete and the patch of the same file were in the answer).
@@ -1895,15 +1986,21 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     # (кусок 4, три дыры): and whether the last attempt came to the model's answer.
     answered = kwargs.pop("answered", None)
     answered_by_last: list[bool] = []
+    # (третий проверяющий, 06.12): and the patches the last attempt's loop took out whole.
+    taken_out = kwargs.pop("taken_out", None)
+    taken_out_by_last: list[ResolvedOperation] = []
 
     async def one_attempt() -> ResolvedOperations:
-        nonlocal attempt, set_aside_of_last, answered_by_last
+        nonlocal attempt, set_aside_of_last, answered_by_last, taken_out_by_last
         attempt += 1
         set_aside_of_last = []
         answered_by_last = []
+        taken_out_by_last = []
         more = {} if set_aside is None else {"set_aside": set_aside_of_last}
         if answered is not None:
             more["answered"] = answered_by_last
+        if taken_out is not None:
+            more["taken_out"] = taken_out_by_last
         try:
             return await merge_one_memory_type_operations(**kwargs, **more)
         except LossyAnswer as lossy:
@@ -1939,6 +2036,8 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
             set_aside[:] = set_aside_of_last
         if answered is not None:
             answered[:] = answered_by_last
+        if taken_out is not None:
+            taken_out[:] = taken_out_by_last
 
 
 def _the_steps_quick_repeats() -> tuple[int, float, float]:

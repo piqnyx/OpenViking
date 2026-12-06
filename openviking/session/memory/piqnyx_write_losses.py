@@ -323,9 +323,13 @@ def set_patches_aside(
     *,
     schemas: Dict[str, MemoryTypeSchema],
     attempts: int,
+    taken_out_whole: Optional[List[ResolvedOperation]] = None,
 ) -> List[Any]:
     """Take out of `operations` the blocks the write would not lay, and give back those that
     carry something to lose.
+
+    (третий проверяющий, 06.12) `taken_out_whole`, when given, gets the operations taken out
+    whole -- those too whose every block put back what it searched for (no `SetAsidePatch`).
 
     The fields the loop's checks found not landing after the asks to mend them (`patch_errors`):
     the blocks left out (`left_out`) are taken out, the others stay in the patch and are
@@ -443,6 +447,8 @@ def set_patches_aside(
                 kept for kept in operations.upsert_operations if kept is not op
             ]
             taken_out.append(op)
+    if taken_out_whole is not None:
+        taken_out_whole.extend(taken_out)
     set_aside.extend(_hold_the_deletes(operations, taken_out, laid_for))
     return set_aside
 

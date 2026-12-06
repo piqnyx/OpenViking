@@ -221,52 +221,71 @@ def _as_it_read_it(op: Any, name: str, value: Any) -> bool:
 
 
 def fields_of_taken_out(
+    taken_out: List[Any],
     set_aside: List[Any],
     merged_operations: List[Any],
     input_operations: List[Any],
     schema: Any,
 ) -> tuple:
-    """(второй проверяющий, п. 2; Vit's decision (А1), 06.12) The merge's patches its loop took
-    out whole (a «find and replace» that never landed, and nothing else the answer gives changes
-    the file -- `set_patches_aside`) lose the extraction's fields with them. For each address the
-    set-aside holds a patch of (`SetAsidePatch`) and the answer writes no more: one patch of the
-    fields alone -- the set-aside patch of the merge, its «find and replace» fields None (the
-    text is not touched: its blocks go aside as before), its `replace`/`sum` fields as the merge
-    answer gave them, then the extraction's by the same rules as any patch of the merge
-    (`sums_of_the_extraction`, `replaced_of_the_extraction`). Gives back the patches that change
-    the file (the loop's own judge, `_would_change`) and the patches of a dispute to lay aside."""
+    """(второй проверяющий, п. 2; Vit's decision (А1), 06.12; третий проверяющий) The merge's
+    patches its loop took out whole (`set_patches_aside`: nothing left changes the file -- a
+    «find and replace» that never landed, or one whose every block put back what it searched
+    for) lose the extraction's fields with them. For each address of such a patch the answer
+    writes no more: one patch of the fields alone -- the taken-out patch, its «find and replace»
+    fields None (the text is not touched), its `replace`/`sum` fields as the merge answer gave
+    them, then the extraction's by the same rules as any patch of the merge
+    (`sums_of_the_extraction`, `replaced_of_the_extraction`). Where none of the merge's text was
+    laid aside for the address (no `SetAsidePatch`), the extraction's patches of it give their
+    text alone, to lay aside. Gives back the patches that change the file (the loop's own judge,
+    `_would_change`), the patches of a dispute, and the patches of the text."""
     from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
     from openviking.session.memory.piqnyx_write_losses import SetAsidePatch, _would_change
 
+    names = [field.name for field in getattr(schema, "fields", None) or []]
     patched = [
         field.name
         for field in getattr(schema, "fields", None) or []
         if field.merge_op == MergeOp.PATCH
     ]
-    answered = {
-        _same_batch_delete_conflict_key(uri)
-        for op in merged_operations or []
-        for uri in getattr(op, "uris", []) or []
-        if uri
+
+    def keys_of(op: Any) -> List[str]:
+        return [
+            _same_batch_delete_conflict_key(uri) for uri in getattr(op, "uris", []) or [] if uri
+        ]
+
+    answered = {key for op in merged_operations or [] for key in keys_of(op)}
+    text_laid = {
+        key
+        for item in set_aside or []
+        if isinstance(item, SetAsidePatch)
+        for key in keys_of(item.operation)
+        + ([_same_batch_delete_conflict_key(item.uri)] if item.uri else [])
     }
     made: List[Any] = []
+    texts: List[Any] = []
     seen: Set[str] = set()
-    for item in set_aside or []:
-        if not isinstance(item, SetAsidePatch):
-            continue
-        keys = [
-            _same_batch_delete_conflict_key(uri)
-            for uri in getattr(item.operation, "uris", []) or []
-            if uri
-        ]
+    for op in taken_out or []:
+        keys = keys_of(op)
         if not keys or any(key in answered or key in seen for key in keys):
             continue
         seen.update(keys)
-        fields = dict(item.operation.memory_fields or {})
+        fields = dict(op.memory_fields or {})
         fields.update(dict.fromkeys(patched))
-        made.append(item.operation.model_copy(update={"memory_fields": fields}))
+        made.append(op.model_copy(update={"memory_fields": fields}))
+        if any(key in text_laid for key in keys):
+            continue
+        for extraction in input_operations or []:
+            if not any(key in keys for key in keys_of(extraction)):
+                continue
+            own = extraction.memory_fields or {}
+            if all(own.get(name) in (None, "") for name in patched):
+                continue
+            text = {key: value for key, value in own.items() if key not in names}
+            text.update(dict.fromkeys(names))
+            text.update({name: own.get(name) for name in patched})
+            texts.append(extraction.model_copy(update={"memory_fields": text}))
     if not made:
-        return [], []
+        return [], [], []
     sums_of_the_extraction(input_operations, made, schema)
     apart = replaced_of_the_extraction(input_operations, made, schema)
-    return [op for op in made if _would_change(op, schema)], apart
+    return [op for op in made if _would_change(op, schema)], apart, texts

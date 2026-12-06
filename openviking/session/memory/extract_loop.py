@@ -148,6 +148,8 @@ class ExtractLoop:
         self.page_fields_from_the_model = page_fields_from_the_model
         # piqnyx (PLAN-forma, кусок 4): the patches the last run took out of its operations.
         self.patches_set_aside: List[SetAsidePatch] = []
+        # piqnyx (третий проверяющий, 06.12): the operations the last run took out whole.
+        self.patches_taken_out: List[ResolvedOperation] = []
         # Use provided isolation_handler or create one in run()
         self._isolation_handler = isolation_handler
         # Track format error retry (max 1 retry)
@@ -196,6 +198,7 @@ class ExtractLoop:
         self.dropped_of_final_answer = []
         self._dropped_of_last_answer = []
         self.patches_set_aside = []
+        self.patches_taken_out = []
 
         # 从 provider 获取 schemas（内部自动加载 registry）
         schemas = self.context_provider.get_memory_schemas(self.ctx)
@@ -406,6 +409,7 @@ The final output of the model must strictly follow the JSON Schema format shown 
                         patch_errors,
                         schemas=self._schemas_by_type(),
                         attempts=patch_repair_count + 1,
+                        taken_out_whole=self.patches_taken_out,
                     )
                 # piqnyx (PLAN-forma, Ш2): the run ends with this answer's operations.
                 self.dropped_of_final_answer = list(self._dropped_of_last_answer)

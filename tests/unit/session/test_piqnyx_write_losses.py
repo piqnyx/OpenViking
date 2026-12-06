@@ -2062,7 +2062,14 @@ async def test_a_merge_delete_of_a_file_whose_patch_changes_nothing_is_held_back
     assert stand.storage.files[ANNA] == before
     assert body(stand.storage, BOB) == "# bob\nbob."
     assert diff(stand.storage, archive(2))["deletes"] == []
-    assert everything_laid(stand.storage) == []
+    # (Changed 06.12 by the third reviewer: the extraction's text of anna -- «anna likes tea.»
+    # -- went nowhere, the merge's patch giving its text back and taken out whole. It lies in
+    # «unclassified» now; the delete is held back as before.)
+    [(uri, file)] = laid_in(stand.storage).items()
+    assert "anna likes tea." in file.content
+    assert file.extra_fields["unclassified"]["why"] == (
+        "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл не лёг"
+    )
     assert [line for line in merge_journal if line[1].startswith(f"{MERGE_LINE}:")] == []
     assert (await stand.task("t2")).status == TaskStatus.COMPLETED
 

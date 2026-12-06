@@ -911,6 +911,7 @@ def test_the_text_the_merge_does_not_bring_on_functions():
     """(волна 2) Field by field: the extraction's text not brought by the merge, once."""
     from openviking.session.memory.dataclass import MemoryFile, ResolvedOperations
     from openviking.session.memory.piqnyx_page_fields import (
+        DELETED,
         NOT_GIVEN,
         TAKEN_OUT_WHOLE,
         texts_not_brought,
@@ -961,8 +962,13 @@ def test_the_text_the_merge_does_not_bring_on_functions():
     assert texts_not_brought([extraction], answer_of(), [laid], [taken_whole(RUN)], schema) == []
     # An address the answer does not name: the way «no address» lays the patch whole.
     assert texts_not_brought([extraction], answer_of(), [], [], schema) == []
-    # An address the answer deletes and does not write: as before.
-    assert texts_not_brought([extraction], answer_of(deleted=[RUN]), [], [], schema) == []
+    # An address the answer deletes and does not write (Vit 06.12, «согласен»: a copy rather
+    # than a loss): the text, its case the delete.
+    assert brought(texts_not_brought([extraction], answer_of(deleted=[RUN]), [], [], schema)) == [
+        ([RUN], "Утром.", None, DELETED, ["content"])
+    ]
+    # Deleted and written by the answer (upstream's write keeps the file): as any written one.
+    assert texts_not_brought([extraction], answer_of(given, deleted=[RUN]), [], [], schema) == []
     # A patch passed on unmerged writes its own text.
     assert texts_not_brought([extraction], answer_of(extraction), [], [], schema) == []
     # Blocks that put back what they search for, or no text: nothing to bring.
@@ -1571,3 +1577,36 @@ async def test_a_patch_with_nothing_to_lay_aside_is_told_of(stands, monkeypatch,
     assert stand.door.of(MERGE)
     assert writes == []
     assert [line for line in told if "nothing to lay aside" in line] == lines, told
+
+
+# Вит 06.12, «согласен» (развилка волны 2): the merge answer deletes the address and writes
+# nothing there -- the extraction's text of it lies aside, marked so.
+
+
+@pytest.mark.asyncio
+async def test_the_text_of_an_address_the_merge_deletes_lies_aside(stands, monkeypatch):
+    import json
+
+    def merge(request):
+        page = page_of(request, RUN)
+        return json.dumps(
+            {"habits": [], "delete_ids": [{"delete_page_id": page, "replacement_page_id": None}]}
+        )
+
+    stand = stands(Door(extraction=by_page("habits", RUN), merge=merge))
+    writes = writes_aside(stand, monkeypatch)
+    told = every_warning(monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert RUN not in stand.storage.files
+    [(why, words)] = writes
+    assert why == "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг"
+    assert "Утром." in words
+    [line] = [line for line in told if "brought no text" in line]
+    assert line.startswith(
+        f"[streaming_memory_updater] the merge brought no text of the extraction's patch of {RUN} "
+        "to the file (field(s) ['content']; the merge answer deletes the address); laid in "
+        "unclassified: "
+    )

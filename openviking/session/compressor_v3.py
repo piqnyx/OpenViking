@@ -49,6 +49,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
     NoPlace,
     unclassified_of_loss,
 )
+from openviking.session.memory.piqnyx_patch_ranges import FIELDS_HIDDEN_FROM_THE_MODEL
 from openviking.session.memory.piqnyx_unclassified import memory_root_of
 from openviking.session.memory.piqnyx_write_losses import (
     HeldDelete,
@@ -202,6 +203,8 @@ class SessionCompressorV3:
         )
         # piqnyx (PLAN-instrumenty): the words about tools follow the tools really given.
         context_provider.tools_told_as_given = True
+        # piqnyx (PLAN-forma, «Дата шапки дневника», доделка): a file's `ranges` are not shown.
+        context_provider.fields_hidden_from_the_model = FIELDS_HIDDEN_FROM_THE_MODEL
         return ExtractLoop(
             vlm=vlm,
             viking_fs=viking_fs,

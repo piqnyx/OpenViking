@@ -29,7 +29,7 @@ import asyncio
 import re
 
 import pytest
-from piqnyx_memory_stand import MERGE, Door, archive
+from piqnyx_memory_stand import EXTRACTION, MERGE, Door, archive
 from test_piqnyx_template_head import (
     DIARY_YAML,
     HEAD,
@@ -346,10 +346,9 @@ def test_the_merge_takes_the_numbers_of_the_extraction_patches_of_its_address():
 def test_the_numbers_kept_are_moved_in_a_batch_too():
     from types import SimpleNamespace
 
-    from openviking.session.memory.piqnyx_patch_ranges import own_ranges
-
     from openviking.session.memory.dataclass import ResolvedOperations
     from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
+    from openviking.session.memory.piqnyx_patch_ranges import own_ranges
 
     def request(op):
         ops = ResolvedOperations(upsert_operations=[op], delete_file_contents=[], errors=[])
@@ -363,9 +362,8 @@ def test_the_numbers_kept_are_moved_in_a_batch_too():
 
 
 def test_the_context_for_drawing_reads_the_patch_numbers_for_the_file_ones_alone():
-    from openviking.session.memory.piqnyx_patch_ranges import context_for_drawing
-
     from openviking.session.memory.memory_updater import ExtractContext
+    from openviking.session.memory.piqnyx_patch_ranges import context_for_drawing
 
     context = ExtractContext(later_extraction())
     drawing = context_for_drawing(context, stored="0-1", own="2-3")
@@ -380,3 +378,74 @@ def test_the_context_for_drawing_reads_the_patch_numbers_for_the_file_ones_alone
     for in_file, own in (("0-1", None), ("0-1", "0-1"), (None, "2-3"), ("", "2-3"), ("0-1", "x-y")):
         assert context_for_drawing(context, stored=in_file, own=own) is context
     assert context_for_drawing(None, stored="0-1", own="2-3") is None
+
+
+# В2, доделка по проверяющему: the model is not shown the numbers a file keeps.
+
+
+def shown_files(request, uri):
+    """The read results of `uri` the request shows the model."""
+    return [
+        str(message.get("content") or "")
+        for message in request.messages
+        if f'"uri": "{uri}"' in str(message.get("content") or "")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_model_is_not_shown_the_numbers_the_file_keeps(stands):
+    """Shown the file's `ranges`, a model answering by its page could give them back -- the
+    places of another extraction's messages, by which the head would be drawn from the messages
+    under way. The extraction and the merge read the file without them (our loops)."""
+    extraction = by_page_once_read("diary", D04, PATCH)
+    stand = stands(
+        Door(
+            extraction=extraction,
+            merge=lambda r: answer(
+                diary=[{"page_id": page_of(r, D04), "content": PATCH, "ranges": "0-1"}]
+            ),
+        )
+    )
+    stand.storage.files[D04] = file_of(D04, "diary")
+    await stand.run(2, later_extraction(), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+    shown = [text for request in stand.door.requests for text in shown_files(request, D04)]
+    assert shown and {request.kind for request in stand.door.requests} == {EXTRACTION, MERGE}
+    assert all('"ranges"' not in text for text in shown)
+    # The file keeps them, the head is the file's day.
+    assert kept_ranges(stand.storage, D04) == "0-1"
+    assert body(stand.storage, D04) == f"{HEAD}\n\nУтро.\n\nВечер."
+
+
+@pytest.mark.asyncio
+async def test_upstreams_read_shows_the_numbers_as_before():
+    """The read tool with a context that hides nothing (upstream's way) shows every field."""
+    from types import SimpleNamespace
+
+    from openviking.server.identity import ToolContext
+    from openviking.session.memory.tools import get_tool
+
+    class Files:
+        async def read_file(self, uri, ctx=None, **_kwargs):
+            return file_of(D04, "diary")
+
+    context = ToolContext(viking_fs=Files(), request_ctx=SimpleNamespace(), read_file_contents={})
+    shown = await get_tool("read").execute(context, uri=D04)
+
+    assert shown["ranges"] == "0-1"
+
+
+def test_upstreams_context_provider_hides_nothing(stands):
+    """A context provider no one gives the setting (upstream's loops) makes a tool context that
+    hides nothing."""
+    from openviking.session.memory.session_extract_context_provider import (
+        SessionExtractContextProvider,
+    )
+
+    stands(Door())  # the stand's config
+    provider = SessionExtractContextProvider(messages=[], ctx=None, viking_fs=object())
+    assert not getattr(provider.create_tool_context(), "fields_hidden_from_the_model", ())
+    provider.fields_hidden_from_the_model = ("ranges",)
+    assert provider.create_tool_context().fields_hidden_from_the_model == ("ranges",)

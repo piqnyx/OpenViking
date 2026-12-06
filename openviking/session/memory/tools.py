@@ -204,6 +204,10 @@ class MemoryReadTool(MemoryTool):
             llm_result.pop("backlinks", None)
             for hidden_field in _LLM_HIDDEN_MEMORY_FIELDS:
                 llm_result.pop(hidden_field, None)
+            # piqnyx (PLAN-forma, «Дата шапки дневника», доделка): and the fields the caller's
+            # loop hides (none on upstream's paths).
+            for hidden_field in getattr(ctx, "fields_hidden_from_the_model", ()) or ():
+                llm_result.pop(hidden_field, None)
             # Annotate with page_id for link extraction
             if ctx and ctx.page_id_map:
                 page_id = ctx.page_id_map.get_page_id(uri)

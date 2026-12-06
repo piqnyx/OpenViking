@@ -434,6 +434,11 @@ Relative times (e.g., 'last week', 'next month') are based on Session Time, not 
             read_file_contents=self._read_file_contents,
             page_id_map=extract_context.page_id_map,
         )
+        # piqnyx (PLAN-forma, «Дата шапки дневника», доделка): the fields of a file the model is
+        # not shown, when the loop's maker gives them (our loops); none by default.
+        hidden = tuple(getattr(self, "fields_hidden_from_the_model", ()) or ())
+        if hidden:
+            tool_ctx.fields_hidden_from_the_model = hidden
         return tool_ctx
 
     @staticmethod

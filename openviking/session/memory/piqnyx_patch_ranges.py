@@ -29,6 +29,10 @@ import copy
 from typing import Any, Dict, List
 
 _OWN = "_piqnyx_own_ranges"
+# The fields of a file the model of our loops is not shown when it reads the file (по
+# проверяющему, 06.12): shown a file's `ranges`, a model answering by its page could give them
+# back as its own -- the places of another extraction's messages.
+FIELDS_HIDDEN_FROM_THE_MODEL = ("ranges",)
 _NOT_KEPT = object()
 
 

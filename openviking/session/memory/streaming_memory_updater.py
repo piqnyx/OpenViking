@@ -58,6 +58,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
 from openviking.session.memory.piqnyx_page_fields import (
+    DELETED,
     TAKEN_OUT_WHOLE,
     fields_of_taken_out,
     replaced_of_the_extraction,
@@ -249,8 +250,8 @@ class MergeTextAside:
     """piqnyx (третий проверяющий, 06.12; волна 2): the text of an extraction's patch the merge
     did not bring to the file, field by field (`texts_not_brought`) -- one patch of the text
     alone, to the folder «unclassified». `case`: its address's merge patch was taken out whole
-    (`TAKEN_OUT_WHOLE`), or the merge answer does not give the fields or gives them back as they
-    were; `fields` -- the fields not brought."""
+    (`TAKEN_OUT_WHOLE`), the merge answer deletes the address (`DELETED`, Vit 06.12), or it does
+    not give the fields or gives them back as they were; `fields` -- the fields not brought."""
 
     peer_id: str | None
     memory_type: str
@@ -799,6 +800,8 @@ class StreamingMemoryUpdater:
         def case_words(group: MergeTextAside) -> str:
             if group.case == TAKEN_OUT_WHOLE:
                 return "its merge patch was taken out whole"
+            if group.case == DELETED:
+                return "the merge answer deletes the address"
             return "the merge answer does not give the field(s) or gives them back as they were"
 
         def nothing_to_lay(group: MergeTextAside) -> None:
@@ -826,6 +829,8 @@ class StreamingMemoryUpdater:
                     "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания "
                     "в файл не лёг"
                 )
+            if group.case == DELETED:
+                return "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг"
             fields = ", ".join(group.fields)
             if len(group.fields) == 1:
                 return (
@@ -842,11 +847,10 @@ class StreamingMemoryUpdater:
             requests,
             why=why,
             details=lambda group: {
-                "answer": (
-                    "merge patch taken out whole"
-                    if group.case == TAKEN_OUT_WHOLE
-                    else "fields not given or given back"
-                ),
+                "answer": {
+                    TAKEN_OUT_WHOLE: "merge patch taken out whole",
+                    DELETED: "address deleted",
+                }.get(group.case, "fields not given or given back"),
                 "fields": list(group.fields),
             },
             nothing_to_lay=nothing_to_lay,

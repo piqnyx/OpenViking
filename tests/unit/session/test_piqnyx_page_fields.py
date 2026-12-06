@@ -969,6 +969,11 @@ def test_the_text_the_merge_does_not_bring_on_functions():
     ]
     # Deleted and written by the answer (upstream's write keeps the file): as any written one.
     assert texts_not_brought([extraction], answer_of(given, deleted=[RUN]), [], [], schema) == []
+    assert [
+        case for _, case, _ in texts_not_brought(
+            [extraction], answer_of(silent, deleted=[RUN]), [], [], schema
+        )
+    ] == [NOT_GIVEN]
     # A patch passed on unmerged writes its own text.
     assert texts_not_brought([extraction], answer_of(extraction), [], [], schema) == []
     # Blocks that put back what they search for, or no text: nothing to bring.
@@ -1604,6 +1609,8 @@ async def test_the_text_of_an_address_the_merge_deletes_lies_aside(stands, monke
     [(why, words)] = writes
     assert why == "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг"
     assert "Утром." in words
+    [file] = laid_aside(stand.storage).values()
+    assert file.extra_fields["unclassified"]["details"]["answer"] == "address deleted"
     [line] = [line for line in told if "brought no text" in line]
     assert line.startswith(
         f"[streaming_memory_updater] the merge brought no text of the extraction's patch of {RUN} "

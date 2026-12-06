@@ -303,6 +303,8 @@ def fields_of_taken_out(
 # The cases of a text the merge did not bring (`texts_not_brought`).
 TAKEN_OUT_WHOLE = "taken out whole"
 NOT_GIVEN = "not given"
+# (Вит 06.12, «согласен») the answer deletes the address and writes nothing there.
+DELETED = "deleted"
 
 
 def _a_change_of_text(value: Any) -> bool:
@@ -337,10 +339,10 @@ def texts_not_brought(
 
     Only the addresses the answer names (writes, deletes, took out whole, laid aside --
     `_patches_the_answer_is_silent_of` judges the same): a patch of an address the answer does
-    not name lies aside whole by that way. An address the answer deletes (and does not write)
-    -- as before, its text is not laid. A patch the group passed on unmerged writes its own
-    text. Gives back (the patch of the text, the case -- `TAKEN_OUT_WHOLE` or `NOT_GIVEN`, the
-    fields)."""
+    not name lies aside whole by that way. An address the answer deletes and does not write
+    (Vit 06.12, «согласен»: a copy rather than a loss) -- its text too, the case `DELETED`. A
+    patch the group passed on unmerged writes its own text. Gives back (the patch of the text,
+    the case -- `TAKEN_OUT_WHOLE`, `DELETED` or `NOT_GIVEN`, the fields)."""
     from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
     from openviking.session.memory.piqnyx_write_losses import HeldDelete, SetAsidePatch, _dumped
 
@@ -386,8 +388,6 @@ def texts_not_brought(
         keys = keys_of(getattr(op, "uris", None))
         if not keys or not any(key in named for key in keys):
             continue
-        if any(key in deleted for key in keys) and not any(key in written for key in keys):
-            continue
         own = op.memory_fields or {}
         not_brought = [
             name
@@ -414,6 +414,11 @@ def texts_not_brought(
         text = {key: value for key, value in own.items() if key not in names}
         text.update(dict.fromkeys(names))
         text.update({name: own.get(name) for name in not_brought})
-        case = TAKEN_OUT_WHOLE if any(key in taken for key in keys) else NOT_GIVEN
+        if any(key in taken for key in keys):
+            case = TAKEN_OUT_WHOLE
+        elif any(key in deleted for key in keys) and not any(key in written for key in keys):
+            case = DELETED
+        else:
+            case = NOT_GIVEN
         made.append((op.model_copy(update={"memory_fields": text}), case, not_brought))
     return made

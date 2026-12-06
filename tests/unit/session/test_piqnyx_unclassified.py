@@ -573,14 +573,27 @@ async def test_a_merge_answer_with_deletes_alone_is_not_an_empty_one(monkeypatch
     assert (await stand.task("t2")).status == TaskStatus.COMPLETED
     # piqnyx (PLAN-forma, кусок 4, три дыры; Vit, 06.12, «да, делаем Б»): the answer said nothing
     # of anna's edit, which changes the memory -- it lies aside, marked so, not asked again.
-    [(uri, file)] = laid_aside(stand.storage).items()
-    mark = file.extra_fields["unclassified"]
-    assert (mark["why"], mark["intended"]["uri"], mark["intended"]["action"]) == (
-        "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл",
-        entity("anna"),
-        "edit",
+    # (Changed 06.12 by Vit's decision, «согласен»: the merge deleted boris and wrote nothing
+    # there -- the extraction's text of boris lies aside too, a copy rather than a loss.)
+    laid = sorted(
+        laid_aside(stand.storage).values(),
+        key=lambda file: file.extra_fields["unclassified"]["intended"]["uri"],
     )
-    assert "anna moved to Berlin." in file.content
+    marks = [file.extra_fields["unclassified"] for file in laid]
+    assert [(mark["why"], mark["intended"]["uri"], mark["intended"]["action"]) for mark in marks] == [
+        (
+            "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл",
+            entity("anna"),
+            "edit",
+        ),
+        (
+            "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг",
+            entity("boris"),
+            "write",
+        ),
+    ]
+    assert "anna moved to Berlin." in laid[0].content
+    assert "boris moved to Paris." in laid[1].content
 
 
 @pytest.mark.asyncio

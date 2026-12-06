@@ -1,0 +1,330 @@
+# piqnyx: a patch by a file's page keeps the values the model gives for the fields a template
+# replaces or adds up (PLAN-forma, «Поля правки по странице»).
+# SPDX-License-Identifier: AGPL-3.0
+"""A patch the model addresses by a file's page (the merge's always are) got every field but
+the «find and replace» ones copied from the file (`extract_loop.py`, upstream): a `replace`
+field kept the file's value, the model's was thrown away; a `sum` field got the file's value
+added to itself. Vit's decision of 06.12 (А): with the loop's setting `page_fields_from_the_model`
+(our loops; upstream's way without it) only the `immutable` fields and the fields the address
+is made of are taken from the file -- the merge counts the address from the fields again;
+`replace` and `sum` are the model's. Through the merge the count is the sum of the additions of
+the extraction's patches of the same address -- the merge model sees the total, not the
+addition; an address no extraction patch had -- the merge model's number.
+
+Everything runs on the stand: the real session, compressor, extraction and merge loops,
+batcher and write; the storage and the door are the stand's; the kinds come from a folder of
+own templates, as on the server.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from piqnyx_memory_stand import MERGE, Door
+from test_piqnyx_template_head import ROOT, TemplateStand, answer, blocks, page_of, said, stored
+
+# `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
+from openviking import AsyncOpenViking  # noqa: F401
+from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
+from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
+
+HABITS_YAML = """memory_type: habits
+description: Habits.
+directory: "viking://user/{{ user_space }}/memories/habits"
+filename_template: "{{ name }}.md"
+fields:
+  - name: name
+    type: string
+    description: Name.
+    merge_op: immutable
+  - name: status
+    type: string
+    description: Status.
+    merge_op: replace
+  - name: count
+    type: int64
+    description: Count.
+    merge_op: sum
+  - name: content
+    type: string
+    description: Text.
+    merge_op: patch
+"""
+# The same kind, one that only adds (no merge).
+HABITS_ADD_YAML = (
+    HABITS_YAML.replace("memory_type: habits", "memory_type: habits_add")
+    .replace("/memories/habits", "/memories/habits_add")
+    .replace("fields:", 'operation_mode: "add_only"\nfields:')
+)
+# A field the template replaces, in the address.
+TASKS_YAML = (
+    HABITS_YAML.replace("memory_type: habits", "memory_type: tasks")
+    .replace("/memories/habits", "/memories/tasks")
+    .replace(
+        'filename_template: "{{ name }}.md"', 'filename_template: "{{ status }}/{{ name }}.md"'
+    )
+)
+RUN = f"{ROOT}/habits/run.md"
+RUN_ADD = f"{ROOT}/habits_add/run.md"
+TASK = f"{ROOT}/tasks/weekly/run.md"
+PATCH = blocks("Бег.", "Бег.\nУтром.")
+
+
+class FieldsStand(TemplateStand):
+    POLICY = {
+        "memory_types": ["habits", "habits_add", "tasks"],
+        "working_memory": {"enabled": False},
+    }
+
+    def __init__(self, monkeypatch, tmp_path, *, door):
+        super().__init__(monkeypatch, tmp_path, door=door)
+        folder = tmp_path / "templates"
+        (folder / "habits.yaml").write_text(HABITS_YAML, encoding="utf-8")
+        (folder / "habits_add.yaml").write_text(HABITS_ADD_YAML, encoding="utf-8")
+        (folder / "tasks.yaml").write_text(TASKS_YAML, encoding="utf-8")
+        OpenVikingConfigSingleton.reset_instance()
+
+
+@pytest.fixture
+def stands(monkeypatch, tmp_path):
+    def make(door):
+        return FieldsStand(monkeypatch, tmp_path, door=door)
+
+    yield make
+    OpenVikingConfigSingleton.reset_instance()
+
+
+def habit(uri, **fields):
+    return stored(uri, "Бег.", name="run", status="weekly", count=3, **fields)
+
+
+def by_page(kind, uri, **fields):
+    """The extraction's answer: by the file's page once the request shows the file (by its
+    fields before)."""
+
+    def answer_of(request):
+        try:
+            page = page_of(request, uri)
+            answer_of.by_page = True
+        except AssertionError:
+            page = 100
+        return answer(**{kind: [{"page_id": page, "name": "run", "content": PATCH, **fields}]})
+
+    answer_of.by_page = False
+    return answer_of
+
+
+_SHOWN_COUNT = re.compile(r"\n  count:\n    @@ [^\n]*\n    -[^\n]*\n    \+([^\n]*)")
+
+
+def merge_as_shown(kind, uri, **fields):
+    """The merge's answer by the file's page: the count it is shown -- the total after the
+    patch -- and the fields given."""
+
+    def answer_of(request):
+        shown = _SHOWN_COUNT.search(request.text)
+        count = int(shown.group(1)) if shown else None
+        return answer(
+            **{
+                kind: [
+                    {
+                        "page_id": page_of(request, uri),
+                        "name": "run",
+                        "content": PATCH,
+                        "count": count,
+                        **fields,
+                    }
+                ]
+            }
+        )
+
+    return answer_of
+
+
+def fields_of(storage, uri):
+    return MemoryFileUtils.read(storage.files[uri]).extra_fields
+
+
+def text_of(storage, uri):
+    return MemoryFileUtils.read(storage.files[uri]).content
+
+
+@pytest.mark.asyncio
+async def test_through_the_merge_the_model_value_lands_and_the_count_is_added(stands):
+    extraction = by_page("habits", RUN, status="daily", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_as_shown("habits", RUN, status="daily")))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+    [merge] = stand.door.of(MERGE)
+    # The merge is shown the change the extraction brings: the status and the count 3 -> 5.
+    shown = merge.text.split("# Memory File Patches", 1)[1]
+    assert "-weekly" in shown and "+daily" in shown
+    assert _SHOWN_COUNT.search(merge.text).group(1) == "5"
+    fields = fields_of(stand.storage, RUN)
+    assert (fields["status"], fields["count"]) == ("daily", 5)
+    assert text_of(stand.storage, RUN) == "Бег.\nУтром."
+
+
+@pytest.mark.asyncio
+async def test_with_no_merge_the_model_value_lands_and_the_count_is_added(stands):
+    extraction = by_page("habits_add", RUN_ADD, status="daily", count=2)
+    stand = stands(Door(extraction=extraction))
+    stand.storage.files[RUN_ADD] = habit(RUN_ADD, memory_type="habits_add")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page and not stand.door.of(MERGE)
+    fields = fields_of(stand.storage, RUN_ADD)
+    assert (fields["status"], fields["count"]) == ("daily", 5)
+
+
+@pytest.mark.asyncio
+async def test_an_immutable_field_stays_as_the_file_has_it(stands):
+    extraction = by_page("habits_add", RUN_ADD, status="daily", count=2)
+
+    def renamed(request):
+        """By the page the model names the file otherwise; by the fields -- as it is named."""
+        body = extraction(request)
+        return body.replace('"name": "run"', '"name": "walk"') if extraction.by_page else body
+
+    stand = stands(Door(extraction=renamed))
+    stand.storage.files[RUN_ADD] = habit(RUN_ADD, memory_type="habits_add")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+    assert fields_of(stand.storage, RUN_ADD)["name"] == "run"
+    assert [uri for uri in stand.storage.memories() if "/habits_add/" in uri] == [RUN_ADD]
+
+
+@pytest.mark.asyncio
+async def test_a_field_of_the_address_stays_as_the_file_has_it_and_so_does_the_address(stands):
+    extraction = by_page("tasks", TASK, status="done", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_as_shown("tasks", TASK, status="done")))
+    stand.storage.files[TASK] = habit(TASK, memory_type="tasks")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page and stand.door.of(MERGE)
+    assert [uri for uri in stand.storage.memories() if "/tasks/" in uri] == [TASK]
+    fields = fields_of(stand.storage, TASK)
+    assert (fields["status"], fields["count"]) == ("weekly", 5)
+
+
+@pytest.mark.asyncio
+async def test_fields_the_model_did_not_give_keep_the_file_values(stands):
+    extraction = by_page("habits", RUN, status=None, count=None)
+    stand = stands(Door(extraction=extraction, merge=merge_as_shown("habits", RUN, status=None)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+    fields = fields_of(stand.storage, RUN)
+    assert (fields["status"], fields["count"]) == ("weekly", 3)
+    assert text_of(stand.storage, RUN) == "Бег.\nУтром."
+
+
+# On functions.
+
+
+def schema_of(kind_yaml):
+    import yaml
+
+    from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
+
+    return MemoryTypeRegistry(load_schemas=False)._parse_memory_type(yaml.safe_load(kind_yaml))
+
+
+def test_the_fields_taken_from_the_file_are_the_immutable_ones_and_those_of_the_address():
+    from openviking.session.memory.piqnyx_page_fields import fields_kept_from_the_file
+
+    assert fields_kept_from_the_file(schema_of(HABITS_YAML)) == {"name"}
+    assert fields_kept_from_the_file(schema_of(TASKS_YAML)) == {"name", "status"}
+    diary = schema_of(
+        HABITS_YAML.replace('"{{ name }}.md"', '"{{ extract_context.get_year(count) }}/x.md"')
+    )
+    assert fields_kept_from_the_file(diary) == {"name", "count"}
+
+
+def op_at(uri, count, page_id=None):
+    from openviking.session.memory.dataclass import ResolvedOperation
+
+    return ResolvedOperation(
+        memory_fields={"name": "run", "count": count}, memory_type="habits", uris=[uri]
+    )
+
+
+def test_the_count_of_a_merge_is_the_sum_of_the_extraction_additions_of_its_address():
+    from openviking.session.memory.piqnyx_page_fields import sums_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    other = f"{ROOT}/habits/walk.md"
+    inputs = [op_at(RUN, 2), op_at(RUN, "3"), op_at(RUN, None), op_at(other, 1.5), op_at(other, 1)]
+    run, walk, nowhere = op_at(RUN, 99), op_at(other, 99), op_at(f"{ROOT}/habits/x.md", 7)
+    sums_of_the_extraction(inputs, [run, walk, nowhere], schema)
+
+    assert run.memory_fields["count"] == 5
+    assert walk.memory_fields["count"] == 2.5
+    # An address no extraction patch had: the merge model's number.
+    assert nowhere.memory_fields["count"] == 7
+    # The extraction's patches of the address gave no addition: none.
+    empty = op_at(RUN, 4)
+    sums_of_the_extraction([op_at(RUN, None)], [empty], schema)
+    assert empty.memory_fields["count"] is None
+
+
+def test_upstreams_loop_takes_every_field_but_the_patched_from_the_file_as_before():
+    """Without the setting (upstream's way, our loops give it): the file's values over the
+    model's for every field not `patch`."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from openviking.session.memory.extract_loop import ExtractLoop
+    from openviking.session.memory.memory_updater import ExtractContext
+
+    class Answer(BaseModel):
+        """An answer as the loop's model of operations gives it (the loop writes it down)."""
+
+        habits: list
+        delete_ids: list
+
+    schema = schema_of(HABITS_YAML)
+    old = MemoryFileUtils.read(habit(RUN, memory_type="habits"), uri=RUN)
+
+    def resolved(**setting):
+        provider = SimpleNamespace(
+            read_file_contents={RUN: old}, get_memory_schemas=lambda ctx: [schema]
+        )
+        loop = ExtractLoop(
+            vlm=SimpleNamespace(model="m"), viking_fs=object(), context_provider=provider, **setting
+        )
+        loop._isolation_handler = SimpleNamespace(
+            get_read_scope=lambda: None, fill_identity_fields=lambda item, **_: None
+        )
+        loop._extract_context = ExtractContext([])
+        page = loop._extract_context.page_id_map.get_page_id(RUN)
+        answer_ = Answer(
+            habits=[
+                {
+                    "page_id": page,
+                    "name": "walk",
+                    "status": "daily",
+                    "count": 2,
+                    "content": PATCH,
+                }
+            ],
+            delete_ids=[],
+        )
+        operations, _ = asyncio.run(loop.resolve_operations(answer_))
+        fields = operations.upsert_operations[0].memory_fields
+        return fields["name"], fields["status"], fields["count"]
+
+    assert resolved() == ("run", "weekly", 3)
+    assert resolved(page_fields_from_the_model=True) == ("run", "daily", 2)

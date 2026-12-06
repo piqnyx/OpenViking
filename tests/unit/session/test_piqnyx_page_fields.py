@@ -361,3 +361,52 @@ def test_two_merge_patches_of_one_address_add_the_extraction_additions_once():
     sums_of_the_extraction([op_at(RUN, 2), op_at(RUN, 3)], [one, two], schema)
 
     assert (one.memory_fields["count"], two.memory_fields["count"]) == (5, None)
+
+
+# Доделка по проверяющему (06.12): a `replace` field the merge answer does not give.
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_merge_answer_does_not_give_comes_from_the_extraction(stands):
+    """The extraction's patch by the file's page changes the status; the merge answer gives no
+    status (None): the value of the extraction's patches of the address lands, as a count does."""
+    extraction = by_page("habits", RUN, status="daily", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_as_shown("habits", RUN, status=None)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page and stand.door.of(MERGE)
+    fields = fields_of(stand.storage, RUN)
+    assert (fields["status"], fields["count"]) == ("daily", 5)
+
+
+def status_at(uri, status):
+    from openviking.session.memory.dataclass import ResolvedOperation
+
+    return ResolvedOperation(
+        memory_fields={"name": "run", "status": status}, memory_type="habits", uris=[uri]
+    )
+
+
+def test_a_value_the_merge_does_not_give_is_the_one_the_extraction_patches_agree_on():
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    other = f"{ROOT}/habits/walk.md"
+    inputs = [status_at(RUN, "daily"), status_at(RUN, None), status_at(RUN, "daily")]
+    inputs += [status_at(other, "daily"), status_at(other, "weekly")]
+    run, walk, given = status_at(RUN, None), status_at(other, None), status_at(RUN, "monthly")
+    nowhere = status_at(f"{ROOT}/habits/x.md", None)
+    replaced_of_the_extraction(inputs, [run, walk, given, nowhere], schema)
+
+    assert run.memory_fields["status"] == "daily"
+    # The extraction's patches of the address disagree: as it was (the file's value stays).
+    assert walk.memory_fields["status"] is None
+    # A value the merge answer gives: its own.
+    assert given.memory_fields["status"] == "monthly"
+    assert nowhere.memory_fields["status"] is None
+    # The patches a group passes on unmerged are not touched.
+    first = status_at(RUN, None)
+    replaced_of_the_extraction([first, status_at(RUN, "daily")], [first], schema)
+    assert first.memory_fields["status"] is None

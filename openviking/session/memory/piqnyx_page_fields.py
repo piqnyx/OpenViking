@@ -117,3 +117,44 @@ def sums_of_the_extraction(
                 if additions_of[id(op)][name] is not None
             ]
             merged.memory_fields[name] = sum(additions) if additions else None
+
+
+def replaced_of_the_extraction(
+    input_operations: List[Any], merged_operations: List[Any], schema: Any
+) -> None:
+    """(по проверяющему, 06.12) Give each `replace` field the merge answer does not give (None)
+    the value the extraction's patches of its address give, when they all give one and the
+    same; they disagree, give none, or the address is none of theirs -- as it was (the file's
+    value stays). A value the merge answer gives is its own. A patch the group passed on
+    unmerged is not touched."""
+    names = [
+        field.name
+        for field in getattr(schema, "fields", None) or []
+        if field.merge_op == MergeOp.REPLACE
+    ]
+    if not names:
+        return
+    by_uri: Dict[str, List[Any]] = {}
+    for op in input_operations or []:
+        for uri in list(getattr(op, "uris", []) or []):
+            if uri:
+                by_uri.setdefault(uri, []).append(op)
+    passed_on = {id(op) for op in input_operations or []}
+    for merged in merged_operations or []:
+        if id(merged) in passed_on:
+            continue
+        matched: List[Any] = []
+        for uri in list(getattr(merged, "uris", []) or []):
+            for op in by_uri.get(uri, []):
+                if not any(op is seen for seen in matched):
+                    matched.append(op)
+        for name in names:
+            if (merged.memory_fields or {}).get(name) not in (None, ""):
+                continue
+            given = []
+            for op in matched:
+                value = (op.memory_fields or {}).get(name)
+                if value not in (None, "") and value not in given:
+                    given.append(value)
+            if len(given) == 1:
+                merged.memory_fields[name] = given[0]

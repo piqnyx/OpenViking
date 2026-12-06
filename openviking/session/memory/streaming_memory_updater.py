@@ -57,7 +57,10 @@ from openviking.session.memory.piqnyx_answer_shape import (
     unclassified_of_loss,
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
-from openviking.session.memory.piqnyx_page_fields import sums_of_the_extraction
+from openviking.session.memory.piqnyx_page_fields import (
+    replaced_of_the_extraction,
+    sums_of_the_extraction,
+)
 from openviking.session.memory.piqnyx_patch_ranges import (
     FIELDS_HIDDEN_FROM_THE_MODEL,
     drawing_context_of,
@@ -1303,6 +1306,11 @@ async def merge_memory_operations(
                 # piqnyx (PLAN-forma, «Поля правки по странице»): a count is the additions of
                 # the extraction's patches of the address, not the total the merge was shown.
                 sums_of_the_extraction(
+                    ops_list, merged.upsert_operations, registry.get(memory_type)
+                )
+                # (по проверяющему, 06.12) and a value the merge answer does not give, from
+                # the extraction's patches of the address.
+                replaced_of_the_extraction(
                     ops_list, merged.upsert_operations, registry.get(memory_type)
                 )
             merged_upserts.extend(merged.upsert_operations)

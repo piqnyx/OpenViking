@@ -757,3 +757,58 @@ async def test_a_dispute_over_a_merge_patch_taken_out_whole_goes_aside(stands):
         'Поле status. Было: "weekly". Стало: "monthly".',
     ]
     assert any(MISSING_TEXT in file.content for file in laid)
+
+
+# Третий проверяющий, п. 1: a merge patch that changes nothing (X -> X), taken out whole.
+
+
+def merge_that_changes_nothing(status, delete=False):
+    """The merge's answer by the file's page: the text given back as it is («Бег.» for
+    «Бег.»), the status given (None or the file's value), no count; with `delete`, the file
+    deleted too."""
+
+    def answer_of(request):
+        page = page_of(request, RUN)
+        body = {
+            "habits": [
+                {
+                    "page_id": page,
+                    "name": "run",
+                    "content": blocks("Бег.", "Бег."),
+                    "status": status,
+                    "count": None,
+                }
+            ],
+            "delete_ids": (
+                [{"delete_page_id": page, "replacement_page_id": None}] if delete else []
+            ),
+        }
+        import json
+
+        return json.dumps(body)
+
+    return answer_of
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_a_merge_patch_changing_nothing_keeps_the_extractions_fields_and_text(stands, delete):
+    extraction = by_page("habits", RUN, status="daily", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_that_changes_nothing(None, delete)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+    # The main ask and its mends (the loop takes «Бег.» for «Бег.» for a block that does not
+    # land), not four merges over again.
+    assert len(stand.door.of(MERGE)) == 4
+    fields = fields_of(stand.storage, RUN)
+    assert (fields["status"], fields["count"]) == ("daily", 5)
+    assert text_of(stand.storage, RUN) == "Бег."
+    laid = list(laid_aside(stand.storage).values())
+    texts = [file for file in laid if "Утром." in file.content]
+    assert len(texts) == 1
+    assert texts[0].extra_fields["unclassified"]["why"] == (
+        "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл не лёг"
+    )

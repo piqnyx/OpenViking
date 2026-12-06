@@ -58,7 +58,9 @@ from openviking.session.memory.piqnyx_answer_shape import (
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
 from openviking.session.memory.piqnyx_page_fields import (
+    ALSO_FROM,
     DELETED,
+    READ_GONE,
     TAKEN_OUT_WHOLE,
     fields_of_taken_out,
     replaced_of_the_extraction,
@@ -881,6 +883,7 @@ class StreamingMemoryUpdater:
         items: list[Unclassified] = []
         entries: list[dict[str, Any]] = []
         groups_of_items: list[Any] = []
+        also_of_items: list[list[tuple[Any, ...]]] = []
         for group in groups:
             effects = await _patch_effects_on_the_memory(
                 group.operations,
@@ -892,24 +895,20 @@ class StreamingMemoryUpdater:
             if not effects:
                 nothing_to_lay(group)
             for effect in effects:
-                request = _request_of_patch(effect.patch, requests)
-                source = getattr(effect.patch, "source", None)
-                metadata = dict(getattr(request, "metadata", None) or {})
-                extraction_id = _optional_str(
-                    getattr(source, "extraction_id", None)
-                    or metadata.get("source_extraction_id")
-                    or metadata.get("extraction_id")
+                request, extraction_id, archive_uri, session_id, trace_id = _source_of_patch(
+                    effect.patch, requests
                 )
-                archive_uri = _optional_str(
-                    getattr(source, "archive_uri", None) or metadata.get("archive_uri")
-                )
-                session_id = _optional_str(
-                    getattr(source, "session_id", None) or metadata.get("session_id")
-                )
-                trace_id = _optional_str(
-                    getattr(source, "trace_id", None) or metadata.get("trace_id")
-                )
-                source_messages = request.messages if request is not None else messages
+                source_messages = list(request.messages if request is not None else messages)
+                # (Вит 06.12, находка В) The other patches that brought the very same text are
+                # its sources too: their messages are where it came from, and each is told.
+                also = [
+                    _source_of_patch(other, requests)
+                    for other in getattr(effect.patch, ALSO_FROM, None) or []
+                ]
+                for other_request, *_ in also:
+                    for message in (other_request.messages if other_request else None) or []:
+                        if not any(message is known for known in source_messages):
+                            source_messages.append(message)
                 content, fields = _laid_aside_content(effect)
                 items.append(
                     Unclassified(
@@ -953,12 +952,24 @@ class StreamingMemoryUpdater:
                         "session_id": session_id,
                     }
                 )
+                also_of_items.append(also)
                 groups_of_items.append(group)
         if not items:
             return [], []
         uris = await self.lay_unclassified(items, ctx=ctx)
         for entry, uri in zip(entries, uris, strict=True):
             entry["uri"] = uri
+        # (находка В) every other source of the same text is told of the same file.
+        for also, uri in zip(also_of_items, uris, strict=True):
+            for _, extraction_id, archive_uri, session_id, _ in also:
+                entries.append(
+                    {
+                        "extraction_id": extraction_id,
+                        "archive_uri": archive_uri,
+                        "session_id": session_id,
+                        "uri": uri,
+                    }
+                )
         if on_laid is not None:
             for group, uri in zip(groups_of_items, uris, strict=True):
                 on_laid(group, uri)
@@ -2034,6 +2045,10 @@ def _patches_the_answer_is_silent_of(
     for item in taken_out:
         uris = [item.uri] if isinstance(item, HeldDelete) else [item.uri, *item.operation.uris]
         named.update(_same_batch_delete_conflict_key(uri) for uri in uris if uri)
+    # (Вит 06.12, находка Г) A patch taken out whole names its address for the patches alone: a
+    # delete the extraction proposed there, which the answer neither does nor holds, is still
+    # silent -- told of as before («Предлагалось удалить …; файл оставлен на месте»).
+    named_for_deletes = set(named)
     for op in taken_out_whole or []:
         named.update(_same_batch_delete_conflict_key(uri) for uri in op.uris or [] if uri)
     silent: list[ResolvedOperation | MemoryFile] = [
@@ -2044,7 +2059,7 @@ def _patches_the_answer_is_silent_of(
     silent += [
         file
         for file in delete_files
-        if file.uri and _same_batch_delete_conflict_key(file.uri) not in named
+        if file.uri and _same_batch_delete_conflict_key(file.uri) not in named_for_deletes
     ]
     return silent
 
@@ -2239,8 +2254,11 @@ async def _patch_effects_on_the_memory(
         changes = current is None or not _holds_the_same(current, after)
         if not changes and not missed:
             continue
-        action = "edit" if on_disk is not None else "write"
-        effects.append(_PatchEffect(op, action, uri, on_disk, after, missed, changes))
+        # (Вит 06.12, находка Б) The text of an address the merge answer deleted (`READ_GONE`):
+        # an edit of the file the extraction read -- the change lies aside, not the file whole.
+        before = on_disk if on_disk is not None or not getattr(op, READ_GONE, False) else current
+        action = "edit" if before is not None else "write"
+        effects.append(_PatchEffect(op, action, uri, before, after, missed, changes))
     for file in delete_files:
         current = await _memory_file_at(viking_fs, file.uri, ctx)
         if current is None:
@@ -2333,6 +2351,27 @@ def _field_words(fields: dict[str, Any], name: str) -> str:
     if name not in fields:
         return "(нет)"
     return json.dumps(fields[name], ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _source_of_patch(
+    patch: ResolvedOperation | MemoryFile,
+    requests: list[MemoryUpdateRequest],
+) -> tuple[MemoryUpdateRequest | None, str | None, str | None, str | None, str | None]:
+    """piqnyx: the request a patch came in, and its extraction, archive, session and trace --
+    from the patch's source, else from the request (as `_lay_the_effects_aside` always took
+    them)."""
+    request = _request_of_patch(patch, requests)
+    source = getattr(patch, "source", None)
+    metadata = dict(getattr(request, "metadata", None) or {})
+    extraction_id = _optional_str(
+        getattr(source, "extraction_id", None)
+        or metadata.get("source_extraction_id")
+        or metadata.get("extraction_id")
+    )
+    archive_uri = _optional_str(getattr(source, "archive_uri", None) or metadata.get("archive_uri"))
+    session_id = _optional_str(getattr(source, "session_id", None) or metadata.get("session_id"))
+    trace_id = _optional_str(getattr(source, "trace_id", None) or metadata.get("trace_id"))
+    return request, extraction_id, archive_uri, session_id, trace_id
 
 
 def _request_of_patch(

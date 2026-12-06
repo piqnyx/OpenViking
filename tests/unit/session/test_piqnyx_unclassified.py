@@ -589,7 +589,9 @@ async def test_a_merge_answer_with_deletes_alone_is_not_an_empty_one(monkeypatch
         (
             "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг",
             entity("boris"),
-            "write",
+            # (Вит 06.12, находка Б) an edit of the file the extraction read: the change lies
+            # aside, not the file whole as a new one.
+            "edit",
         ),
     ]
     assert "anna moved to Berlin." in laid[0].content

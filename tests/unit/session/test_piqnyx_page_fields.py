@@ -963,9 +963,10 @@ def test_the_text_the_merge_does_not_bring_on_functions():
     # An address the answer does not name: the way «no address» lays the patch whole.
     assert texts_not_brought([extraction], answer_of(), [], [], schema) == []
     # An address the answer deletes and does not write (Vit 06.12, «согласен»: a copy rather
-    # than a loss): the text, its case the delete.
+    # than a loss): the text, its case the delete; and (Вит 06.12, находка А) the fields the
+    # extraction changed with it -- no other way keeps them.
     assert brought(texts_not_brought([extraction], answer_of(deleted=[RUN]), [], [], schema)) == [
-        ([RUN], "Утром.", None, DELETED, ["content"])
+        ([RUN], "Утром.", "daily", DELETED, ["content", "status", "count"])
     ]
     # Deleted and written by the answer (upstream's write keeps the file): as any written one.
     assert texts_not_brought([extraction], answer_of(given, deleted=[RUN]), [], [], schema) == []

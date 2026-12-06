@@ -305,6 +305,11 @@ TAKEN_OUT_WHOLE = "taken out whole"
 NOT_GIVEN = "not given"
 # (Вит 06.12, «согласен») the answer deletes the address and writes nothing there.
 DELETED = "deleted"
+# (Вит 06.12, находка В) The other patches that brought the very same text: sources of it too.
+ALSO_FROM = "_piqnyx_also_from"
+# (Вит 06.12, находка Б) A text of an address the merge answer deleted: what lies aside is the
+# change to the file the extraction read, not that file whole as a new one.
+READ_GONE = "_piqnyx_read_gone"
 
 
 def _a_change_of_text(value: Any) -> bool:
@@ -380,8 +385,19 @@ def texts_not_brought(
             laid.update((key, item.field) for key in keys)
     taken = {key for op in taken_out or [] for key in keys_of(getattr(op, "uris", None))}
     named |= taken
+    kept_from_the_file = fields_kept_from_the_file(schema)
+    replaced = {
+        field.name
+        for field in fields_of_the_kind
+        if field.merge_op == MergeOp.REPLACE and field.name not in kept_from_the_file
+    }
+    changeable = [
+        field.name
+        for field in fields_of_the_kind
+        if field.merge_op in (MergeOp.REPLACE, MergeOp.SUM) and field.name not in kept_from_the_file
+    ]
     made: List[tuple] = []
-    seen: Set[str] = set()
+    seen: Dict[str, Any] = {}
     for op in input_operations or []:
         if any(op is passed for passed in upserts):
             continue
@@ -400,25 +416,42 @@ def texts_not_brought(
                 for brought in written.get(key, [])
             )
         ]
-        if not not_brought:
-            continue
-        same = json.dumps(
-            [sorted(keys), [[name, _dumped(own.get(name))] for name in not_brought]],
-            ensure_ascii=False,
-            sort_keys=True,
-            default=str,
-        )
-        if same in seen:
-            continue
-        seen.add(same)
-        text = {key: value for key, value in own.items() if key not in names}
-        text.update(dict.fromkeys(names))
-        text.update({name: own.get(name) for name in not_brought})
         if any(key in taken for key in keys):
             case = TAKEN_OUT_WHOLE
         elif any(key in deleted for key in keys) and not any(key in written for key in keys):
             case = DELETED
         else:
             case = NOT_GIVEN
-        made.append((op.model_copy(update={"memory_fields": text}), case, not_brought))
+        # (Вит 06.12, «просто исправь», находка А) An address the answer deletes: the fields the
+        # extraction changed go with its text -- no other way keeps them.
+        changed = (
+            [
+                name
+                for name in changeable
+                if own.get(name) not in (None, "")
+                and not (name in replaced and _as_it_read_it(op, name, own.get(name)))
+            ]
+            if case == DELETED
+            else []
+        )
+        if not not_brought and not changed:
+            continue
+        same = json.dumps(
+            [sorted(keys), [[name, _dumped(own.get(name))] for name in not_brought + changed]],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        if same in seen:
+            # (находка В) The same text once, but every patch that brought it is its source.
+            setattr(seen[same], ALSO_FROM, [*getattr(seen[same], ALSO_FROM, []), op])
+            continue
+        text = {key: value for key, value in own.items() if key not in names}
+        text.update(dict.fromkeys(names))
+        text.update({name: own.get(name) for name in not_brought + changed})
+        patch = op.model_copy(update={"memory_fields": text})
+        if case == DELETED:
+            setattr(patch, READ_GONE, True)
+        seen[same] = patch
+        made.append((patch, case, not_brought + changed))
     return made

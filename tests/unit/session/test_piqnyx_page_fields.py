@@ -1395,3 +1395,86 @@ def every_warning(monkeypatch):
 
     monkeypatch.setattr(updater.logger, "warning", recording)
     return told
+
+
+# Третий проверяющий, волна 2, шаг Б (п. 3): a block that does not land on the file as it is
+# now is no «nothing»: its words lie aside, whatever way lays the patch.
+
+STALE_WORDS = (
+    "Правка «найди и замени» поля content не нашла текст в файле:\nНайти:\nБег.\n"
+    "Заменить на:\nБег.\nУтром."
+)
+
+
+def stale_extraction(stand_of):
+    """The extraction reads «Бег.» and patches it; another write makes the file «Ходьба.»
+    before the merge and the write."""
+    state = {"rewritten": False}
+
+    def answer_of(request):
+        try:
+            page = page_of(request, RUN)
+        except AssertionError:
+            page = 100
+        if page != 100 and not state["rewritten"]:
+            state["rewritten"] = True
+            stand = stand_of()
+            stand.storage.files[RUN] = habit(RUN, memory_type="habits").replace("Бег.", "Ходьба.")
+        return answer(habits=[{"page_id": page, "name": "run", "content": PATCH}])
+
+    answer_of.state = state
+    return answer_of
+
+
+def merge_of_the_new_text(request):
+    return answer(
+        habits=[
+            {
+                "page_id": page_of(request, RUN),
+                "name": "run",
+                "content": blocks("Ходьба.", "Ходьба."),
+                "status": None,
+                "count": None,
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "merge, why, merges",
+    [
+        # The merge gives the new text back: its patch taken out whole.
+        (merge_of_the_new_text, TAKEN_OUT, 4),
+        # The merge answers nothing: the way «no address»; the answer is taken as it is (a
+        # block that cannot land is no reason to ask the merge again).
+        (
+            lambda request: answer(habits=[]),
+            "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл",
+            1,
+        ),
+        # The merge's answer cannot be read: given up (4 attempts, each its ask and the ask to
+        # mend the form), the group's patches aside.
+        (lambda request: "это не JSON", "попыток: 4, годного ответа нет", 8),
+    ],
+    ids=["taken-out", "no-address", "given-up"],
+)
+async def test_a_block_of_the_extraction_that_does_not_land_lies_aside_in_its_words(
+    stands, monkeypatch, merge, why, merges
+):
+    holder = {}
+    extraction = stale_extraction(lambda: holder["stand"])
+    stand = holder["stand"] = stands(Door(extraction=extraction, merge=merge))
+    writes = writes_aside(stand, monkeypatch)
+    told = every_warning(monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.state["rewritten"]
+    assert text_of(stand.storage, RUN) == "Ходьба."
+    assert len(stand.door.of(MERGE)) == merges
+    [(laid_why, words)] = writes
+    assert laid_why.startswith(why)
+    assert words == STALE_WORDS
+    assert not any("nothing to lay aside" in line for line in told), told

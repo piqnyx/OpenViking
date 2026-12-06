@@ -62,7 +62,6 @@ from openviking.session.memory.piqnyx_page_fields import (
     sums_of_the_extraction,
 )
 from openviking.session.memory.piqnyx_patch_ranges import (
-    FIELDS_HIDDEN_FROM_THE_MODEL,
     drawing_context_of,
     ranges_of_the_extraction,
 )
@@ -1673,10 +1672,9 @@ async def merge_one_memory_type_operations(
     # piqnyx (PLAN-instrumenty): the merge is given no tools, and the loop's words say so
     # instead of speaking of rounds of tool calls on the first and only request.
     provider.tools_told_as_given = True
-    if set_aside is not None:
-        # piqnyx (PLAN-forma, «Дата шапки дневника», доделка): on our path a file's `ranges`
-        # are not shown to the merge.
-        provider.fields_hidden_from_the_model = FIELDS_HIDDEN_FROM_THE_MODEL
+    # piqnyx (PLAN-forma, второй проверяющий, п. 1): the merge IS shown a file's `ranges` --
+    # the field is required in its answer, and its numbers are not taken for the head
+    # (`ranges_of_the_extraction`); the extraction alone is not shown them (`compressor_v3.py`).
     # Build isolation handler matching this group's peer scope.
     # peer_id=None → self scope; peer_id set → peer-only scope.
     if peer_id:

@@ -220,6 +220,9 @@ class SessionCompressorV3:
             # piqnyx (PLAN-forma, «Поля правки по странице»): a patch by a file's page keeps
             # the model's `replace` and `sum` values.
             page_fields_from_the_model=True,
+            # piqnyx (третий проверяющий, п. 3): a `replace` value given back as it was read is
+            # «no change» -- it does not write over a newer one.
+            echo_is_no_change=True,
         )
 
     def _get_or_create_updater(self, registry, transaction_handle=None) -> MemoryUpdater:

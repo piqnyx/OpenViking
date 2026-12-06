@@ -53,6 +53,27 @@ def fields_kept_from_the_file(schema: Any) -> Set[str]:
     }
 
 
+def no_change_of_what_was_read(op: Any, schema: Any) -> None:
+    """(третий проверяющий, п. 3; the rule of «a value read and given back is no change» --
+    второй проверяющий, п. 3) Each `replace` field of the patch the model gives as the file it
+    read has it (`old_memory_file_content`) is made None, «no change»: the write keeps what the
+    file has then (`ReplaceOp`), so a value given back as read does not write over one another
+    write gave the file since. The fields the file gives the patch (`fields_kept_from_the_file`:
+    the immutable ones and those of the address) are not touched."""
+    read = getattr(op, "old_memory_file_content", None)
+    if schema is None or read is None:
+        return
+    in_the_file = getattr(read, "extra_fields", None) or {}
+    kept = fields_kept_from_the_file(schema)
+    fields = op.memory_fields or {}
+    for field in schema.fields:
+        name = field.name
+        if field.merge_op != MergeOp.REPLACE or name in kept:
+            continue
+        if name in fields and name in in_the_file and fields[name] == in_the_file[name]:
+            fields[name] = None
+
+
 def _number(value: Any) -> Optional[Any]:
     """An addition as the write adds it (`merge_op/sum.py`); None -- none."""
     if value is None or value == "":

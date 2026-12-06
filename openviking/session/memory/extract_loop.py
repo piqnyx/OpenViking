@@ -22,7 +22,10 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
 from openviking.session.memory.merge_op import MergeOp
-from openviking.session.memory.piqnyx_page_fields import fields_kept_from_the_file
+from openviking.session.memory.piqnyx_page_fields import (
+    fields_kept_from_the_file,
+    no_change_of_what_was_read,
+)
 from openviking.session.memory.piqnyx_patch_ranges import keep_own_ranges
 from openviking.session.memory.piqnyx_write_losses import (
     SetAsidePatch,
@@ -111,6 +114,7 @@ class ExtractLoop:
         unusable_answer_as: Optional[str] = None,
         patch_repairs_then_aside: Optional[int] = None,
         page_fields_from_the_model: bool = False,
+        echo_is_no_change: bool = False,
     ):
         """
         Initialize the ExtractLoop.
@@ -135,6 +139,10 @@ class ExtractLoop:
                 patch by a file's page takes from the file only the `immutable` fields and
                 those of the address; `replace` and `sum` stay the model's. False, as by
                 default, keeps upstream's way: every field but the patched ones from the file.
+            echo_is_no_change: piqnyx (третий проверяющий, п. 3): a `replace` field a patch gives
+                as the file it read has it is «no change» (None): the value read and given back
+                does not write over one another write gave the file since. The fields of the
+                address are not touched. False, as by default, keeps upstream's way.
         """
         self.vlm = vlm
         self.viking_fs = viking_fs or get_viking_fs()
@@ -146,6 +154,7 @@ class ExtractLoop:
         self.unusable_answer_as = unusable_answer_as
         self.patch_repairs_then_aside = patch_repairs_then_aside
         self.page_fields_from_the_model = page_fields_from_the_model
+        self.echo_is_no_change = echo_is_no_change
         # piqnyx (PLAN-forma, кусок 4): the patches the last run took out of its operations.
         self.patches_set_aside: List[SetAsidePatch] = []
         # piqnyx (третий проверяющий, 06.12): the operations the last run took out whole.
@@ -623,6 +632,12 @@ The final output of the model must strictly follow the JSON Schema format shown 
                 if old_content and op.old_memory_file_content is None:
                     op.old_memory_file_content = old_content
                     break
+
+        if getattr(self, "echo_is_no_change", False):
+            # piqnyx (третий проверяющий, п. 3): a value given back as read is no change.
+            schemas = self._schemas_by_type()
+            for op in upsert_operations:
+                no_change_of_what_was_read(op, schemas.get(op.memory_type))
 
         return resolved, raw_links
 

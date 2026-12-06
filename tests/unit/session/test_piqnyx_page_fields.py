@@ -992,3 +992,90 @@ def test_two_merge_patches_of_one_address_lay_the_values_of_a_dispute_once():
     [group] = _apart_by_field(apart, schema)
     assert group.values == ["daily", "monthly"]
     assert (one.memory_fields["status"], two.memory_fields["status"]) == (None, None)
+
+
+# Третий проверяющий, п. 3: the race on the fast path. A kind that only adds (no merge): the
+# extraction read the status weekly and gave it back; another write made it daily before this
+# one -- the value given back as it was read wrote weekly over daily (the probe of 06.12).
+
+
+@pytest.mark.asyncio
+async def test_a_value_given_back_as_read_does_not_overwrite_a_newer_one_on_the_fast_path(stands):
+    newer = {"written": False}
+
+    def extraction(request):
+        try:
+            page = page_of(request, RUN_ADD)
+        except AssertionError:
+            page = 100
+        if page != 100 and not newer["written"]:
+            # Another write after this extraction read the file: daily.
+            newer["written"] = True
+            stand.storage.files[RUN_ADD] = habit(RUN_ADD, memory_type="habits_add").replace(
+                '"status": "weekly"', '"status": "daily"'
+            )
+        return answer(
+            habits_add=[{"page_id": page, "name": "run", "status": "weekly", "content": PATCH}]
+        )
+
+    stand = stands(Door(extraction=extraction, merge=None))
+    stand.storage.files[RUN_ADD] = habit(RUN_ADD, memory_type="habits_add")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert newer["written"] and stand.door.of(MERGE) == []
+    fields = fields_of(stand.storage, RUN_ADD)
+    assert (fields["status"], fields["count"]) == ("daily", 3)
+    assert text_of(stand.storage, RUN_ADD) == "Бег.\nУтром."
+
+
+def test_the_extraction_loop_takes_a_value_given_back_as_read_for_no_change():
+    """With the setting `echo_is_no_change` (the extraction's loop, `compressor_v3.py`): a
+    `replace` field the model gives as the file it read has it -- None, «no change»; another
+    value stays; a field of the address stays as the file has it. Without -- as before."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel
+
+    from openviking.session.memory.extract_loop import ExtractLoop
+    from openviking.session.memory.memory_updater import ExtractContext
+
+    class Answer(BaseModel):
+        """An answer as the loop's model of operations gives it (the loop writes it down)."""
+
+        habits: list = []
+        tasks: list = []
+        delete_ids: list = []
+
+    def resolved(kind_yaml, kind, uri, status, **setting):
+        schema = schema_of(kind_yaml)
+        old = MemoryFileUtils.read(habit(uri, memory_type=kind), uri=uri)
+        provider = SimpleNamespace(
+            read_file_contents={uri: old}, get_memory_schemas=lambda ctx: [schema]
+        )
+        loop = ExtractLoop(
+            vlm=SimpleNamespace(model="m"),
+            viking_fs=object(),
+            context_provider=provider,
+            page_fields_from_the_model=True,
+            **setting,
+        )
+        loop._isolation_handler = SimpleNamespace(
+            get_read_scope=lambda: None, fill_identity_fields=lambda item, **_: None
+        )
+        loop._extract_context = ExtractContext([])
+        page = loop._extract_context.page_id_map.get_page_id(uri)
+        item = {"page_id": page, "name": "run", "status": status, "count": 2, "content": PATCH}
+        operations, _ = asyncio.run(loop.resolve_operations(Answer(**{kind: [item]})))
+        fields = operations.upsert_operations[0].memory_fields
+        return fields["status"], fields["count"]
+
+    echo = {"echo_is_no_change": True}
+    assert resolved(HABITS_YAML, "habits", RUN, "weekly", **echo) == (None, 2)
+    assert resolved(HABITS_YAML, "habits", RUN, "daily", **echo) == ("daily", 2)
+    # The status of the address: as the file has it.
+    assert resolved(TASKS_YAML, "tasks", TASK, "weekly", **echo) == ("weekly", 2)
+    assert resolved(TASKS_YAML, "tasks", TASK, "daily", **echo) == ("weekly", 2)
+    # Without the setting: the value given back is written as a value, as before.
+    assert resolved(HABITS_YAML, "habits", RUN, "weekly") == ("weekly", 2)

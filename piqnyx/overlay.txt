@@ -19,3 +19,4 @@ openviking/session/piqnyx_parts.py
 openviking/session/session.py
 openviking/utils/piqnyx_persistence.py
 openviking/utils/piqnyx_price.py
+openviking_cli/utils/config/vlm_config.py

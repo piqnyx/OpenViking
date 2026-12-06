@@ -129,3 +129,21 @@ def test_the_other_backends_keep_the_value_they_had():
     volcengine backends send it as before), the given one else."""
     assert configured().temperature == 0.0
     assert configured(temperature=0.3).temperature == 0.3
+
+
+def test_both_builders_of_the_settings_put_only_a_given_temperature():
+    """The settings of an instance by a credential (the way the config goes now) and the
+    legacy ones."""
+    for fields, expected in (({}, None), ({"temperature": 0.0}, 0.0)):
+        config = VLMConfig(
+            model="gemini-4-hydrogen",
+            api_key="sk-test",
+            provider="openai",
+            api_base="http://127.0.0.1:9/v1",
+            **fields,
+        )
+        by_credential = config._build_vlm_config_dict_for_credential(config.credentials[0])
+        legacy = config._build_vlm_config_dict()
+        assert by_credential.get("temperature", None) == expected
+        assert legacy.get("temperature", None) == expected
+        assert ("temperature" in by_credential) == ("temperature" in legacy) == bool(fields)

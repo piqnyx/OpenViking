@@ -550,11 +550,18 @@ class VLMConfig(BaseModel):
 
         return self._vlm_instance
 
+    def _put_temperature_if_given(self, result: Dict[str, Any]) -> None:
+        """piqnyx (PLAN-forma, «Температура»; Vit 06.12): the temperature goes into the
+        instance's settings only when the config gives it (0.0 too, when given); one the config
+        does not give is left to the model. An instance's own value with no key stays 0.0
+        (`VLMBase`), as the other backends had it."""
+        if "temperature" in self.model_fields_set:
+            result["temperature"] = self.temperature
+
     def _build_vlm_config_dict_for_credential(self, credential: VLMCredential) -> Dict[str, Any]:
         """Build VLM instance config dict for a specific credential."""
         result = {
             "model": credential.model or self.model,
-            "temperature": self.temperature,
             "max_retries": self.max_retries,
             "timeout": self.timeout,
             "provider": credential.provider,
@@ -565,6 +572,7 @@ class VLMConfig(BaseModel):
             "stream": credential.stream if credential.stream is not None else self.stream,
             "api_version": credential.api_version,
         }
+        self._put_temperature_if_given(result)
 
         if credential.api_key:
             result["api_key"] = credential.api_key
@@ -590,7 +598,6 @@ class VLMConfig(BaseModel):
 
         result = {
             "model": self.model,
-            "temperature": self.temperature,
             "max_retries": self.max_retries,
             "timeout": self.timeout,
             "provider": name,
@@ -599,6 +606,7 @@ class VLMConfig(BaseModel):
             "stream": stream,
             "api_version": self.api_version,
         }
+        self._put_temperature_if_given(result)
 
         if config:
             if config.get("api_key"):

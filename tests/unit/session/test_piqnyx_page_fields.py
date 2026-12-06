@@ -441,8 +441,10 @@ def warnings_of(monkeypatch):
     warning = updater.logger.warning
 
     def recording(message, *args, **kwargs):
-        if "disagree on the field" in message or "taken out whole" in message:
-            told.append(message % args)
+        # (волна 2) judged by the line as written: the case is one of its values now.
+        line = message % args
+        if "disagree on the field" in line or "taken out whole" in line:
+            told.append(line)
         return warning(message, *args, **kwargs)
 
     monkeypatch.setattr(updater.logger, "warning", recording)
@@ -881,12 +883,12 @@ def extraction_at(uri, status, count, text):
 
 def test_the_fields_of_a_merge_patch_taken_out_whole_on_functions():
     from openviking.session.memory.piqnyx_page_fields import fields_of_taken_out
-    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch
 
     schema = schema_of(HABITS_YAML)
     inputs = [extraction_at(RUN, "daily", 2, "Утром.")]
-    # The same address taken out twice (the guard `seen`): one patch of the fields, one text.
-    written, apart, texts = fields_of_taken_out(
+    # The same address taken out twice (the guard `seen`): one patch of the fields. (Волна 2:
+    # the text goes by `texts_not_brought`.)
+    written, apart = fields_of_taken_out(
         [taken_whole(RUN), taken_whole(RUN)], [], [], inputs, schema
     )
     assert apart == []
@@ -894,35 +896,80 @@ def test_the_fields_of_a_merge_patch_taken_out_whole_on_functions():
         ([RUN], "daily", 2)
     ]
     assert written[0].memory_fields["content"] is None
-    assert [
-        (op.uris, op.memory_fields["content"], op.memory_fields["status"], op.memory_fields["name"])
-        for op in texts
-    ] == [([RUN], "Утром.", None, None)]
     # An address the answer writes: nothing of it.
     assert fields_of_taken_out(
         [taken_whole(RUN)], [], [status_at(RUN, None)], inputs, schema
-    ) == ([], [], [])
-    # The merge's text of the address laid aside: the fields, no text of the extraction.
-    laid = SetAsidePatch(
-        operation=taken_whole(RUN),
-        uri=RUN,
-        field="content",
-        value="x",
-        reason="not found",
-        attempts=4,
-    )
-    written, _, texts = fields_of_taken_out([taken_whole(RUN)], [laid], [], inputs, schema)
-    assert len(written) == 1 and texts == []
-    # The extraction's fields change nothing: no patch of them; its text all the same.
-    written, _, texts = fields_of_taken_out(
+    ) == ([], [])
+    # The extraction's fields change nothing: no patch of them.
+    written, _ = fields_of_taken_out(
         [taken_whole(RUN)], [], [], [extraction_at(RUN, "weekly", None, "Утром.")], schema
     )
-    assert written == [] and [op.memory_fields["content"] for op in texts] == ["Утром."]
-    # No text in the extraction's patch: none to lay.
-    _, _, texts = fields_of_taken_out(
-        [taken_whole(RUN)], [], [], [extraction_at(RUN, "daily", 2, None)], schema
+    assert written == []
+
+
+def test_the_text_the_merge_does_not_bring_on_functions():
+    """(волна 2) Field by field: the extraction's text not brought by the merge, once."""
+    from openviking.session.memory.dataclass import MemoryFile, ResolvedOperations
+    from openviking.session.memory.piqnyx_page_fields import (
+        NOT_GIVEN,
+        TAKEN_OUT_WHOLE,
+        texts_not_brought,
     )
-    assert texts == []
+    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch
+
+    schema = schema_of(HABITS_YAML)
+
+    def answer_of(*ops, deleted=()):
+        return ResolvedOperations(
+            upsert_operations=list(ops),
+            delete_file_contents=[MemoryFile(uri=uri, content="") for uri in deleted],
+            errors=[],
+        )
+
+    def brought(made):
+        return [
+            (op.uris, op.memory_fields["content"], op.memory_fields["status"], case, fields)
+            for op, case, fields in made
+        ]
+
+    extraction = extraction_at(RUN, "daily", 2, "Утром.")
+    # Taken out whole: the text, once for two patches the same.
+    assert brought(
+        texts_not_brought(
+            [extraction, extraction_at(RUN, "daily", 2, "Утром.")],
+            answer_of(),
+            [],
+            [taken_whole(RUN)],
+            schema,
+        )
+    ) == [([RUN], "Утром.", None, TAKEN_OUT_WHOLE, ["content"])]
+    # The answer writes the address and does not give the field: the text.
+    silent = status_at(RUN, "daily")
+    silent.memory_fields["content"] = None
+    assert brought(texts_not_brought([extraction], answer_of(silent), [], [], schema)) == [
+        ([RUN], "Утром.", None, NOT_GIVEN, ["content"])
+    ]
+    # The answer gives the field: brought.
+    given = status_at(RUN, None)
+    given.memory_fields["content"] = "Бег. Утром."
+    assert texts_not_brought([extraction], answer_of(given), [], [], schema) == []
+    # The merge's blocks of the field laid aside: they lie on their own.
+    laid = SetAsidePatch(
+        operation=taken_whole(RUN), uri=RUN, field="content", value="x", reason="not found",
+        attempts=4,
+    )
+    assert texts_not_brought([extraction], answer_of(), [laid], [taken_whole(RUN)], schema) == []
+    # An address the answer does not name: the way «no address» lays the patch whole.
+    assert texts_not_brought([extraction], answer_of(), [], [], schema) == []
+    # An address the answer deletes and does not write: as before.
+    assert texts_not_brought([extraction], answer_of(deleted=[RUN]), [], [], schema) == []
+    # A patch passed on unmerged writes its own text.
+    assert texts_not_brought([extraction], answer_of(extraction), [], [], schema) == []
+    # Blocks that put back what they search for, or no text: nothing to bring.
+    echo = extraction_at(RUN, "daily", 2, {"blocks": [{"search": "Бег.", "replace": "Бег."}]})
+    assert texts_not_brought([echo], answer_of(), [], [taken_whole(RUN)], schema) == []
+    none = extraction_at(RUN, "daily", 2, None)
+    assert texts_not_brought([none], answer_of(), [], [taken_whole(RUN)], schema) == []
 
 
 PEER_RUN = "viking://user/default/peers/main/memories/habits/run.md"
@@ -1189,8 +1236,26 @@ def two_extraction(request):
             two_merge(blocks("Бег.", "Бег.\nУтром."), None),
             [(NOT_BROUGHT.format(fields="note"), ("Новое в заметке.",))],
         ),
+        # Both given back and a status of the merge's own: the patch stays (not taken out
+        # whole), the text of both fields, one record.
+        (
+            two_merge(blocks("Бег.", "Бег."), blocks("Заметка.", "Заметка."), status="daily"),
+            [
+                (
+                    "ответ слияния не дал поля content, note этого адреса или вернул их как были; "
+                    "текст правки вытаскивания в файл не лёг",
+                    ("Утром.", "Новое в заметке."),
+                )
+            ],
+        ),
     ],
-    ids=["both-given-back", "content-aside-note-given-back", "note-given-back", "note-not-given"],
+    ids=[
+        "both-given-back",
+        "content-aside-note-given-back",
+        "note-given-back",
+        "note-not-given",
+        "both-given-back-own-status",
+    ],
 )
 async def test_the_text_of_each_patch_field_the_merge_does_not_bring_lies_aside_once(
     two_stands, monkeypatch, merge, aside

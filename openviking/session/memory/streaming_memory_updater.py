@@ -58,9 +58,11 @@ from openviking.session.memory.piqnyx_answer_shape import (
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
 from openviking.session.memory.piqnyx_page_fields import (
+    TAKEN_OUT_WHOLE,
     fields_of_taken_out,
     replaced_of_the_extraction,
     sums_of_the_extraction,
+    texts_not_brought,
 )
 from openviking.session.memory.piqnyx_patch_ranges import (
     drawing_context_of,
@@ -241,14 +243,18 @@ class MergeFieldsApart:
 
 @dataclass(slots=True)
 class MergeTextAside:
-    """piqnyx (третий проверяющий, 06.12): the text of the extraction's patches of an address
-    whose merge patch the loop took out whole while laying none of its text aside (its «find
-    and replace» changed nothing) -- patches of the text alone, to the folder «unclassified»."""
+    """piqnyx (третий проверяющий, 06.12; волна 2): the text of an extraction's patch the merge
+    did not bring to the file, field by field (`texts_not_brought`) -- one patch of the text
+    alone, to the folder «unclassified». `case`: its address's merge patch was taken out whole
+    (`TAKEN_OUT_WHOLE`), or the merge answer does not give the fields or gives them back as they
+    were; `fields` -- the fields not brought."""
 
     peer_id: str | None
     memory_type: str
     operations: list[ResolvedOperation]
     delete_files: list[MemoryFile]
+    case: str = TAKEN_OUT_WHOLE
+    fields: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -779,34 +785,70 @@ class StreamingMemoryUpdater:
         text_aside: list[MergeTextAside],
         requests: list[MemoryUpdateRequest],
     ) -> list[dict[str, Any]]:
-        """piqnyx (третий проверяющий, 06.12): the extraction's text that did not reach the file,
-        its merge patch taken out whole, goes to the folder «unclassified» (stage 9's way,
-        `_lay_the_effects_aside`); a group with nothing to lay is told of by a WARNING, not
-        dropped silently."""
+        """piqnyx (третий проверяющий, 06.12; волна 2): the extraction's text the merge did not
+        bring to the file goes to the folder «unclassified» (stage 9's way,
+        `_lay_the_effects_aside`), a patch a file, a WARNING a patch; a patch with nothing to
+        lay is told of by a WARNING of its own, not dropped silently."""
+
+        def where(group: MergeTextAside) -> str | None:
+            return next((uri for op in group.operations for uri in op.uris or [] if uri), None)
+
+        def case_words(group: MergeTextAside) -> str:
+            if group.case == TAKEN_OUT_WHOLE:
+                return "its merge patch was taken out whole"
+            return "the merge answer does not give the field(s) or gives them back as they were"
 
         def nothing_to_lay(group: MergeTextAside) -> None:
             logger.warning(
-                "[streaming_memory_updater] the merge patch of %s was taken out whole, and the "
-                "text of the extraction's patches of it changes nothing to lay aside",
-                [uri for op in group.operations for uri in op.uris or []],
+                "[streaming_memory_updater] the merge brought no text of the extraction's patch "
+                "of %s to the file (field(s) %s; %s), and it changes nothing to lay aside",
+                where(group),
+                list(group.fields),
+                case_words(group),
             )
 
-        entries, uris = await self._lay_the_effects_aside(
+        def laid(group: MergeTextAside, uri: str) -> None:
+            logger.warning(
+                "[streaming_memory_updater] the merge brought no text of the extraction's patch "
+                "of %s to the file (field(s) %s; %s); laid in unclassified: %s",
+                where(group),
+                list(group.fields),
+                case_words(group),
+                uri,
+            )
+
+        def why(group: MergeTextAside) -> str:
+            if group.case == TAKEN_OUT_WHOLE:
+                return (
+                    "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания "
+                    "в файл не лёг"
+                )
+            fields = ", ".join(group.fields)
+            if len(group.fields) == 1:
+                return (
+                    f"ответ слияния не дал поле {fields} этого адреса или вернул его как было; "
+                    "текст правки вытаскивания в файл не лёг"
+                )
+            return (
+                f"ответ слияния не дал поля {fields} этого адреса или вернул их как были; "
+                "текст правки вытаскивания в файл не лёг"
+            )
+
+        entries, _ = await self._lay_the_effects_aside(
             text_aside,
             requests,
-            why=lambda group: (
-                "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл "
-                "не лёг"
-            ),
-            details=lambda group: {"answer": "merge patch taken out whole"},
+            why=why,
+            details=lambda group: {
+                "answer": (
+                    "merge patch taken out whole"
+                    if group.case == TAKEN_OUT_WHOLE
+                    else "fields not given or given back"
+                ),
+                "fields": list(group.fields),
+            },
             nothing_to_lay=nothing_to_lay,
+            on_laid=laid,
         )
-        if entries:
-            logger.warning(
-                "[streaming_memory_updater] the merge patch of an address was taken out whole; "
-                "the text of the extraction laid in unclassified: %s",
-                list(dict.fromkeys(uris)),
-            )
         return entries
 
     async def _lay_the_effects_aside(
@@ -817,18 +859,21 @@ class StreamingMemoryUpdater:
         why: Any,
         details: Any,
         nothing_to_lay: Any,
+        on_laid: Any = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """piqnyx (PLAN-neraz; split out in кусок 4, три дыры): the patches of `groups` that
         change the memory (`_patch_effects_on_the_memory`), laid in «unclassified» one file a
         patch (`_laid_aside_content`), marked with `why(group)` and `details(group)`; a group of
         none -- `nothing_to_lay(group)`. Gives back the entries for the submitters and the
-        addresses laid."""
+        addresses laid. (третий проверяющий, волна 2) With `on_laid`, each file laid is told of
+        with its group: `on_laid(group, uri)`."""
         registry = self.registry or create_default_registry()
         messages = _combined_request_messages(requests)
         extract_context = ExtractContext(messages)
         ctx = requests[0].ctx
         items: list[Unclassified] = []
         entries: list[dict[str, Any]] = []
+        groups_of_items: list[Any] = []
         for group in groups:
             effects = await _patch_effects_on_the_memory(
                 group.operations,
@@ -890,11 +935,15 @@ class StreamingMemoryUpdater:
                         "session_id": session_id,
                     }
                 )
+                groups_of_items.append(group)
         if not items:
             return [], []
         uris = await self.lay_unclassified(items, ctx=ctx)
         for entry, uri in zip(entries, uris, strict=True):
             entry["uri"] = uri
+        if on_laid is not None:
+            for group, uri in zip(groups_of_items, uris, strict=True):
+                on_laid(group, uri)
         return entries, uris
 
     async def _lay_the_losses_aside(
@@ -1480,22 +1529,13 @@ async def merge_memory_operations(
                 )
                 # (второй проверяющий, п. 2; (А1)) a patch of the merge its loop took out whole
                 # loses no field of the extraction: a patch of the fields alone is written.
-                written, apart_of_taken_out, text_of_taken_out = fields_of_taken_out(
+                written, apart_of_taken_out = fields_of_taken_out(
                     taken_out_of[group_key],
                     set_aside_of[group_key],
                     merged.upsert_operations,
                     ops_list,
                     registry.get(memory_type),
                 )
-                if text_of_taken_out and text_aside is not None:
-                    text_aside.append(
-                        MergeTextAside(
-                            peer_id=peer_id,
-                            memory_type=memory_type,
-                            operations=text_of_taken_out,
-                            delete_files=[],
-                        )
-                    )
                 if written:
                     enforce_merge_group_peer_id(
                         written,
@@ -1507,6 +1547,26 @@ async def merge_memory_operations(
                     _inherit_source_metadata_to_merged_operations(ops_list, written)
                     ranges_of_the_extraction(ops_list, written)
                     merged.upsert_operations.extend(written)
+                if text_aside is not None:
+                    # (третий проверяющий, волна 2; Vit, п. 5 -- «да») the extraction's text the
+                    # merge did not bring to the file, field by field, once.
+                    for text, case, fields in texts_not_brought(
+                        ops_list,
+                        merged,
+                        set_aside_of[group_key],
+                        taken_out_of[group_key],
+                        registry.get(memory_type),
+                    ):
+                        text_aside.append(
+                            MergeTextAside(
+                                peer_id=peer_id,
+                                memory_type=memory_type,
+                                operations=[text],
+                                delete_files=[],
+                                case=case,
+                                fields=fields,
+                            )
+                        )
                 apart = apart + apart_of_taken_out
                 if apart and fields_apart is not None:
                     for dispute in _apart_by_field(apart, registry.get(memory_type)):
@@ -1539,6 +1599,7 @@ async def merge_memory_operations(
                     delete_groups.get(group_key, []),
                     merged,
                     set_aside_of[group_key],
+                    taken_out_of[group_key],
                 )
                 if silent_patches is not None and answered_of[group_key]
                 else []
@@ -1926,13 +1987,19 @@ def _patches_the_answer_is_silent_of(
     delete_files: list[MemoryFile],
     answer: ResolvedOperations,
     taken_out: list[Any],
+    taken_out_whole: list[ResolvedOperation] | None = None,
 ) -> list[ResolvedOperation | MemoryFile]:
     """piqnyx (PLAN-forma, кусок 4, три дыры): the patches and the deletes of a group whose
     address the model's merge answer names nowhere: no patch of the answer writes it, no delete
     of it removes it, and the loop took nothing of the answer about it out to lay aside
     (`SetAsidePatch`, `HeldDelete`). Addresses are matched as upstream's guard matches a delete
     with what a batch wrote (`_same_batch_delete_conflict_key`). Nothing is guessed of the
-    words: a patch the model merged into another file is «silent» here too."""
+    words: a patch the model merged into another file is «silent» here too.
+
+    (третий проверяющий, волна 2) A patch of the answer the loop took out whole
+    (`taken_out_whole`) names its address too -- as the check of an answer that holds nothing
+    counts it (`merge_one_memory_type_operations`): the extraction's text of it goes field by
+    field (`texts_not_brought`), not whole a second time."""
     named: set[str] = set()
     for op in answer.upsert_operations:
         named.update(_same_batch_delete_conflict_key(uri) for uri in op.uris or [])
@@ -1942,6 +2009,8 @@ def _patches_the_answer_is_silent_of(
     for item in taken_out:
         uris = [item.uri] if isinstance(item, HeldDelete) else [item.uri, *item.operation.uris]
         named.update(_same_batch_delete_conflict_key(uri) for uri in uris if uri)
+    for op in taken_out_whole or []:
+        named.update(_same_batch_delete_conflict_key(uri) for uri in op.uris or [] if uri)
     silent: list[ResolvedOperation | MemoryFile] = [
         op
         for op in operations

@@ -19,11 +19,13 @@ upstream's way without it):
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional, Set
 
 from jinja2 import Environment, meta
 
 from openviking.session.memory.merge_op import MergeOp
+from openviking.session.memory.merge_op.base import StrPatch
 
 
 def _names_in(template: Optional[str]) -> Set[str]:
@@ -263,14 +265,12 @@ def fields_of_taken_out(
     writes no more: one patch of the fields alone -- the taken-out patch, its «find and replace»
     fields None (the text is not touched), its `replace`/`sum` fields as the merge answer gave
     them, then the extraction's by the same rules as any patch of the merge
-    (`sums_of_the_extraction`, `replaced_of_the_extraction`). Where none of the merge's text was
-    laid aside for the address (no `SetAsidePatch`), the extraction's patches of it give their
-    text alone, to lay aside. Gives back the patches that change the file (the loop's own judge,
-    `_would_change`), the patches of a dispute, and the patches of the text."""
+    (`sums_of_the_extraction`, `replaced_of_the_extraction`). Gives back the patches that change
+    the file (the loop's own judge, `_would_change`) and the patches of a dispute. (The text of
+    the extraction goes by `texts_not_brought`, field by field -- волна 2.)"""
     from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
-    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch, _would_change
+    from openviking.session.memory.piqnyx_write_losses import _would_change
 
-    names = [field.name for field in getattr(schema, "fields", None) or []]
     patched = [
         field.name
         for field in getattr(schema, "fields", None) or []
@@ -283,15 +283,7 @@ def fields_of_taken_out(
         ]
 
     answered = {key for op in merged_operations or [] for key in keys_of(op)}
-    text_laid = {
-        key
-        for item in set_aside or []
-        if isinstance(item, SetAsidePatch)
-        for key in keys_of(item.operation)
-        + ([_same_batch_delete_conflict_key(item.uri)] if item.uri else [])
-    }
     made: List[Any] = []
-    texts: List[Any] = []
     seen: Set[str] = set()
     for op in taken_out or []:
         keys = keys_of(op)
@@ -301,20 +293,127 @@ def fields_of_taken_out(
         fields = dict(op.memory_fields or {})
         fields.update(dict.fromkeys(patched))
         made.append(op.model_copy(update={"memory_fields": fields}))
-        if any(key in text_laid for key in keys):
-            continue
-        for extraction in input_operations or []:
-            if not any(key in keys for key in keys_of(extraction)):
-                continue
-            own = extraction.memory_fields or {}
-            if all(own.get(name) in (None, "") for name in patched):
-                continue
-            text = {key: value for key, value in own.items() if key not in names}
-            text.update(dict.fromkeys(names))
-            text.update({name: own.get(name) for name in patched})
-            texts.append(extraction.model_copy(update={"memory_fields": text}))
     if not made:
-        return [], [], []
+        return [], []
     sums_of_the_extraction(input_operations, made, schema)
     apart = replaced_of_the_extraction(input_operations, made, schema)
-    return [op for op in made if _would_change(op, schema)], apart, texts
+    return [op for op in made if _would_change(op, schema)], apart
+
+
+# The cases of a text the merge did not bring (`texts_not_brought`).
+TAKEN_OUT_WHOLE = "taken out whole"
+NOT_GIVEN = "not given"
+
+
+def _a_change_of_text(value: Any) -> bool:
+    """Whether a «find and replace» field's value would change a text: a block that does not
+    put back what it searches for, or a text given whole."""
+    from openviking.session.memory.piqnyx_write_losses import _blocks_of, _changes_nothing
+
+    if value is None or value == "":
+        return False
+    blocks = _blocks_of(value) if isinstance(value, (StrPatch, dict)) else []
+    if blocks:
+        return not _changes_nothing(blocks)
+    return isinstance(value, str)
+
+
+def texts_not_brought(
+    input_operations: List[Any],
+    answer: Any,
+    set_aside: List[Any],
+    taken_out: List[Any],
+    schema: Any,
+) -> List[tuple]:
+    """(третий проверяющий, волна 2; Vit's decision of 06.12, п. 5 -- «да») The text of the
+    extraction's patches the merge did not bring, field by field. A «find and replace» field of
+    an extraction's patch whose blocks would change a text is brought when a patch of the merge
+    answer of the same address gives that field (not None), or when the merge's blocks of that
+    field of the address are laid aside (`SetAsidePatch`: they lie in «unclassified» on their
+    own). Else -- given back as it was, not given, or its patch taken out whole -- it is not
+    brought: the fields not brought of one patch make one patch of the text alone (every other
+    field of the kind None, «no change»), to lay aside; the same patch of the text (the same
+    address, the same fields with the same values) once.
+
+    Only the addresses the answer names (writes, deletes, took out whole, laid aside --
+    `_patches_the_answer_is_silent_of` judges the same): a patch of an address the answer does
+    not name lies aside whole by that way. An address the answer deletes (and does not write)
+    -- as before, its text is not laid. A patch the group passed on unmerged writes its own
+    text. Gives back (the patch of the text, the case -- `TAKEN_OUT_WHOLE` or `NOT_GIVEN`, the
+    fields)."""
+    from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
+    from openviking.session.memory.piqnyx_write_losses import HeldDelete, SetAsidePatch, _dumped
+
+    fields_of_the_kind = list(getattr(schema, "fields", None) or [])
+    names = [field.name for field in fields_of_the_kind]
+    patched = [field.name for field in fields_of_the_kind if field.merge_op == MergeOp.PATCH]
+    if not patched:
+        return []
+
+    def keys_of(uris: Any) -> List[str]:
+        return [_same_batch_delete_conflict_key(uri) for uri in uris or [] if uri]
+
+    upserts = list(getattr(answer, "upsert_operations", None) or [])
+    passed_on = {id(op) for op in input_operations or []}
+    written: Dict[str, List[Any]] = {}
+    named: Set[str] = set()
+    for op in upserts:
+        for key in keys_of(getattr(op, "uris", None)):
+            named.add(key)
+            if id(op) not in passed_on:
+                written.setdefault(key, []).append(op)
+    deleted = {
+        key
+        for file in getattr(answer, "delete_file_contents", None) or []
+        for key in keys_of([getattr(file, "uri", None)])
+    }
+    named |= deleted
+    laid: Set[tuple] = set()
+    for item in set_aside or []:
+        if isinstance(item, HeldDelete):
+            named.update(keys_of([item.uri]))
+        elif isinstance(item, SetAsidePatch):
+            keys = keys_of([item.uri, *(item.operation.uris or [])])
+            named.update(keys)
+            laid.update((key, item.field) for key in keys)
+    taken = {key for op in taken_out or [] for key in keys_of(getattr(op, "uris", None))}
+    named |= taken
+    made: List[tuple] = []
+    seen: Set[str] = set()
+    for op in input_operations or []:
+        if any(op is passed for passed in upserts):
+            continue
+        keys = keys_of(getattr(op, "uris", None))
+        if not keys or not any(key in named for key in keys):
+            continue
+        if any(key in deleted for key in keys) and not any(key in written for key in keys):
+            continue
+        own = op.memory_fields or {}
+        not_brought = [
+            name
+            for name in patched
+            if _a_change_of_text(own.get(name))
+            and not any((key, name) in laid for key in keys)
+            and not any(
+                (brought.memory_fields or {}).get(name) not in (None, "")
+                for key in keys
+                for brought in written.get(key, [])
+            )
+        ]
+        if not not_brought:
+            continue
+        same = json.dumps(
+            [sorted(keys), [[name, _dumped(own.get(name))] for name in not_brought]],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        if same in seen:
+            continue
+        seen.add(same)
+        text = {key: value for key, value in own.items() if key not in names}
+        text.update(dict.fromkeys(names))
+        text.update({name: own.get(name) for name in not_brought})
+        case = TAKEN_OUT_WHOLE if any(key in taken for key in keys) else NOT_GIVEN
+        made.append((op.model_copy(update={"memory_fields": text}), case, not_brought))
+    return made

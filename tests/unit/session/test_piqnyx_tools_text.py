@@ -253,6 +253,30 @@ async def test_tools_taken_away_after_a_bad_answer_are_said_to_be_gone(stands):
 
 
 @pytest.mark.asyncio
+async def test_tools_gone_are_said_to_be_gone_once_however_many_rounds_follow(stands):
+    # piqnyx (PLAN-forma, кусок 5): once taken away, the tools stay away for the rest of the
+    # run, and the next answers cannot be read either: two rounds without tools follow before
+    # the last. The words that they are gone are said once, on the first of them; every later
+    # request carries them once still, as part of the conversation, not once more a round.
+    answers = [GARBAGE, GARBAGE, GARBAGE]
+
+    def flaky(request: Request):
+        return answers.pop(0) if answers else honest(request)
+
+    stand = stands(door=Door(extraction=flaky), eager_prefetch=False)
+    await stand.extract([remember(1, "anna"), assistant(1)])
+    await stand.close()
+
+    requests = stand.door.requests
+    assert [request.tools for request in requests] == [["read"], [], [], []]
+    assert [request.text.count(NONE_FROM_NOW) for request in requests] == [0, 1, 1, 1]
+    assert requests[1].messages[-1]["content"] == NONE_FROM_NOW
+    for request in requests:
+        words_match_the_body(request)
+    assert stand.storage.memories() == [ANNA]
+
+
+@pytest.mark.asyncio
 async def test_the_last_round_with_tools_keeps_upstreams_words_and_the_next_says_they_are_gone(
     stands,
 ):

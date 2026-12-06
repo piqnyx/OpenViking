@@ -178,20 +178,30 @@ async def run_in_parts(
             await on_part_done(part, result)
 
     async def go(part: List[Message], mark: bool = True) -> None:
+        # piqnyx (PLAN-forma, кусок 5): the verdict is taken inside the `except`, the halves
+        # run after it is left. An error raised while an `except` is open carries the error
+        # it handles as its `__context__`, and the judges read the whole chain: a half's
+        # trouble was judged by its parent's (a weight, an answer that could not be used).
+        heavy: Optional[TooHeavyForTheDoor] = None
+        refusal: Optional[BaseException] = None
         try:
             result = await run_part(part)
-        except TooHeavyForTheDoor as heavy:
-            await cut(part, heavy, mark)
-            return
+        except TooHeavyForTheDoor as verdict:
+            heavy = verdict
         except Exception as error:
             if door_refused_as_too_heavy(error):
-                await cut(part, too_heavy_from_the_door(error), mark)
-                return
-            if refused is not None and refused(error):
-                await isolate(part, error, mark)
-                return
-            raise
-        await done(part, result, mark)
+                heavy = too_heavy_from_the_door(error)
+            elif refused is not None and refused(error):
+                refusal = error
+            else:
+                raise
+        else:
+            await done(part, result, mark)
+            return
+        if heavy is not None:
+            await cut(part, heavy, mark)
+        else:
+            await isolate(part, refusal, mark)
 
     async def cut(part: List[Message], heavy: TooHeavyForTheDoor, mark: bool) -> None:
         halves = halves_by_turns(part)
@@ -225,6 +235,7 @@ async def run_in_parts(
             )
             if on_cut_inside is not None:
                 await on_cut_inside(part, "lighter", heavy)
+            refusal: Optional[BaseException] = None
             try:
                 result = await run_part(light)
             except TooHeavyForTheDoor as still:
@@ -233,12 +244,15 @@ async def run_in_parts(
                 if door_refused_as_too_heavy(error):
                     heavy, part = too_heavy_from_the_door(error), light
                 elif refused is not None and refused(error):
-                    await isolate(light, error, mark)
-                    return
+                    # piqnyx (PLAN-forma, кусок 5): cut after the `except` is left, as in `go`.
+                    refusal = error
                 else:
                     raise
             else:
                 await done(part, result, mark)
+                return
+            if refusal is not None:
+                await isolate(light, refusal, mark)
                 return
         await by_messages(part, heavy, mark)
 

@@ -589,3 +589,149 @@ async def test_a_message_refused_for_its_content_is_left_out_with_a_record(monke
         for stage in stand.stages
     ), stand.stages
     assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+class _DoorWords(Exception):
+    """The door's own answer, as a backend that does not turn the overflow into the verdict
+    hands it on: the status and the door's words."""
+
+    def __init__(self, status_code, message):
+        super().__init__(f"Error code: {status_code} - {{'error': {{'message': '{message}'}}}}")
+        self.status_code = status_code
+
+
+class _WordyDoor(_Door):
+    """The door of `_Door`, which also refuses the weight with its own words (`overflow`) and
+    meets a bug of ours on what `bug` names."""
+
+    def __init__(self, *, overflow=None, bug=None, **kwargs):
+        super().__init__(**kwargs)
+        self.overflow = overflow or (lambda found, prompt, tools: False)
+        self.bug = bug or (lambda found, prompt, tools: False)
+
+    async def completion(self, prompt=None, tools=None, tool_choice=None, **kwargs):
+        found = self.found_in(prompt)
+        if self.overflow(found, prompt or "", bool(tools)):
+            self.calls.append((found, bool(tools)))
+            self.prompts.append(prompt or "")
+            raise _DoorWords(
+                400,
+                "The input token count (300000) exceeds the maximum number of tokens allowed "
+                "(245000)",
+            )
+        if self.bug(found, prompt or "", bool(tools)):
+            self.calls.append((found, bool(tools)))
+            self.prompts.append(prompt or "")
+            raise TypeError("'NoneType' object is not subscriptable")
+        return await super().completion(prompt=prompt, tools=tools, tool_choice=tool_choice)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_of_content_in_a_half_the_door_refused_by_its_words_is_left_out(
+    monkeypatch,
+):
+    # piqnyx (PLAN-forma, кусок 5): the door refuses the archive by weight in its own words,
+    # and a half of it meets a refusal of one message's content. The half is judged by its own
+    # trouble: the message is left out with a record. It used to be judged by the door's words
+    # of its parent and cut by weight down to a piece of one message, and the archive failed.
+    poisoned = Message(id="a3", role="assistant", parts=[TextPart("answer 3 POISON")])
+    turns = [user(1), assistant(1), user(2), assistant(2), user(3), poisoned, user(4), assistant(4)]
+    stand = _Stand(
+        monkeypatch,
+        door=_WordyDoor(
+            overflow=lambda found, prompt, tools: len(found) > 4,
+            refuse=lambda found, prompt: "POISON" in prompt,
+        ),
+    )
+    stand.archive_with(1, turns)
+    await stand.run(1, turns, "t1")
+    failed = stand.storage.marker(archive(1), ".failed.json")
+    assert failed is None, failed["error"]
+    assert [found for found, _tools in stand.door.calls] == [
+        ids(turns),
+        ["u1", "a1", "u2", "a2"],
+        ["u3", "a3", "u4", "a4"],
+        ["u3", "a3"],
+        ["u3"],
+        ["a3"],
+        ["u4", "a4"],
+    ]
+    meta = stand.storage.marker(archive(1), ".meta.json")
+    assert [(r["step"], r["message_id"]) for r in meta["refused_messages"]] == [
+        ("archive_summary", "a3")
+    ]
+    assert stand.storage.files[f"{archive(1)}/.overview.md"] == "WM after a4"
+    done = stand.storage.marker(archive(1), ".done")
+    assert done["completed_memory_steps"]["archive_summary"] == sorted(ids(turns))
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_bug_in_a_piece_of_a_lighter_form_that_could_not_be_used_fails_the_archive(
+    monkeypatch,
+):
+    # piqnyx (PLAN-forma, кусок 5): one turn too heavy goes in its lighter form; the model
+    # cannot answer that, so the lighter form is cut to find the message that earns it, and
+    # the first piece meets a bug of ours. That is nobody's content: the archive fails aloud,
+    # as it would with nothing before the bug. It used to be judged by the lighter form's
+    # answer that could not be used, and the message was left out with a record.
+    page = "x" * 30000
+    stand = _Stand(
+        monkeypatch,
+        door=_WordyDoor(
+            heavy=lambda found, prompt, tools: ("x" * 5000) in prompt,
+            tool_answer="none",
+            bug=lambda found, prompt, tools: found == ["u1"] and not tools,
+        ),
+    )
+    messages = partial_turn(stand, 1, [], user(1), [fetched(1, page)])
+    await stand.run(1, messages, "t1")
+    meta = stand.storage.marker(archive(1), ".meta.json")
+    assert "refused_messages" not in meta, meta["refused_messages"]
+    assert stand.storage.marker(archive(1), ".done") is None
+    failed = stand.storage.marker(archive(1), ".failed.json")
+    assert failed is not None and "not subscriptable" in failed["error"], failed
+    whole, light = stand.prompts_of()[:2]
+    assert ("x" * 5000) in whole and ("x" * 5000) not in light
+    assert stand.door.calls[-1] == (["u1"], False)
+    assert (await stand.task("t1")).status == TaskStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_a_lighter_form_refused_for_its_content_is_cut_down_to_the_message_left_out(
+    monkeypatch,
+):
+    # piqnyx (PLAN-forma, кусок 5): one turn too heavy goes in its lighter form, and the door
+    # refuses the content of the answer in it. The lighter form is cut down to that message,
+    # which is left out with a record; the question is summarized. It used to be judged by the
+    # weight of the turn before it -- «too heavy» in its chain is no refusal of content -- and
+    # the archive failed.
+    page = "x" * 30000
+    stand = _Stand(
+        monkeypatch,
+        door=_Door(
+            heavy=lambda found, prompt, tools: ("x" * 5000) in prompt,
+            refuse=lambda found, prompt: "a1" in _Door.found_in(prompt),
+        ),
+    )
+    turn = [user(1), fetched(1, page)]
+    stand.archive_with(1, turn)
+    await stand.run(1, turn, "t1")
+    failed = stand.storage.marker(archive(1), ".failed.json")
+    assert failed is None, failed["error"]
+    assert [found for found, _tools in stand.door.calls] == [
+        ["u1", "a1"],
+        ["u1", "a1"],
+        ["u1"],
+        ["a1"],
+    ]
+    whole, light = stand.prompts_of()[:2]
+    assert ("x" * 5000) in whole and ("x" * 5000) not in light
+    meta = stand.storage.marker(archive(1), ".meta.json")
+    assert [(r["step"], r["message_id"]) for r in meta["refused_messages"]] == [
+        ("archive_summary", "a1")
+    ]
+    assert stand.storage.files[f"{archive(1)}/.overview.md"] == "WM after u1"
+    done = stand.storage.marker(archive(1), ".done")
+    assert done["completed_memory_steps"]["archive_summary"] == ["a1", "u1"]
+    assert (await stand.task("t1")).status == TaskStatus.COMPLETED

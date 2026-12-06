@@ -198,9 +198,10 @@ class MergePatchesAside:
 @dataclass(slots=True)
 class MergeSilent:
     """piqnyx (PLAN-forma, кусок 4, три дыры; Vit's decision of 06.12, «да, делаем Б»): the
-    patches and the deletes of a group its merge answer said nothing of
-    (`_patches_the_answer_is_silent_of`). They go to the folder «unclassified» by stage 9's way
-    (`_lay_the_silent_aside`), those that change the memory; the answer is not asked again."""
+    patches and the deletes of a group whose address its merge answer does not name
+    (`_patches_the_answer_is_silent_of`; perhaps merged into another file). They go to the
+    folder «unclassified» by stage 9's way (`_lay_the_silent_aside`), those that change the
+    memory; the answer is not asked again."""
 
     peer_id: str | None
     memory_type: str
@@ -531,7 +532,8 @@ class StreamingMemoryUpdater:
         # each submitter is told of its own files as of anything written (memory_diff.json of
         # its archive, the count of what was extracted).
         laid_aside = await self._lay_aside(given_up, requests) if given_up else []
-        # piqnyx (PLAN-forma, кусок 4, три дыры): and the patches a merge answer said nothing of.
+        # piqnyx (PLAN-forma, кусок 4, три дыры): and the patches whose address a merge answer
+        # does not name.
         if silent_patches:
             laid_aside += await self._lay_the_silent_aside(silent_patches, requests)
         # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
@@ -653,22 +655,26 @@ class StreamingMemoryUpdater:
         requests: list[MemoryUpdateRequest],
     ) -> list[dict[str, Any]]:
         """piqnyx (PLAN-forma, кусок 4, три дыры; Vit's decision of 06.12, «да, делаем Б»): the
-        patches and deletes a merge answer said nothing of go to the folder «unclassified», by
-        stage 9's way (`_lay_the_effects_aside`): those that change the memory, one file each,
-        marked «ответ слияния о ней промолчал». A patch the model merged into another file lies
-        there too, a double -- the price Vit took. The answer is not asked again."""
+        patches and deletes whose address a merge answer does not name go to the folder
+        «unclassified», by stage 9's way (`_lay_the_effects_aside`): those that change the
+        memory, one file each, marked «в ответе слияния нет адреса этой правки; возможно, она
+        сведена в другой файл» (Vit, 06.12: the mark says what is known). A patch the model merged
+        into another file lies there too, a double -- the price Vit took. The answer is not asked
+        again."""
         entries, uris = await self._lay_the_effects_aside(
             silent_patches,
             requests,
-            why=lambda group: "ответ слияния о ней промолчал",
-            details=lambda group: {"answer": "silent"},
+            why=lambda group: (
+                "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл"
+            ),
+            details=lambda group: {"answer": "address not named"},
             nothing_to_lay=lambda group: None,
         )
         if not entries:
             return []
         logger.warning(
-            "[streaming_memory_updater] the merge answer was silent of %d patch(es) that change "
-            "the memory; laid in unclassified: %s",
+            "[streaming_memory_updater] the merge answer names no address of %d patch(es) that "
+            "change the memory, perhaps merged into another file; laid in unclassified: %s",
             len(uris),
             list(dict.fromkeys(uris)),
         )
@@ -1168,8 +1174,9 @@ async def merge_memory_operations(
     goes on as it is, as before.
 
     piqnyx (PLAN-forma, кусок 4, три дыры): with `silent_patches`, the patches and deletes of
-    a group that the model's answer said nothing of go there (`MergeSilent`), the caller lays
-    those that change the memory aside; the answer is not asked again. Without it -- as before.
+    a group whose address the model's answer does not name go there (`MergeSilent`), judged
+    once the group has given the answer its addresses; the caller lays those that change the
+    memory aside; the answer is not asked again. Without it -- as before.
     """
 
     if operations.has_errors():
@@ -1225,10 +1232,9 @@ async def merge_memory_operations(
     set_aside_of: dict[tuple[str | None, str], list[SetAsidePatch | HeldDelete]] = {
         key: [] for key in all_group_keys
     }
-    # piqnyx (PLAN-forma, кусок 4, три дыры): what each group's answer said nothing of.
-    silent_of: dict[tuple[str | None, str], list[ResolvedOperation | MemoryFile]] = {
-        key: [] for key in all_group_keys
-    }
+    # piqnyx (PLAN-forma, кусок 4, три дыры): whether each group's merge came to the model's
+    # answer.
+    answered_of: dict[tuple[str | None, str], list[bool]] = {key: [] for key in all_group_keys}
     merge_results = await asyncio.gather(
         *[
             _merge_asking_again(
@@ -1246,7 +1252,7 @@ async def merge_memory_operations(
                     else {}
                 ),
                 **(
-                    {"silent": silent_of[(peer_id, memory_type)]}
+                    {"answered": answered_of[(peer_id, memory_type)]}
                     if silent_patches is not None
                     else {}
                 ),
@@ -1296,20 +1302,29 @@ async def merge_memory_operations(
                         patches=list(set_aside_of[group_key]),
                     )
                 )
-            if silent_patches is not None and silent_of[group_key]:
-                # piqnyx (PLAN-forma, кусок 4, три дыры): the caller lays these aside.
+            silent = (
+                _patches_the_answer_is_silent_of(
+                    ops_list,
+                    delete_groups.get(group_key, []),
+                    merged,
+                    set_aside_of[group_key],
+                )
+                if silent_patches is not None and answered_of[group_key]
+                else []
+            )
+            if silent:
+                # piqnyx (PLAN-forma, кусок 4, три дыры; правки по общему проверяющему): judged
+                # by the addresses the group has just given the answer
+                # (`enforce_merge_group_peer_id` above) -- a peer's group too, whose loop leaves a
+                # patch the model gave no `peer_id` without one. The caller lays these aside.
                 silent_patches.append(
                     MergeSilent(
                         peer_id=peer_id,
                         memory_type=memory_type,
                         operations=[
-                            patch
-                            for patch in silent_of[group_key]
-                            if isinstance(patch, ResolvedOperation)
+                            patch for patch in silent if isinstance(patch, ResolvedOperation)
                         ],
-                        delete_files=[
-                            patch for patch in silent_of[group_key] if isinstance(patch, MemoryFile)
-                        ],
+                        delete_files=[patch for patch in silent if isinstance(patch, MemoryFile)],
                     )
                 )
             if lost and shape_losses is not None:
@@ -1419,15 +1434,16 @@ async def merge_one_memory_type_operations(
     peer_id: str | None = None,
     trace_console: bool = False,
     set_aside: list[SetAsidePatch | HeldDelete] | None = None,
-    silent: list[ResolvedOperation | MemoryFile] | None = None,
+    answered: list[bool] | None = None,
 ) -> ResolvedOperations:
     """piqnyx (PLAN-forma, кусок 4): with `set_aside`, the loop mends a «find and replace»
     patch the main time and three more, and what it then takes out of the answer is put in
     `set_aside` (the list is filled anew by each run). Without it -- upstream's one ask.
 
-    (кусок 4, три дыры): with `silent`, the patches and deletes of the group the model's answer
-    said nothing of are put there (`_patches_the_answer_is_silent_of`), filled anew by each run
-    that came to the model's answer and past the check of an empty one. Without it -- nothing."""
+    (кусок 4, три дыры; правки по общему проверяющему): with `answered`, a run that came to the
+    model's answer and past the check of an empty one says so (`[True]`): the caller then looks
+    for the group's patches whose address the answer does not name, once the group has given the
+    answer its addresses (`merge_memory_operations`). Without it -- nothing."""
     registry = registry or create_default_registry()
     schema = registry.get(memory_type)
     delete_files = list(delete_files or [])
@@ -1638,10 +1654,10 @@ async def merge_one_memory_type_operations(
                 "memory merge: the model's answer laid none of the patches, "
                 "and they change the memory"
             )
-    if silent is not None:
+    if answered is not None:
         # piqnyx (PLAN-forma, кусок 4, три дыры): before a loss of the parse is raised -- the
         # answer read with it is the one merged.
-        silent[:] = _patches_the_answer_is_silent_of(operations, delete_files, merged, taken_out)
+        answered[:] = [True]
     # piqnyx (PLAN-forma, Ш5): an answer the parse read with losses is asked again -- after the
     # check above, which comes first: an answer that lays none of the patches that change the
     # memory cannot be used, losses or not. A wrapper of the loop's run (a test's) may leave
@@ -1714,18 +1730,18 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     # piqnyx (PLAN-forma, кусок 4): the caller's list gets what the last attempt set aside.
     set_aside = kwargs.pop("set_aside", None)
     set_aside_of_last: list[SetAsidePatch | HeldDelete] = []
-    # (кусок 4, три дыры): and what the last attempt's answer said nothing of.
-    silent = kwargs.pop("silent", None)
-    silent_of_last: list[ResolvedOperation | MemoryFile] = []
+    # (кусок 4, три дыры): and whether the last attempt came to the model's answer.
+    answered = kwargs.pop("answered", None)
+    answered_by_last: list[bool] = []
 
     async def one_attempt() -> ResolvedOperations:
-        nonlocal attempt, set_aside_of_last, silent_of_last
+        nonlocal attempt, set_aside_of_last, answered_by_last
         attempt += 1
         set_aside_of_last = []
-        silent_of_last = []
+        answered_by_last = []
         more = {} if set_aside is None else {"set_aside": set_aside_of_last}
-        if silent is not None:
-            more["silent"] = silent_of_last
+        if answered is not None:
+            more["answered"] = answered_by_last
         try:
             return await merge_one_memory_type_operations(**kwargs, **more)
         except LossyAnswer as lossy:
@@ -1759,8 +1775,8 @@ async def _merge_asking_again(**kwargs: Any) -> ResolvedOperations:
     finally:
         if set_aside is not None:
             set_aside[:] = set_aside_of_last
-        if silent is not None:
-            silent[:] = silent_of_last
+        if answered is not None:
+            answered[:] = answered_by_last
 
 
 def _the_steps_quick_repeats() -> tuple[int, float, float]:

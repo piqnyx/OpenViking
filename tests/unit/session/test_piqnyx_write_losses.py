@@ -548,7 +548,7 @@ async def test_a_merge_answer_of_one_patch_set_aside_is_no_empty_answer(sessions
         for file in laid.values()
         if file.extra_fields["unclassified"]["kind"] == "memory_merge"
     ]
-    assert silent.extra_fields["unclassified"]["why"] == "ответ слияния о ней промолчал"
+    assert silent.extra_fields["unclassified"]["why"] == SILENT_WHY
     assert silent.extra_fields["unclassified"]["intended"]["uri"] == BOB
 
 
@@ -2357,7 +2357,7 @@ async def test_the_collector_holds_a_delete_whose_replacement_failed_and_nothing
 # 3. A merge answer silent of some of its group's patches: those that change the memory lie in
 #    «unclassified», without asking again, marked so.
 
-SILENT_WHY = "ответ слияния о ней промолчал"
+SILENT_WHY = "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл"
 
 
 @pytest.mark.asyncio
@@ -2384,16 +2384,16 @@ async def test_a_patch_the_merge_answer_is_silent_of_is_laid_aside(sessions, mer
         SILENT_WHY,
     )
     assert (mark["intended"]["uri"], mark["intended"]["action"]) == (BOB, "write")
-    assert mark["details"]["answer"] == "silent"
+    assert mark["details"]["answer"] == "address not named"
     assert file.content == (
         f"Неразобранное. Шаг: слияние памяти. Что не удалось: {SILENT_WHY}.\n{FROM_2}\n"
         f"Задумано: новый файл entities, {BOB}.\n\n# bob\nbob was spoken of."
     )
     assert (uri, "unclassified") in diff_adds(stand.storage, archive(2))
     assert (await stand.task("t2")).status == TaskStatus.COMPLETED
-    assert [line[1] for line in merge_journal if "silent" in line[1]] == [
-        "[streaming_memory_updater] the merge answer was silent of 1 patch(es) that change the "
-        f"memory; laid in unclassified: {[uri]}"
+    assert [line[1] for line in merge_journal if "names no address" in line[1]] == [
+        "[streaming_memory_updater] the merge answer names no address of 1 patch(es) that change "
+        f"the memory, perhaps merged into another file; laid in unclassified: {[uri]}"
     ]
 
 
@@ -2457,4 +2457,47 @@ async def test_a_patch_that_changes_nothing_the_merge_answer_is_silent_of_is_not
 
     assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
     assert body(stand.storage, BOB) == "# bob"
+    assert everything_laid(stand.storage) == []
+
+
+# Кусок 4, правки по общему проверяющему (06.12): «нет адреса» судится по адресам, которые ответу
+# поставила группа (`enforce_merge_group_peer_id`), -- у группы собеседника тоже.
+
+
+def _self_and_peer(request) -> str:
+    answer = json.loads(entities("anna", "boris", "vera", "gleb"))
+    for item in answer["entities"][2:]:
+        item["peer_id"] = "main"
+    return json.dumps(answer)
+
+
+def _merge_by_names(request) -> str:
+    """An honest merge: the entities it is shown, worded its own way, no `peer_id` in them."""
+    answer = json.loads(entities(*request.names))
+    for item in answer["entities"]:
+        item["content"] = item["content"] + " Merged wording."
+    return json.dumps(answer)
+
+
+@pytest.mark.asyncio
+async def test_a_peer_groups_merge_answer_without_peer_id_names_its_addresses(stands):
+    stand = stands(Door(extraction=_self_and_peer, merge=_merge_by_names))
+    await stand.compressor.extract_long_term_memories(
+        messages=[remember(1, "anna", "boris", "vera", "gleb"), assistant(1)],
+        ctx=stand.ctx,
+        session_id="s1",
+        strict_extract_errors=True,
+        archive_uri=archive(1),
+        allowed_memory_types={"entities"},
+        agent_evolution_enabled=False,
+        allowed_peer_ids={"main"},
+    )
+    await stand.close()
+
+    # Two groups, each merged once: the user's own and the peer's.
+    assert kinds(stand) == [EXTRACTION, MERGE, MERGE]
+    written = {uri.rsplit("/", 1)[-1]: uri for uri in placed(stand.storage)}
+    assert sorted(written) == ["anna.md", "boris.md", "gleb.md", "vera.md"]
+    assert "/peers/main/" in written["vera.md"] and "/peers/main/" in written["gleb.md"]
+    assert "Merged wording." in body(stand.storage, written["vera.md"])
     assert everything_laid(stand.storage) == []

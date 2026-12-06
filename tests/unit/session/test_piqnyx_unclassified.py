@@ -576,7 +576,7 @@ async def test_a_merge_answer_with_deletes_alone_is_not_an_empty_one(monkeypatch
     [(uri, file)] = laid_aside(stand.storage).items()
     mark = file.extra_fields["unclassified"]
     assert (mark["why"], mark["intended"]["uri"], mark["intended"]["action"]) == (
-        "ответ слияния о ней промолчал",
+        "в ответе слияния нет адреса этой правки; возможно, она сведена в другой файл",
         entity("anna"),
         "edit",
     )

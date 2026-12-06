@@ -19,6 +19,11 @@ from __future__ import annotations
 from typing import Any, List
 
 from openviking.session.memory.dataclass import ResolvedOperations
+from openviking.session.memory.piqnyx_patch_ranges import (
+    kept_own_ranges,
+    own_ranges,
+    set_own_ranges,
+)
 
 
 def _moved_part(part: str, by: int) -> str:
@@ -56,6 +61,10 @@ def operations_in_one_list(requests: List[Any]) -> List[ResolvedOperations]:
             if "ranges" in fields:
                 fields["ranges"] = moved_ranges(fields["ranges"], by)
                 op = op.model_copy(update={"memory_fields": fields})
+            if kept_own_ranges(op):
+                # В2: the patch's own numbers, kept before the file's were copied over them.
+                op = op.model_copy()
+                set_own_ranges(op, moved_ranges(own_ranges(op), by))
             upserts.append(op)
         moved.append(operations.model_copy(update={"upsert_operations": upserts}))
         by += len(ExtractContext(list(request.messages or [])).messages)

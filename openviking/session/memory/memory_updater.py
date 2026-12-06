@@ -1164,18 +1164,24 @@ class MemoryUpdater:
             # piqnyx (PLAN-forma, «Заголовки шаблона»): the patch was laid on the whole body,
             # the frame the template drew included; its exact copies come off before the
             # template draws it again.
+            from openviking.session.memory.piqnyx_patch_ranges import drawing_context_of
             from openviking.session.memory.piqnyx_template_head import text_without_frames
 
+            # piqnyx (PLAN-forma, «Дата шапки дневника», В2): a file that is there is drawn by
+            # the patch's numbers of messages, not by its own old ones.
+            drawing_context = drawing_context_of(
+                resolved_op, extract_context, old_file=old_content, fields=mf.extra_fields
+            )
             mf.content = text_without_frames(
                 mf,
                 schema.content_template,
-                extract_context=extract_context,
+                extract_context=drawing_context,
                 old_file=old_content,
             )
             new_full_content = MemoryFileUtils.write(
                 mf,
                 content_template=schema.content_template,
-                extract_context=extract_context,
+                extract_context=drawing_context,
             )
             await viking_fs.write_file(
                 uri,

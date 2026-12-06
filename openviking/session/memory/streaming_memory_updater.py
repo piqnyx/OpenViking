@@ -57,6 +57,10 @@ from openviking.session.memory.piqnyx_answer_shape import (
     unclassified_of_loss,
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
+from openviking.session.memory.piqnyx_patch_ranges import (
+    drawing_context_of,
+    ranges_of_the_extraction,
+)
 from openviking.session.memory.piqnyx_template_head import text_without_frames
 from openviking.session.memory.piqnyx_unclassified import (
     Unclassified,
@@ -1290,6 +1294,9 @@ async def merge_memory_operations(
                 ctx=ctx,
             )
             _inherit_source_metadata_to_merged_operations(ops_list, merged.upsert_operations)
+            # piqnyx (PLAN-forma, «Дата шапки дневника», В2): and the extraction's numbers of
+            # messages, by the same address.
+            ranges_of_the_extraction(ops_list, merged.upsert_operations)
             merged_upserts.extend(merged.upsert_operations)
             merged_deletes.extend(merged.delete_file_contents)
             merged_delete_replacements.update(
@@ -2101,17 +2108,21 @@ def render_operation_after_file_content(
     metadata["version"] = next_memory_version(old_content)
     metadata.setdefault("memory_type", op.memory_type)
     mf = MemoryFile.from_parsed(uri=_first_uri(op.uris), parsed=dict(metadata))
-    # piqnyx (PLAN-forma, «Заголовки шаблона»): as the write does (`_apply_upsert`).
+    # piqnyx (PLAN-forma, «Заголовки шаблона»; «Дата шапки дневника», В2): as the write does
+    # (`_apply_upsert`).
+    drawing_context = drawing_context_of(
+        op, extract_context, old_file=old_content, fields=mf.extra_fields
+    )
     mf.content = text_without_frames(
         mf,
         schema.content_template,
-        extract_context=extract_context,
+        extract_context=drawing_context,
         old_file=old_content,
     )
     return MemoryFileUtils.write(
         mf,
         content_template=schema.content_template,
-        extract_context=extract_context,
+        extract_context=drawing_context,
     )
 
 

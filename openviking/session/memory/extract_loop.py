@@ -22,6 +22,7 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
 from openviking.session.memory.merge_op import MergeOp
+from openviking.session.memory.piqnyx_patch_ranges import keep_own_ranges
 from openviking.session.memory.piqnyx_write_losses import (
     SetAsidePatch,
     blocks_errors,
@@ -539,6 +540,9 @@ The final output of the model must strictly follow the JSON Schema format shown 
                                 for field in schema.fields
                                 if field.merge_op != MergeOp.PATCH
                             }
+                            # piqnyx (PLAN-forma, «Дата шапки дневника», В2): the patch's own
+                            # numbers of messages, before the file's are copied over them.
+                            keep_own_ranges(resolved_op)
                             for field_name in immutable_fields:
                                 if field_name in old_content.extra_fields:
                                     resolved_op.memory_fields[field_name] = (

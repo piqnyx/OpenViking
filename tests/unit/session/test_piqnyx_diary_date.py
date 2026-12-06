@@ -396,7 +396,10 @@ def shown_files(request, uri):
 async def test_the_model_is_not_shown_the_numbers_the_file_keeps(stands):
     """Shown the file's `ranges`, a model answering by its page could give them back -- the
     places of another extraction's messages, by which the head would be drawn from the messages
-    under way. The extraction and the merge read the file without them (our loops)."""
+    under way. The extraction reads the file without them (our loop). The merge is shown them,
+    as before: the field is required in its answer and it has nothing else to fill it with; its
+    numbers are not taken for the head anyway (`ranges_of_the_extraction`). (Changed 06.12 by
+    the second reviewer: the merge was hidden them too.)"""
     extraction = by_page_once_read("diary", D04, PATCH)
     stand = stands(
         Door(
@@ -411,9 +414,12 @@ async def test_the_model_is_not_shown_the_numbers_the_file_keeps(stands):
     await stand.close()
 
     assert extraction.by_page
-    shown = [text for request in stand.door.requests for text in shown_files(request, D04)]
-    assert shown and {request.kind for request in stand.door.requests} == {EXTRACTION, MERGE}
-    assert all('"ranges"' not in text for text in shown)
+    by_kind = {EXTRACTION: [], MERGE: []}
+    for request in stand.door.requests:
+        by_kind[request.kind] += shown_files(request, D04)
+    assert by_kind[EXTRACTION] and by_kind[MERGE]
+    assert all('"ranges"' not in text for text in by_kind[EXTRACTION])
+    assert all('"ranges": "0-1"' in text for text in by_kind[MERGE])
     # The file keeps them, the head is the file's day.
     assert kept_ranges(stand.storage, D04) == "0-1"
     assert body(stand.storage, D04) == f"{HEAD}\n\nУтро.\n\nВечер."

@@ -4,6 +4,7 @@ openviking/session/compressor_v3.py
 openviking/session/memory/extract_loop.py
 openviking/session/memory/memory_updater.py
 openviking/session/memory/piqnyx_answer_shape.py
+openviking/session/memory/piqnyx_template_head.py
 openviking/session/memory/piqnyx_unclassified.py
 openviking/session/memory/piqnyx_write_losses.py
 openviking/session/memory/session_extract_context_provider.py

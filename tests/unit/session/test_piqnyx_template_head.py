@@ -271,10 +271,11 @@ def noise(content, frequency, page_id=100):
     }
 
 
-@pytest.mark.asyncio
-async def test_a_complaint_keeps_one_head_with_its_new_frequency(stands):
+def complaint_stand(stands, merge_page):
+    """A complaint made with its head written into the text by the model, then patched with a
+    new frequency; the merge answers on the page `merge_page(request)` gives."""
     patch = blocks("Соседи шумят.", "Соседи шумят.\nОпять ночью.")
-    stand = stands(
+    return stands(
         Door(
             extraction=in_turn(
                 lambda r: answer(
@@ -282,14 +283,37 @@ async def test_a_complaint_keeps_one_head_with_its_new_frequency(stands):
                 ),
                 lambda r: answer(complaints=[noise(patch, "часто")]),
             ),
-            merge=lambda r: answer(complaints=[noise(patch, "часто", page_of(r, NOISE))]),
+            merge=lambda r: answer(complaints=[noise(patch, "часто", merge_page(r))]),
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_a_complaint_patched_on_its_page_keeps_one_head(stands):
+    """A patch addressed by the file's page keeps every field but the patched ones as the file
+    has them (upstream, `extract_loop.py`: the fields not `patch` are copied from the file) --
+    the frequency stays; the head is one."""
+    stand = complaint_stand(stands, lambda r: page_of(r, NOISE))
     await edited(stand, 1, said(1, "шумят"), "t1")
     assert body(stand.storage, NOISE) == "# Шум\n\n**Частота:** редко\n\nСоседи шумят."
     await edited(stand, 2, said(2, "опять"), "t2")
     await stand.close()
 
+    assert body(stand.storage, NOISE) == (
+        "# Шум\n\n**Частота:** редко\n\nСоседи шумят.\nОпять ночью."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_complaint_given_a_new_frequency_keeps_one_head_the_new_one(stands):
+    """A patch addressed by its fields (a page of its own) changes the frequency: the head the
+    file had, drawn with its old fields, comes off; the new one is drawn."""
+    stand = complaint_stand(stands, lambda r: 100)
+    await edited(stand, 1, said(1, "шумят"), "t1")
+    await edited(stand, 2, said(2, "опять"), "t2")
+    await stand.close()
+
+    assert MemoryFileUtils.read(stand.storage.files[NOISE]).extra_fields["frequency"] == "часто"
     assert body(stand.storage, NOISE) == (
         "# Шум\n\n**Частота:** часто\n\nСоседи шумят.\nОпять ночью."
     )
@@ -407,6 +431,13 @@ def diary_ctx(at="2026-12-04T10:00:00"):
     return ExtractContext(said(1, "x", at=at))
 
 
+WITH_EVERY_VARIABLE = """content_template: |
+  # {{ uri_basename(source_uri) }} -> {{ link_target(links[0].to_uri) }} ({{ backlinks|length }})
+
+  {{ content }}
+"""
+
+
 def test_the_frame_is_what_the_write_draws_around_the_text():
     from openviking.session.memory.piqnyx_template_head import template_frame
 
@@ -420,6 +451,8 @@ def test_the_frame_is_what_the_write_draws_around_the_text():
             None,
         ),
         (NOTE, NOTES_YAML, {"topic": "walk"}, None),
+        # Every variable the write gives a template besides the fields.
+        (NOTE, WITH_EVERY_VARIABLE, {"topic": "walk"}, None),
     ]
 
     for uri, kind, fields, ctx in cases:
@@ -450,6 +483,13 @@ def test_no_frame_when_the_template_does_not_hold_the_text_once_or_cannot_be_dra
         is None
     )
     assert template_frame(file, None, extract_context=None) is None
+    # The text used for anything but being put in its place: the two marks draw differently.
+    assert (
+        template_frame(
+            file, "{% if content|length > 21 %}long{% endif %}\n{{ content }}", extract_context=None
+        )
+        is None
+    )
 
 
 def test_only_whole_exact_copies_at_the_top_and_bottom_are_taken_off():

@@ -1161,6 +1161,17 @@ class MemoryUpdater:
                     metadata["backlinks"] = existing_backlinks
 
             mf = MemoryFile.from_parsed(uri=uri, parsed=metadata)
+            # piqnyx (PLAN-forma, «Заголовки шаблона»): the patch was laid on the whole body,
+            # the frame the template drew included; its exact copies come off before the
+            # template draws it again.
+            from openviking.session.memory.piqnyx_template_head import text_without_frames
+
+            mf.content = text_without_frames(
+                mf,
+                schema.content_template,
+                extract_context=extract_context,
+                old_file=old_content,
+            )
             new_full_content = MemoryFileUtils.write(
                 mf,
                 content_template=schema.content_template,

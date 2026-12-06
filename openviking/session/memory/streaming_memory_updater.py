@@ -56,6 +56,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
     LossyAnswer,
     unclassified_of_loss,
 )
+from openviking.session.memory.piqnyx_template_head import text_without_frames
 from openviking.session.memory.piqnyx_unclassified import (
     Unclassified,
     memory_root_of,
@@ -2093,6 +2094,13 @@ def render_operation_after_file_content(
     metadata["version"] = next_memory_version(old_content)
     metadata.setdefault("memory_type", op.memory_type)
     mf = MemoryFile.from_parsed(uri=_first_uri(op.uris), parsed=dict(metadata))
+    # piqnyx (PLAN-forma, «Заголовки шаблона»): as the write does (`_apply_upsert`).
+    mf.content = text_without_frames(
+        mf,
+        schema.content_template,
+        extract_context=extract_context,
+        old_file=old_content,
+    )
     return MemoryFileUtils.write(
         mf,
         content_template=schema.content_template,

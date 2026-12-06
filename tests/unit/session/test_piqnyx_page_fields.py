@@ -496,9 +496,15 @@ async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none
         'Поле status. Было: "weekly". Стало: "daily".',
         'Поле status. Было: "weekly". Стало: "monthly".',
     ]
+    # (второй проверяющий, п. 4) The mark says which: none given, or the file's value given back.
+    answer_words = "его не дал" if merged is None else "повторил значение поля из файла"
     for file in laid.values():
         mark = file.extra_fields["unclassified"]
         assert mark["kind"] == "memory_merge"
+        assert mark["why"] == (
+            f"правки вытаскивания одного адреса дают разные значения поля status; "
+            f"ответ слияния {answer_words}"
+        )
         assert mark["details"]["field"] == "status"
         assert sorted(mark["details"]["values"]) == ["daily", "monthly"]
 
@@ -619,3 +625,39 @@ async def test_one_patch_giving_the_files_value_back_and_another_changing_it_is_
     assert len(stand.door.of(MERGE)) == 1
     assert fields_of(stand.storage, RUN)["status"] == "daily"
     assert laid_aside(stand.storage) == {}
+
+
+# Второй проверяющий, п. 4.
+
+
+def test_the_values_of_a_dispute_are_gathered_by_the_file():
+    """Two files of one kind in one batch, each with its own dispute over the status: each
+    group holds the values of its own file."""
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+    from openviking.session.memory.streaming_memory_updater import _apart_by_field
+
+    schema = schema_of(HABITS_YAML)
+    walk = f"{ROOT}/habits/walk.md"
+    inputs = [status_at(RUN, "daily"), status_at(RUN, "monthly")]
+    inputs += [status_at(walk, "yearly"), status_at(walk, "hourly")]
+    apart = replaced_of_the_extraction(
+        inputs, [status_at(RUN, None), status_at(walk, None)], schema
+    )
+    groups = _apart_by_field(apart, schema)
+
+    assert sorted((group.uri, group.field, tuple(group.values)) for group in groups) == [
+        (RUN, "status", ("daily", "monthly")),
+        (walk, "status", ("yearly", "hourly")),
+    ]
+
+
+def test_an_empty_value_is_no_value_from_either_side():
+    """An extraction's "" gives no value (no dispute); a merge's "" is silence."""
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    silent = status_at(RUN, "")
+    apart = replaced_of_the_extraction(
+        [status_at(RUN, ""), status_at(RUN, "daily")], [silent], schema
+    )
+    assert apart == [] and silent.memory_fields["status"] == "daily"

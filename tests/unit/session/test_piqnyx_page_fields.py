@@ -410,3 +410,125 @@ def test_a_value_the_merge_does_not_give_is_the_one_the_extraction_patches_agree
     first = status_at(RUN, None)
     replaced_of_the_extraction([first, status_at(RUN, "daily")], [first], schema)
     assert first.memory_fields["status"] is None
+
+
+# (а2) и (б3), решение Вита 06.12.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged, landed", [("weekly", "daily"), ("monthly", "monthly")])
+async def test_a_merge_answer_giving_the_files_value_back_is_taken_for_silence(
+    stands, merged, landed
+):
+    """(а2) The merge answer gives the status the file has (weekly) while the extraction's
+    patches give another (daily): the extraction's lands. A value of the merge's own (monthly)
+    stays its own."""
+    extraction = by_page("habits", RUN, status="daily", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_as_shown("habits", RUN, status=merged)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page and stand.door.of(MERGE)
+    assert fields_of(stand.storage, RUN)["status"] == landed
+
+
+def laid_aside(storage):
+    prefix = f"{ROOT}/unclassified/"
+    return {
+        uri: MemoryFileUtils.read(text, uri=uri)
+        for uri, text in sorted(storage.files.items())
+        if uri.startswith(prefix) and not uri.rsplit("/", 1)[-1].startswith(".")
+    }
+
+
+@pytest.mark.asyncio
+async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none(stands):
+    """(б3) Two extractions of one batch patch the file by its page, one with daily, one with
+    monthly; the merge answer gives no status: the file keeps weekly, and each value lies in
+    «unclassified» as the change of that field alone, once."""
+    import asyncio
+
+    from piqnyx_memory_stand import archive
+
+    from openviking.session.memory import StreamingMemoryUpdaterConfig
+
+    def by_what_is_said(request):
+        status = "monthly" if "вечером" in request.text else "daily"
+        try:
+            page = page_of(request, RUN)
+        except AssertionError:
+            page = 100
+        return answer(habits=[{"page_id": page, "name": "run", "status": status, "content": PATCH}])
+
+    stand = stands(
+        Door(extraction=by_what_is_said, merge=merge_as_shown("habits", RUN, status=None))
+    )
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+        max_wait_seconds=0.3, timer_check_interval_seconds=0.01
+    )
+
+    async def one(index, text):
+        return await stand.compressor.extract_long_term_memories(
+            messages=said(index, text),
+            ctx=stand.ctx,
+            session_id=f"s{index}",
+            strict_extract_errors=True,
+            archive_uri=archive(index),
+            allowed_memory_types={"habits"},
+            agent_evolution_enabled=False,
+        )
+
+    outcomes = await asyncio.gather(
+        one(1, "бег утром"), one(2, "бег вечером"), return_exceptions=True
+    )
+    await stand.close()
+
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    assert len(stand.door.of(MERGE)) == 1
+    assert fields_of(stand.storage, RUN)["status"] == "weekly"
+    laid = laid_aside(stand.storage)
+    words = sorted(file.content.split("\n\n", 1)[1] for file in laid.values())
+    assert words == [
+        'Поле status. Было: "weekly". Стало: "daily".',
+        'Поле status. Было: "weekly". Стало: "monthly".',
+    ]
+    for file in laid.values():
+        mark = file.extra_fields["unclassified"]
+        assert mark["kind"] == "memory_merge"
+        assert mark["details"]["field"] == "status"
+        assert sorted(mark["details"]["values"]) == ["daily", "monthly"]
+
+
+def test_replace_values_against_the_file_on_functions():
+    from openviking.session.memory.dataclass import MemoryFile
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    old = MemoryFile(uri=RUN, content="Бег.", extra_fields={"name": "run", "status": "weekly"})
+
+    def merged(status):
+        op = status_at(RUN, status)
+        op.old_memory_file_content = old
+        return op
+
+    # (а2): the file's value given back, the extraction agreeing on another.
+    echoed = merged("weekly")
+    apart = replaced_of_the_extraction([status_at(RUN, "daily")], [echoed], schema)
+    assert echoed.memory_fields["status"] == "daily" and apart == []
+    # (б3): none given, the extraction disagreeing -- one patch a value, the field alone.
+    silent = merged(None)
+    inputs = [status_at(RUN, "daily"), status_at(RUN, "monthly"), status_at(RUN, "daily")]
+    apart = replaced_of_the_extraction(inputs, [silent], schema)
+    assert silent.memory_fields["status"] is None
+    assert [(op.memory_fields["status"], op.memory_fields["name"]) for op in apart] == [
+        ("daily", None),
+        ("monthly", None),
+    ]
+    assert all(op.uris == [RUN] for op in apart)
+    # The border: the file's value given back while the extraction disagrees -- as it was
+    # (a question to Vit), nothing set aside.
+    border = merged("weekly")
+    assert replaced_of_the_extraction(inputs, [border], schema) == []
+    assert border.memory_fields["status"] == "weekly"

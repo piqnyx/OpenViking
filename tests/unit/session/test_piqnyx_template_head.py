@@ -245,6 +245,20 @@ async def test_a_diary_spoiled_already_is_mended_by_its_first_patch(stands):
 
 
 @pytest.mark.asyncio
+async def test_a_file_made_with_the_head_alone_keeps_one_head_after_its_first_patch(stands):
+    """A file made empty by the registry (`memory_type_registry.py`, a kind with initial
+    values: its body is the head alone) gets a patch that finds the head and writes after it:
+    one head, the text after it."""
+    patch = blocks(HEAD, f"{HEAD}\n\nУтро.")
+    stand = stands(Door(extraction=diary(patch), merge=diary_merge(patch)))
+    stand.storage.files[DIARY] = stored(DIARY, HEAD, ranges="0-1", memory_type="diary")
+    await edited(stand, 2, said(2, "утро"), "t2")
+    await stand.close()
+
+    assert body(stand.storage, DIARY) == f"{HEAD}\n\nУтро."
+
+
+@pytest.mark.asyncio
 async def test_a_patch_that_finds_its_text_only_with_the_header_still_lands(stands):
     patch = blocks(f"{HEAD}\n\nУтро.", f"{HEAD}\n\nУтро. Днём дождь.")
     stand = stands(Door(extraction=diary(patch), merge=diary_merge(patch)))

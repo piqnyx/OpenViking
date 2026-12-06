@@ -135,7 +135,9 @@ def replaced_of_the_extraction(
       (the other fields of the kind None: «no change»), one a value, for «unclassified»;
     - (в2, Vit 06.12) the merge answer gives the file's value back, the extraction's patches
       give different values -- silence too: as in (б3);
-    - a value of the merge's own (neither none nor the file's) -- its own.
+    - a value of the merge's own (neither none nor the file's) -- its own;
+    - (второй проверяющий, п. 3) a value an extraction's patch gives back as it read it in the
+      file (its `old_memory_file_content`) is no change, as none.
     A patch the group passed on unmerged is not touched. Gives back the patches to lay aside."""
     names = [
         field.name
@@ -176,7 +178,9 @@ def replaced_of_the_extraction(
             first_of: List[Any] = []
             for op in matched:
                 value = (op.memory_fields or {}).get(name)
-                if value not in (None, "") and value not in given:
+                if value in (None, "") or _as_it_read_it(op, name, value):
+                    continue
+                if value not in given:
                     given.append(value)
                     first_of.append(op)
             if len(given) == 1:
@@ -194,3 +198,10 @@ def replaced_of_the_extraction(
                     fields[name] = value
                     apart.append(op.model_copy(update={"memory_fields": fields}))
     return apart
+
+
+def _as_it_read_it(op: Any, name: str, value: Any) -> bool:
+    """Whether an extraction's patch gives the field back as it read it in the file."""
+    read = getattr(op, "old_memory_file_content", None)
+    fields = getattr(read, "extra_fields", None) or {}
+    return name in fields and fields[name] == value

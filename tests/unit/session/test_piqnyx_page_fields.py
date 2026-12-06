@@ -1504,3 +1504,70 @@ def test_the_words_of_blocks_that_do_not_land():
         "Новый файл: взят только первый блок правки поля content:\nНайти:\nСон.\n"
         "Заменить на:\nСон.\nРано."
     ]
+
+
+# Третий проверяющий, волна 2, п. 4: «nothing to lay aside» has its case -- a patch that
+# changes only the blank at the end of the text (the judge of «the same» does not look at it:
+# `_holds_the_same`) -- and its WARNING is written. Alone such a patch goes on unmerged
+# (`classify_memory_merge_mode`); two of them in one batch go to the merge.
+
+WALK = f"{ROOT}/habits/walk.md"
+ONLY_THE_END = blocks("Бег.", "Бег.\n")
+
+
+def both_given_back(request):
+    return answer(
+        habits=[
+            {"page_id": page_of(request, uri), "name": name, "content": blocks("Бег.", "Бег.")}
+            for uri, name in ((RUN, "run"), (WALK, "walk"))
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "merge, lines",
+    [
+        (
+            both_given_back,
+            [
+                "[streaming_memory_updater] the merge brought no text of the extraction's patch "
+                f"of {uri} to the file (field(s) ['content']; its merge patch was taken out "
+                "whole), and it changes nothing to lay aside"
+                for uri in (RUN, WALK)
+            ],
+        ),
+        (
+            lambda request: "это не JSON",
+            [
+                "[streaming_memory_updater] merge of habits (peer=self) gave up after 4 "
+                "attempts, and none of its 2 patches changes the memory: nothing to lay aside"
+            ],
+        ),
+    ],
+    ids=["text", "given-up"],
+)
+async def test_a_patch_with_nothing_to_lay_aside_is_told_of(stands, monkeypatch, merge, lines):
+    def extraction(request):
+        items = []
+        for uri, name in ((RUN, "run"), (WALK, "walk")):
+            try:
+                page = page_of(request, uri)
+            except AssertionError:
+                page = 100
+            items.append({"page_id": page, "name": name, "content": ONLY_THE_END})
+        return answer(habits=items)
+
+    stand = stands(Door(extraction=extraction, merge=merge))
+    writes = writes_aside(stand, monkeypatch)
+    told = every_warning(monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    stand.storage.files[WALK] = stored(
+        WALK, "Бег.", name="walk", status="weekly", count=3, memory_type="habits"
+    )
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert stand.door.of(MERGE)
+    assert writes == []
+    assert [line for line in told if "nothing to lay aside" in line] == lines, told

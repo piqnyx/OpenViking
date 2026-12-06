@@ -539,3 +539,83 @@ def test_replace_values_against_the_file_on_functions():
     own = merged("yearly")
     assert replaced_of_the_extraction(inputs, [own], schema) == []
     assert own.memory_fields["status"] == "yearly"
+
+
+# Второй проверяющий, п. 3: a value the extraction read in the file and gave back is no change.
+
+
+def read_status(uri, read, status):
+    """An extraction's patch of `status` that read the file with `read` in it."""
+    from openviking.session.memory.dataclass import MemoryFile
+
+    op = status_at(uri, status)
+    op.old_memory_file_content = MemoryFile(
+        uri=uri, content="Бег.", extra_fields={"name": "run", "status": read}
+    )
+    return op
+
+
+def test_a_value_an_extraction_gave_back_as_it_read_it_is_no_change():
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    # 3а: the extraction read weekly and gave weekly back; another batch wrote daily since, the
+    # merge read daily and gave it back: daily stays.
+    newer = read_status(RUN, "daily", "daily")
+    assert replaced_of_the_extraction([read_status(RUN, "weekly", "weekly")], [newer], schema) == []
+    assert newer.memory_fields["status"] == "daily"
+    # 3б: one patch gives back what it read, another changes it: no dispute, the change lands.
+    silent = read_status(RUN, "weekly", None)
+    inputs = [read_status(RUN, "weekly", "weekly"), read_status(RUN, "weekly", "daily")]
+    assert replaced_of_the_extraction(inputs, [silent], schema) == []
+    assert silent.memory_fields["status"] == "daily"
+
+
+@pytest.mark.asyncio
+async def test_one_patch_giving_the_files_value_back_and_another_changing_it_is_no_dispute(
+    stands,
+):
+    """3б on the stand: two extractions of one batch, one gives back the status it read
+    (weekly), the other changes it (daily); the merge gives none: daily, nothing aside."""
+    import asyncio
+
+    from piqnyx_memory_stand import archive
+
+    from openviking.session.memory import StreamingMemoryUpdaterConfig
+
+    def by_what_is_said(request):
+        status = "daily" if "вечером" in request.text else "weekly"
+        try:
+            page = page_of(request, RUN)
+        except AssertionError:
+            page = 100
+        return answer(habits=[{"page_id": page, "name": "run", "status": status, "content": PATCH}])
+
+    stand = stands(
+        Door(extraction=by_what_is_said, merge=merge_as_shown("habits", RUN, status=None))
+    )
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+        max_wait_seconds=0.3, timer_check_interval_seconds=0.01
+    )
+
+    async def one(index, text):
+        return await stand.compressor.extract_long_term_memories(
+            messages=said(index, text),
+            ctx=stand.ctx,
+            session_id=f"s{index}",
+            strict_extract_errors=True,
+            archive_uri=archive(index),
+            allowed_memory_types={"habits"},
+            agent_evolution_enabled=False,
+        )
+
+    outcomes = await asyncio.gather(
+        one(1, "бег утром"), one(2, "бег вечером"), return_exceptions=True
+    )
+    await stand.close()
+
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    assert len(stand.door.of(MERGE)) == 1
+    assert fields_of(stand.storage, RUN)["status"] == "daily"
+    assert laid_aside(stand.storage) == {}

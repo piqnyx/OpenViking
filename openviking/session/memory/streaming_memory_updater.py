@@ -221,6 +221,21 @@ class MergeSilent:
 
 
 @dataclass(slots=True)
+class MergeFieldsApart:
+    """piqnyx (PLAN-forma, «Поля правки по странице», (б3); Vit's decision of 06.12): the
+    extraction's patches of one address give different values of a `replace` field and the merge
+    answer gives none -- the field stays as the file has it, and each value goes to the folder
+    «unclassified» as a patch of that field alone (`replaced_of_the_extraction`)."""
+
+    peer_id: str | None
+    memory_type: str
+    field: str
+    values: list[Any]
+    operations: list[ResolvedOperation]
+    delete_files: list[MemoryFile]
+
+
+@dataclass(slots=True)
 class StreamingMemoryUpdater:
     """Long-lived ordinary-memory updater with count/time window batching."""
 
@@ -524,12 +539,14 @@ class StreamingMemoryUpdater:
         shape_losses: list[MergeLostParts] = []
         patches_aside: list[MergePatchesAside] = []
         silent_patches: list[MergeSilent] = []
+        fields_apart: list[MergeFieldsApart] = []
         merged_operations = await self._merge_requests(
             requests,
             given_up=given_up,
             shape_losses=shape_losses,
             patches_aside=patches_aside,
             silent_patches=silent_patches,
+            fields_apart=fields_apart,
         )
         first_request = requests[0]
         write_failures: list[dict[str, Any]] = []
@@ -547,6 +564,10 @@ class StreamingMemoryUpdater:
         # does not name.
         if silent_patches:
             laid_aside += await self._lay_the_silent_aside(silent_patches, requests)
+        # piqnyx (PLAN-forma, «Поля правки по странице», (б3)): and the values of a field the
+        # extraction's patches disagree on and the merge answer does not give.
+        if fields_apart:
+            laid_aside += await self._lay_the_fields_apart_aside(fields_apart, requests)
         # piqnyx (PLAN-forma, Ш5): and what the parse threw away of a merge's last answer.
         if shape_losses:
             laid_aside += await self._lay_the_losses_aside(shape_losses, requests)
@@ -686,6 +707,35 @@ class StreamingMemoryUpdater:
         logger.warning(
             "[streaming_memory_updater] the merge answer names no address of %d patch(es) that "
             "change the memory, perhaps merged into another file; laid in unclassified: %s",
+            len(uris),
+            list(dict.fromkeys(uris)),
+        )
+        return entries
+
+    async def _lay_the_fields_apart_aside(
+        self,
+        fields_apart: list[MergeFieldsApart],
+        requests: list[MemoryUpdateRequest],
+    ) -> list[dict[str, Any]]:
+        """piqnyx (PLAN-forma, «Поля правки по странице», (б3); Vit's decision of 06.12): each
+        value of a field the extraction's patches of one address disagree on, the merge answer
+        giving none, goes to the folder «unclassified» as the change of that field alone (stage
+        9's way, `_lay_the_effects_aside`): the file keeps its value, no value is lost."""
+        entries, uris = await self._lay_the_effects_aside(
+            fields_apart,
+            requests,
+            why=lambda group: (
+                f"правки вытаскивания одного адреса дают разные значения поля {group.field}; "
+                "ответ слияния его не дал"
+            ),
+            details=lambda group: {"field": group.field, "values": list(group.values)},
+            nothing_to_lay=lambda group: None,
+        )
+        if not entries:
+            return []
+        logger.warning(
+            "[streaming_memory_updater] the extraction's patches disagree on a field the merge "
+            "answer does not give; %d value(s) laid in unclassified: %s",
             len(uris),
             list(dict.fromkeys(uris)),
         )
@@ -1037,6 +1087,7 @@ class StreamingMemoryUpdater:
         shape_losses: list[MergeLostParts] | None = None,
         patches_aside: list[MergePatchesAside] | None = None,
         silent_patches: list[MergeSilent] | None = None,
+        fields_apart: list[MergeFieldsApart] | None = None,
     ) -> ResolvedOperations:
         all_ops = ResolvedOperations(
             upsert_operations=[],
@@ -1069,7 +1120,22 @@ class StreamingMemoryUpdater:
             shape_losses=shape_losses,
             patches_aside=patches_aside,
             silent_patches=silent_patches,
+            fields_apart=fields_apart,
         )
+
+
+def _apart_by_field(
+    apart: list[ResolvedOperation], schema: MemoryTypeSchema | None
+) -> list[tuple[str, list[Any], list[ResolvedOperation]]]:
+    """piqnyx (PLAN-forma, (б3)): the patches of one field each (`replaced_of_the_extraction`),
+    by the field they change: (field, its values, the patches)."""
+    names = [field.name for field in getattr(schema, "fields", None) or []]
+    groups: dict[str, list[ResolvedOperation]] = {}
+    for op in apart:
+        name = next((key for key in names if (op.memory_fields or {}).get(key) is not None), None)
+        if name is not None:
+            groups.setdefault(name, []).append(op)
+    return [(name, [op.memory_fields[name] for op in ops], ops) for name, ops in groups.items()]
 
 
 def split_request_by_merge_group(
@@ -1171,6 +1237,7 @@ async def merge_memory_operations(
     shape_losses: list[MergeLostParts] | None = None,
     patches_aside: list[MergePatchesAside] | None = None,
     silent_patches: list[MergeSilent] | None = None,
+    fields_apart: list[MergeFieldsApart] | None = None,
 ) -> ResolvedOperations:
     """Merge resolved memory operations by memory type/URI using patch context.
 
@@ -1194,6 +1261,11 @@ async def merge_memory_operations(
     a group whose address the model's answer does not name go there (`MergeSilent`), judged
     once the group has given the answer its addresses; the caller lays those that change the
     memory aside; the answer is not asked again. Without it -- as before.
+
+    piqnyx (PLAN-forma, «Поля правки по странице», (б3)): with `fields_apart`, the values of a
+    `replace` field the extraction's patches of an address disagree on, the merge answer giving
+    none, go there (`MergeFieldsApart`, a patch of that field alone a value); the caller lays them
+    aside. Without it -- as before (the file's value stays).
     """
 
     if operations.has_errors():
@@ -1308,11 +1380,25 @@ async def merge_memory_operations(
                 sums_of_the_extraction(
                     ops_list, merged.upsert_operations, registry.get(memory_type)
                 )
-                # (по проверяющему, 06.12) and a value the merge answer does not give, from
-                # the extraction's patches of the address.
-                replaced_of_the_extraction(
+                # (по проверяющему, 06.12; (а2), (б3)) and the values of `replace` fields
+                # against the extraction's patches of the address.
+                apart = replaced_of_the_extraction(
                     ops_list, merged.upsert_operations, registry.get(memory_type)
                 )
+                if apart and fields_apart is not None:
+                    for name, values, field_patches in _apart_by_field(
+                        apart, registry.get(memory_type)
+                    ):
+                        fields_apart.append(
+                            MergeFieldsApart(
+                                peer_id=peer_id,
+                                memory_type=memory_type,
+                                field=name,
+                                values=values,
+                                operations=field_patches,
+                                delete_files=[],
+                            )
+                        )
             merged_upserts.extend(merged.upsert_operations)
             merged_deletes.extend(merged.delete_file_contents)
             merged_delete_replacements.update(

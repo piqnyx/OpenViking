@@ -121,19 +121,30 @@ def sums_of_the_extraction(
 
 def replaced_of_the_extraction(
     input_operations: List[Any], merged_operations: List[Any], schema: Any
-) -> None:
-    """(по проверяющему, 06.12) Give each `replace` field the merge answer does not give (None)
-    the value the extraction's patches of its address give, when they all give one and the
-    same; they disagree, give none, or the address is none of theirs -- as it was (the file's
-    value stays). A value the merge answer gives is its own. A patch the group passed on
-    unmerged is not touched."""
+) -> List[Any]:
+    """(по проверяющему, 06.12; Vit's decision, (а2) and (б3)) The `replace` fields of the
+    merge's patches against the values the extraction's patches of the same address give:
+    - the merge answer gives none (None), the extraction's patches all give one and the same
+      -- that one;
+    - (а2) the merge answer gives the very value the file has, the extraction's patches all
+      give another one and the same -- that one (the merge does not see the conversation and
+      does not judge a change of a field: a value read from the file and given back is taken
+      for silence);
+    - (б3) the merge answer gives none, the extraction's patches give different values -- the
+      field stays (the file's value), and each value goes back as a patch of that field alone
+      (the other fields of the kind None: «no change»), one a value, for «unclassified»;
+    - a value of the merge's own (neither none nor the file's) -- its own; the file's value
+      given back while the extraction's patches disagree -- as it was (a question to Vit).
+    A patch the group passed on unmerged is not touched. Gives back the patches to lay aside."""
     names = [
         field.name
         for field in getattr(schema, "fields", None) or []
         if field.merge_op == MergeOp.REPLACE
     ]
+    apart: List[Any] = []
     if not names:
-        return
+        return apart
+    schema_names = [field.name for field in schema.fields]
     by_uri: Dict[str, List[Any]] = {}
     for op in input_operations or []:
         for uri in list(getattr(op, "uris", []) or []):
@@ -148,13 +159,36 @@ def replaced_of_the_extraction(
             for op in by_uri.get(uri, []):
                 if not any(op is seen for seen in matched):
                     matched.append(op)
+        old = getattr(merged, "old_memory_file_content", None)
         for name in names:
-            if (merged.memory_fields or {}).get(name) not in (None, ""):
+            answered = (merged.memory_fields or {}).get(name)
+            silent = answered in (None, "")
+            given_back = (
+                not silent
+                and old is not None
+                and name in (old.extra_fields or {})
+                and answered == old.extra_fields[name]
+            )
+            if not silent and not given_back:
                 continue
-            given = []
+            given: List[Any] = []
+            first_of: List[Any] = []
             for op in matched:
                 value = (op.memory_fields or {}).get(name)
                 if value not in (None, "") and value not in given:
                     given.append(value)
+                    first_of.append(op)
             if len(given) == 1:
-                merged.memory_fields[name] = given[0]
+                if silent or given[0] != answered:
+                    merged.memory_fields[name] = given[0]
+            elif len(given) > 1 and silent:
+                for value, op in zip(given, first_of, strict=True):
+                    fields = {
+                        key: item
+                        for key, item in (op.memory_fields or {}).items()
+                        if key not in schema_names
+                    }
+                    fields.update(dict.fromkeys(schema_names))
+                    fields[name] = value
+                    apart.append(op.model_copy(update={"memory_fields": fields}))
+    return apart

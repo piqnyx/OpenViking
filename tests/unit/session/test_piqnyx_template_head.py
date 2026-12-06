@@ -333,6 +333,33 @@ async def test_a_complaint_given_a_new_frequency_keeps_one_head_the_new_one(stan
     )
 
 
+@pytest.mark.asyncio
+async def test_a_head_drawn_with_a_field_the_file_does_not_keep_comes_off(stands):
+    """A complaint made with no frequency: the write drew `**Частота:** None` (the field was
+    None), but a field of no value is not written into the file -- read back, the file has no
+    frequency. The head of the old file is drawn as the write drew it, and comes off (по
+    проверяющему, 06.12)."""
+    patch = blocks("Соседи шумят.", "Соседи шумят.\nОпять ночью.")
+    stand = stands(
+        Door(
+            extraction=in_turn(
+                lambda r: answer(complaints=[noise("Соседи шумят.", None)]),
+                lambda r: answer(complaints=[noise(patch, "часто")]),
+            ),
+            merge=lambda r: answer(complaints=[noise(patch, "часто")]),
+        )
+    )
+    await edited(stand, 1, said(1, "шумят"), "t1")
+    assert body(stand.storage, NOISE) == "# Шум\n\n**Частота:** None\n\nСоседи шумят."
+    assert "frequency" not in MemoryFileUtils.read(stand.storage.files[NOISE]).extra_fields
+    await edited(stand, 2, said(2, "опять"), "t2")
+    await stand.close()
+
+    assert body(stand.storage, NOISE) == (
+        "# Шум\n\n**Частота:** часто\n\nСоседи шумят.\nОпять ночью."
+    )
+
+
 # 3. Text below the content.
 
 
@@ -503,6 +530,22 @@ def test_no_frame_when_the_template_does_not_hold_the_text_once_or_cannot_be_dra
         )
         is None
     )
+
+
+def test_the_old_frame_is_drawn_with_the_fields_the_file_does_not_keep_as_none():
+    from openviking.session.memory.piqnyx_template_head import text_without_frames
+
+    template = yaml.safe_load(COMPLAINTS_YAML)["content_template"]
+    old = MemoryFile(uri=NOISE, content="x", extra_fields={"subject": "noise", "title": "Шум"})
+    new = MemoryFile(
+        uri=NOISE,
+        content="# Шум\n\n**Частота:** None\n\nСоседи.",
+        extra_fields={"subject": "noise", "title": "Шум", "frequency": "часто"},
+    )
+    assert text_without_frames(new, template, extract_context=None, old_file=old) == "Соседи."
+    # A head drawn with the field undefined (a write whose fields lacked it) comes off too.
+    new.content = "# Шум\n\n**Частота:** {{ frequency }}\n\nСоседи."
+    assert text_without_frames(new, template, extract_context=None, old_file=old) == "Соседи."
 
 
 def test_only_whole_exact_copies_at_the_top_and_bottom_are_taken_off():

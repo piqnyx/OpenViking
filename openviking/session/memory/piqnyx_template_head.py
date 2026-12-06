@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from jinja2 import Environment, meta
+
 from openviking.session.memory.dataclass import MemoryFile
 from openviking.session.memory.utils.memory_file_utils import _template_link_target, _uri_basename
 from openviking.session.memory.utils.uri import render_template
@@ -130,4 +132,29 @@ def text_without_frames(
     frames = [template_frame(new_file, content_template, extract_context=extract_context)]
     if old_file is not None:
         frames.append(template_frame(old_file, content_template, extract_context=extract_context))
+        # (по проверяющему, 06.12) A field of no value is not written into the file
+        # (`memory_file_utils.py`, `clean_metadata`), though the write drew it as None: the old
+        # file's frame is drawn so too, the fields of the template the file does not keep None.
+        missing = _names_the_template_takes(content_template) - set(old_file.to_metadata())
+        if missing:
+            as_written = old_file.model_copy(
+                update={"extra_fields": {**old_file.extra_fields, **dict.fromkeys(missing)}}
+            )
+            frames.append(
+                template_frame(as_written, content_template, extract_context=extract_context)
+            )
     return without_frames(new_file.content, frames)
+
+
+# What the write gives a template besides the file's fields (`_drawn`).
+_GIVEN = {"content", "links", "backlinks", "source_uri", "uri_basename", "link_target"}
+
+
+def _names_the_template_takes(content_template: str) -> set:
+    """The fields a template takes from the file: the names it takes from outside, but those
+    the write gives itself and the context. A template that cannot be read -- none."""
+    try:
+        names = meta.find_undeclared_variables(Environment().parse(content_template))
+    except Exception:
+        return set()
+    return set(names) - _GIVEN - {"extract_context"}

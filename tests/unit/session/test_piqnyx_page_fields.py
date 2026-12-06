@@ -661,3 +661,99 @@ def test_an_empty_value_is_no_value_from_either_side():
         [status_at(RUN, ""), status_at(RUN, "daily")], [silent], schema
     )
     assert apart == [] and silent.memory_fields["status"] == "daily"
+
+
+# Второй проверяющий, п. 2, (А1): the merge's patch taken out whole -- the extraction's fields
+# are written all the same.
+
+MISSING_TEXT = "текста этого в файле нет"
+
+
+def merge_that_does_not_land(status):
+    """The merge's answer by the file's page: a text it will never find (every mend), the
+    status given (None, or the file's value back), no count."""
+
+    def answer_of(request):
+        return answer(
+            habits=[
+                {
+                    "page_id": page_of(request, RUN),
+                    "name": "run",
+                    "content": blocks(MISSING_TEXT, "что-то"),
+                    "status": status,
+                    "count": None,
+                }
+            ]
+        )
+
+    return answer_of
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [None, "weekly"])
+async def test_a_merge_patch_taken_out_whole_keeps_the_extractions_fields(stands, merged):
+    extraction = by_page("habits", RUN, status="daily", count=2)
+    stand = stands(Door(extraction=extraction, merge=merge_that_does_not_land(merged)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert extraction.by_page and stand.door.of(MERGE)
+    fields = fields_of(stand.storage, RUN)
+    assert (fields["status"], fields["count"]) == ("daily", 5)
+    # The text stays as it was; the blocks that did not land lie aside, as before -- and
+    # nothing else (no field of the extraction twice).
+    assert text_of(stand.storage, RUN) == "Бег."
+    laid = list(laid_aside(stand.storage).values())
+    assert len(laid) == 1 and MISSING_TEXT in laid[0].content
+
+
+@pytest.mark.asyncio
+async def test_a_dispute_over_a_merge_patch_taken_out_whole_goes_aside(stands):
+    import asyncio
+
+    from piqnyx_memory_stand import archive
+
+    from openviking.session.memory import StreamingMemoryUpdaterConfig
+
+    def by_what_is_said(request):
+        status = "monthly" if "вечером" in request.text else "daily"
+        try:
+            page = page_of(request, RUN)
+        except AssertionError:
+            page = 100
+        return answer(habits=[{"page_id": page, "name": "run", "status": status, "content": PATCH}])
+
+    stand = stands(Door(extraction=by_what_is_said, merge=merge_that_does_not_land(None)))
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+        max_wait_seconds=0.3, timer_check_interval_seconds=0.01
+    )
+
+    async def one(index, text):
+        return await stand.compressor.extract_long_term_memories(
+            messages=said(index, text),
+            ctx=stand.ctx,
+            session_id=f"s{index}",
+            strict_extract_errors=True,
+            archive_uri=archive(index),
+            allowed_memory_types={"habits"},
+            agent_evolution_enabled=False,
+        )
+
+    outcomes = await asyncio.gather(
+        one(1, "бег утром"), one(2, "бег вечером"), return_exceptions=True
+    )
+    await stand.close()
+
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    assert fields_of(stand.storage, RUN)["status"] == "weekly"
+    laid = list(laid_aside(stand.storage).values())
+    fields_words = sorted(
+        file.content.split("\n\n", 1)[1] for file in laid if MISSING_TEXT not in file.content
+    )
+    assert fields_words == [
+        'Поле status. Было: "weekly". Стало: "daily".',
+        'Поле status. Было: "weekly". Стало: "monthly".',
+    ]
+    assert any(MISSING_TEXT in file.content for file in laid)

@@ -58,6 +58,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
 from openviking.session.memory.piqnyx_page_fields import (
+    fields_of_taken_out,
     replaced_of_the_extraction,
     sums_of_the_extraction,
 )
@@ -1412,6 +1413,26 @@ async def merge_memory_operations(
                 apart = replaced_of_the_extraction(
                     ops_list, merged.upsert_operations, registry.get(memory_type)
                 )
+                # (второй проверяющий, п. 2; (А1)) a patch of the merge its loop took out whole
+                # loses no field of the extraction: a patch of the fields alone is written.
+                written, apart_of_taken_out = fields_of_taken_out(
+                    set_aside_of[group_key],
+                    merged.upsert_operations,
+                    ops_list,
+                    registry.get(memory_type),
+                )
+                if written:
+                    enforce_merge_group_peer_id(
+                        written,
+                        peer_id=peer_id,
+                        memory_type=memory_type,
+                        registry=registry,
+                        ctx=ctx,
+                    )
+                    _inherit_source_metadata_to_merged_operations(ops_list, written)
+                    ranges_of_the_extraction(ops_list, written)
+                    merged.upsert_operations.extend(written)
+                apart = apart + apart_of_taken_out
                 if apart and fields_apart is not None:
                     for dispute in _apart_by_field(apart, registry.get(memory_type)):
                         dispute.peer_id = peer_id

@@ -218,3 +218,55 @@ def _as_it_read_it(op: Any, name: str, value: Any) -> bool:
     read = getattr(op, "old_memory_file_content", None)
     fields = getattr(read, "extra_fields", None) or {}
     return name in fields and fields[name] == value
+
+
+def fields_of_taken_out(
+    set_aside: List[Any],
+    merged_operations: List[Any],
+    input_operations: List[Any],
+    schema: Any,
+) -> tuple:
+    """(второй проверяющий, п. 2; Vit's decision (А1), 06.12) The merge's patches its loop took
+    out whole (a «find and replace» that never landed, and nothing else the answer gives changes
+    the file -- `set_patches_aside`) lose the extraction's fields with them. For each address the
+    set-aside holds a patch of (`SetAsidePatch`) and the answer writes no more: one patch of the
+    fields alone -- the set-aside patch of the merge, its «find and replace» fields None (the
+    text is not touched: its blocks go aside as before), its `replace`/`sum` fields as the merge
+    answer gave them, then the extraction's by the same rules as any patch of the merge
+    (`sums_of_the_extraction`, `replaced_of_the_extraction`). Gives back the patches that change
+    the file (the loop's own judge, `_would_change`) and the patches of a dispute to lay aside."""
+    from openviking.session.memory.memory_updater import _same_batch_delete_conflict_key
+    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch, _would_change
+
+    patched = [
+        field.name
+        for field in getattr(schema, "fields", None) or []
+        if field.merge_op == MergeOp.PATCH
+    ]
+    answered = {
+        _same_batch_delete_conflict_key(uri)
+        for op in merged_operations or []
+        for uri in getattr(op, "uris", []) or []
+        if uri
+    }
+    made: List[Any] = []
+    seen: Set[str] = set()
+    for item in set_aside or []:
+        if not isinstance(item, SetAsidePatch):
+            continue
+        keys = [
+            _same_batch_delete_conflict_key(uri)
+            for uri in getattr(item.operation, "uris", []) or []
+            if uri
+        ]
+        if not keys or any(key in answered or key in seen for key in keys):
+            continue
+        seen.update(keys)
+        fields = dict(item.operation.memory_fields or {})
+        fields.update(dict.fromkeys(patched))
+        made.append(item.operation.model_copy(update={"memory_fields": fields}))
+    if not made:
+        return [], []
+    sums_of_the_extraction(input_operations, made, schema)
+    apart = replaced_of_the_extraction(input_operations, made, schema)
+    return [op for op in made if _would_change(op, schema)], apart

@@ -840,10 +840,12 @@ async def test_a_merge_patch_changing_nothing_keeps_the_extractions_fields_and_t
     assert texts[0].extra_fields["unclassified"]["why"] == (
         "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл не лёг"
     )
-    # (третий проверяющий, п. 2) and a WARNING tells of it.
+    # (третий проверяющий, п. 2) and a WARNING tells of it. (Changed by the second wave: a line
+    # a patch, its address, fields and case.)
     assert told == [
-        "[streaming_memory_updater] the merge patch of an address was taken out whole; the "
-        f"text of the extraction laid in unclassified: {[next(iter(laid_aside(stand.storage)))]}"
+        "[streaming_memory_updater] the merge brought no text of the extraction's patch of "
+        f"{RUN} to the file (field(s) ['content']; its merge patch was taken out whole); laid in "
+        f"unclassified: {next(iter(laid_aside(stand.storage)))}"
     ]
 
 
@@ -1079,3 +1081,252 @@ def test_the_extraction_loop_takes_a_value_given_back_as_read_for_no_change():
     assert resolved(TASKS_YAML, "tasks", TASK, "daily", **echo) == ("weekly", 2)
     # Without the setting: the value given back is written as a value, as before.
     assert resolved(HABITS_YAML, "habits", RUN, "weekly") == ("weekly", 2)
+
+
+# Третий проверяющий, волна 2 (Вит 06.12: «чинит всё»; п. 5 -- «да»): the text of the
+# extraction's patches, field by field -- what the merge did not bring to the file lies in
+# «unclassified», once.
+
+TWOS_YAML = (
+    HABITS_YAML.replace("memory_type: habits", "memory_type: twos").replace(
+        "/memories/habits", "/memories/twos"
+    )
+    + """  - name: note
+    type: string
+    description: Note.
+    merge_op: patch
+"""
+)
+TWO = f"{ROOT}/twos/run.md"
+NOTE_PATCH = blocks("Заметка.", "Заметка.\nНовое в заметке.")
+NOT_THERE = "текста этого в файле нет"
+NOT_BROUGHT = (
+    "ответ слияния не дал поле {fields} этого адреса или вернул его как было; "
+    "текст правки вытаскивания в файл не лёг"
+)
+TAKEN_OUT = "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл не лёг"
+
+
+class TwoStand(FieldsStand):
+    POLICY = {"memory_types": ["twos"], "working_memory": {"enabled": False}}
+
+    def __init__(self, monkeypatch, tmp_path, *, door):
+        super().__init__(monkeypatch, tmp_path, door=door)
+        (tmp_path / "templates" / "twos.yaml").write_text(TWOS_YAML, encoding="utf-8")
+        OpenVikingConfigSingleton.reset_instance()
+
+
+@pytest.fixture
+def two_stands(monkeypatch, tmp_path):
+    def make(door):
+        return TwoStand(monkeypatch, tmp_path, door=door)
+
+    yield make
+    OpenVikingConfigSingleton.reset_instance()
+
+
+def writes_aside(stand, monkeypatch):
+    """Every write to «unclassified»: the file, its mark's why, its words."""
+    writes = []
+    write = stand.storage.write_file
+
+    async def recording(uri, content, *args, **kwargs):
+        if "/unclassified/" in uri and uri.rsplit("/", 1)[-1].startswith("memory_"):
+            file = MemoryFileUtils.read(content, uri=uri)
+            words = file.content.split("\n\n", 1)[1]
+            writes.append((file.extra_fields["unclassified"]["why"], words))
+        return await write(uri, content, *args, **kwargs)
+
+    monkeypatch.setattr(stand.storage, "write_file", recording)
+    return writes
+
+
+def two_merge(content, note, status=None):
+    def answer_of(request):
+        return answer(
+            twos=[
+                {
+                    "page_id": page_of(request, TWO),
+                    "name": "run",
+                    "content": content,
+                    "note": note,
+                    "status": status,
+                    "count": None,
+                }
+            ]
+        )
+
+    return answer_of
+
+
+def two_extraction(request):
+    try:
+        page = page_of(request, TWO)
+    except AssertionError:
+        page = 100
+    return answer(twos=[{"page_id": page, "name": "run", "content": PATCH, "note": NOTE_PATCH}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "merge, aside",
+    [
+        # Both given back: the patch taken out whole, nothing of the merge laid -- the text of
+        # both fields, one record.
+        (two_merge(blocks("Бег.", "Бег."), blocks("Заметка.", "Заметка.")), [(TAKEN_OUT, ("Утром.", "Новое в заметке."))]),
+        # The merge's text of `content` laid aside (as it was, once), `note` given back: the
+        # note's text.
+        (
+            two_merge(blocks(NOT_THERE, "что-то"), blocks("Заметка.", "Заметка.")),
+            [(TAKEN_OUT, ("Новое в заметке.",)), ("не нашла текст", (NOT_THERE,))],
+        ),
+        # `content` lands, `note` given back or not given at all: the note's text.
+        (
+            two_merge(blocks("Бег.", "Бег.\nУтром."), blocks("Заметка.", "Заметка.")),
+            [(NOT_BROUGHT.format(fields="note"), ("Новое в заметке.",))],
+        ),
+        (
+            two_merge(blocks("Бег.", "Бег.\nУтром."), None),
+            [(NOT_BROUGHT.format(fields="note"), ("Новое в заметке.",))],
+        ),
+    ],
+    ids=["both-given-back", "content-aside-note-given-back", "note-given-back", "note-not-given"],
+)
+async def test_the_text_of_each_patch_field_the_merge_does_not_bring_lies_aside_once(
+    two_stands, monkeypatch, merge, aside
+):
+    stand = two_stands(Door(extraction=two_extraction, merge=merge))
+    writes = writes_aside(stand, monkeypatch)
+    stand.storage.files[TWO] = stored(
+        TWO, "Бег.", name="run", status="weekly", count=3, note="Заметка.", memory_type="twos"
+    )
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert stand.door.of(MERGE)
+    assert len(writes) == len(aside), writes
+    for why_words, words in aside:
+        [(why, laid)] = [write for write in writes if why_words in write[0]]
+        assert all(word in laid for word in words), laid
+    assert sum("Новое в заметке." in laid for _, laid in writes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own", [{"status": "daily"}, {"count": 5}], ids=["own-status", "own-count"]
+)
+async def test_the_text_a_merge_patch_gives_back_lies_aside_when_the_patch_stays(
+    stands, monkeypatch, own
+):
+    """The merge gives the text back as it is and a field of its own: the patch is written
+    (not taken out whole), the extraction's text lies aside."""
+
+    def merge(request):
+        return answer(
+            habits=[
+                {
+                    "page_id": page_of(request, RUN),
+                    "name": "run",
+                    "content": blocks("Бег.", "Бег."),
+                    "status": None,
+                    "count": None,
+                    **own,
+                }
+            ]
+        )
+
+    stand = stands(Door(extraction=by_page("habits", RUN, status="daily", count=2), merge=merge))
+    writes = writes_aside(stand, monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert text_of(stand.storage, RUN) == "Бег."
+    assert writes == [(NOT_BROUGHT.format(fields="content"), "Было:\n(ничего)\nСтало:\nУтром.")]
+
+
+@pytest.mark.asyncio
+async def test_one_extraction_with_no_fields_is_laid_once_with_one_warning(stands, monkeypatch):
+    """(п. 2) The merge gives the text back, the extraction changes no field: one record (no
+    second one by the way «no address»), one WARNING."""
+    stand = stands(Door(extraction=by_page("habits", RUN), merge=merge_that_changes_nothing(None)))
+    writes = writes_aside(stand, monkeypatch)
+    told = every_warning(monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    await stand.run(2, said(2, "бег"), "t2")
+    await stand.close()
+
+    assert writes == [(TAKEN_OUT, "Было:\n(ничего)\nСтало:\nУтром.")]
+    [line] = told
+    assert line.startswith(
+        f"[streaming_memory_updater] the merge brought no text of the extraction's patch of {RUN} "
+        "to the file (field(s) ['content']; its merge patch was taken out whole); laid in "
+        "unclassified: "
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dispute_without_a_delete_lays_the_values_and_the_text_once(stands, monkeypatch):
+    """(п. 2) Two extractions of one batch, the status disputed, the same text; the merge
+    gives the text back: two values of the dispute and the text once, nothing «no address» --
+    as with a delete of the file."""
+    import asyncio
+
+    from piqnyx_memory_stand import archive
+
+    from openviking.session.memory import StreamingMemoryUpdaterConfig
+
+    def by_what_is_said(request):
+        status = "monthly" if "вечером" in request.text else "daily"
+        try:
+            page = page_of(request, RUN)
+        except AssertionError:
+            page = 100
+        return answer(habits=[{"page_id": page, "name": "run", "status": status, "content": PATCH}])
+
+    stand = stands(Door(extraction=by_what_is_said, merge=merge_that_changes_nothing(None)))
+    writes = writes_aside(stand, monkeypatch)
+    stand.storage.files[RUN] = habit(RUN, memory_type="habits")
+    stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
+        max_wait_seconds=0.3, timer_check_interval_seconds=0.01
+    )
+
+    async def one(index, text):
+        return await stand.compressor.extract_long_term_memories(
+            messages=said(index, text),
+            ctx=stand.ctx,
+            session_id=f"s{index}",
+            strict_extract_errors=True,
+            archive_uri=archive(index),
+            allowed_memory_types={"habits"},
+            agent_evolution_enabled=False,
+        )
+
+    outcomes = await asyncio.gather(
+        one(1, "бег утром"), one(2, "бег вечером"), return_exceptions=True
+    )
+    await stand.close()
+
+    assert not any(isinstance(outcome, BaseException) for outcome in outcomes), outcomes
+    assert sorted(words for _, words in writes) == sorted(
+        [
+            'Поле status. Было: "weekly". Стало: "daily".',
+            'Поле status. Было: "weekly". Стало: "monthly".',
+            "Было:\n(ничего)\nСтало:\nУтром.",
+        ]
+    )
+    assert not any("нет адреса" in why for why, _ in writes)
+
+
+def every_warning(monkeypatch):
+    from openviking.session.memory import streaming_memory_updater as updater
+
+    told = []
+    warning = updater.logger.warning
+
+    def recording(message, *args, **kwargs):
+        told.append(message % args)
+        return warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(updater.logger, "warning", recording)
+    return told

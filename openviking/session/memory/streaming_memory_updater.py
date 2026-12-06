@@ -78,8 +78,11 @@ from openviking.session.memory.piqnyx_write_losses import (
     HeldDelete,
     SetAsidePatch,
     Source,
+    _left_out_words,
+    _patch_fields,
     failure_uris,
     failure_words,
+    left_out,
     set_aside_words,
     to_be_laid,
     unclassified_of_held_delete,
@@ -922,6 +925,17 @@ class StreamingMemoryUpdater:
                         intended_fields=fields,
                         details={
                             **details(group),
+                            # (третий проверяющий, волна 2, п. 3) the blocks that did not land.
+                            **(
+                                {
+                                    "blocks_not_laid": {
+                                        name: [block.model_dump() for block in blocks]
+                                        for name, blocks, _ in effect.missed
+                                    }
+                                }
+                                if effect.missed
+                                else {}
+                            ),
                             "extraction_id": extraction_id,
                             "trace_id": trace_id,
                             "peer_id": group.peer_id,
@@ -1949,13 +1963,20 @@ async def merge_one_memory_type_operations(
         # nothing; when they would change the memory, it is an answer that cannot be used,
         # asked again and then laid aside like any other. The words of the error are ours
         # alone: the step tells a storm from a refusal by the words of an error.
-        effects = await _patch_effects_on_the_memory(
-            operations,
-            delete_files,
-            schema=schema,
-            extract_context=extract_context,
-            ctx=ctx,
-        )
+        # (третий проверяющий, волна 2, п. 3) only what changes the memory: a block that cannot
+        # land is no reason to ask the merge again -- its words lie aside by the way «no
+        # address» (`_patch_effects_on_the_memory`, `missed`).
+        effects = [
+            effect
+            for effect in await _patch_effects_on_the_memory(
+                operations,
+                delete_files,
+                schema=schema,
+                extract_context=extract_context,
+                ctx=ctx,
+            )
+            if effect.changes
+        ]
         if effects:
             logger.warning(
                 "[streaming_memory_updater] memory merge of %s: the answer holds no operations, "
@@ -2133,13 +2154,20 @@ class _PatchEffect:
     """piqnyx (PLAN-neraz): what one patch of a group would do to the memory, as the write
     would do it: `write` -- make the file, which is not there; `edit` -- change the file that
     is there; `delete` -- remove the file that is there. `before` is that file as it is on
-    disk (`edit`, `delete`); `after` is the file the patch would leave (`write`, `edit`)."""
+    disk (`edit`, `delete`); `after` is the file the patch would leave (`write`, `edit`).
+
+    (третий проверяющий, волна 2, п. 3) `missed` -- the «find and replace» blocks the write
+    would not lay on that file (`left_out`), a field, its blocks and why each; `changes` --
+    whether the patch changes the memory at all (a patch of blocks that do not land changes
+    nothing, yet has words to keep)."""
 
     patch: ResolvedOperation | MemoryFile
     action: str
     uri: str | None
     before: MemoryFile | None
     after: MemoryFile | None
+    missed: list[tuple[str, list[Any], str]] = field(default_factory=list)
+    changes: bool = True
 
 
 def _held_fields(file: MemoryFile) -> dict[str, Any]:
@@ -2186,7 +2214,12 @@ async def _patch_effects_on_the_memory(
     field but the bookkeeping stay as they were. A delete changes the memory when its file is
     there. A patch whose file is on disk is an edit of it; one whose file is not there would
     make it, whole, as a new file. Anything else that breaks here is an error of ours and goes
-    up as it came."""
+    up as it came.
+
+    (третий проверяющий, волна 2, п. 3) A block the write would not lay on that file is no
+    «nothing»: a patch with such blocks is an effect too, its blocks in `missed` (judged as the
+    loop and the write judge them, `left_out`), `changes` telling whether it changes the memory
+    besides."""
     viking_fs = safe_get_viking_fs()
     effects: list[_PatchEffect] = []
     for op in operations:
@@ -2198,10 +2231,12 @@ async def _patch_effects_on_the_memory(
             schema=schema,
             extract_context=extract_context,
         )
-        if current is not None and _holds_the_same(current, after):
+        missed = _blocks_not_laid(op, current, schema)
+        changes = current is None or not _holds_the_same(current, after)
+        if not changes and not missed:
             continue
         action = "edit" if on_disk is not None else "write"
-        effects.append(_PatchEffect(op, action, uri, on_disk, after))
+        effects.append(_PatchEffect(op, action, uri, on_disk, after, missed, changes))
     for file in delete_files:
         current = await _memory_file_at(viking_fs, file.uri, ctx)
         if current is None:
@@ -2210,16 +2245,54 @@ async def _patch_effects_on_the_memory(
     return effects
 
 
+def _blocks_not_laid(
+    op: ResolvedOperation, current: MemoryFile | None, schema: MemoryTypeSchema | None
+) -> list[tuple[str, list[Any], str]]:
+    """piqnyx (третий проверяющий, волна 2, п. 3): the «find and replace» blocks of a patch the
+    write would not lay on `current` (None -- a new file, which takes the first block alone), a
+    field each, as the loop and the write judge them (`left_out`)."""
+    missed: list[tuple[str, list[Any], str]] = []
+    for field_def in _patch_fields(op, schema):
+        name = field_def.name
+        if current is None:
+            value = None
+        elif name == "content":
+            value = current.plain_content()
+        else:
+            value = (current.extra_fields or {}).get(name)
+        out = left_out(MergeOpFactory.from_field(field_def), value, op.memory_fields.get(name))
+        if out is not None:
+            missed.append((name, list(out.blocks), out.reason))
+    return missed
+
+
+def _missed_words(effect: _PatchEffect) -> list[str]:
+    """piqnyx (третий проверяющий, волна 2, п. 3): the blocks that would not land, every letter,
+    a field each, with why."""
+    parts: list[str] = []
+    for name, blocks, reason in effect.missed:
+        why = _left_out_words(name, reason, new_file=effect.before is None)
+        found = "\n\n".join(
+            f"Найти:\n{block.search}\nЗаменить на:\n{block.replace}" for block in blocks
+        )
+        parts.append(f"{why[:1].upper()}{why[1:]}:\n{found}")
+    return parts
+
+
 def _laid_aside_content(effect: _PatchEffect) -> tuple[str, dict[str, Any]]:
     """piqnyx (PLAN-neraz): what lies aside of one patch, and the fields its mark keeps for the
     code. A new file: the file as the write would make it. An edit: the edit itself, what was
     and what becomes (`_edit_words`), not a copy of the file. A delete: a short record that it
-    was proposed, and no fields -- the file stays in its place and nothing of it is copied."""
+    was proposed, and no fields -- the file stays in its place and nothing of it is copied.
+    (третий проверяющий, волна 2, п. 3) Then the blocks that would not land (`_missed_words`)."""
     if effect.action == "delete":
         return f"Предлагалось удалить {effect.uri}; файл оставлен на месте.", {}
     if effect.action == "edit":
-        return _edit_words(effect.before, effect.after), _held_fields(effect.after)
-    return effect.after.content, _held_fields(effect.after)
+        words = [_edit_words(effect.before, effect.after)]
+    else:
+        words = [effect.after.content]
+    words = [part for part in words + _missed_words(effect) if part]
+    return "\n\n".join(words), _held_fields(effect.after)
 
 
 def _edit_words(before: MemoryFile, after: MemoryFile) -> str:

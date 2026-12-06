@@ -1478,3 +1478,29 @@ async def test_a_block_of_the_extraction_that_does_not_land_lies_aside_in_its_wo
     assert laid_why.startswith(why)
     assert words == STALE_WORDS
     assert not any("nothing to lay aside" in line for line in told), told
+    [file] = laid_aside(stand.storage).values()
+    assert file.extra_fields["unclassified"]["details"]["blocks_not_laid"] == {
+        "content": [{"search": "Бег.", "replace": "Бег.\nУтром."}]
+    }
+
+
+def test_the_words_of_blocks_that_do_not_land():
+    """Every letter of each block, with why: a file that is there, a new file."""
+    from openviking.session.memory.dataclass import MemoryFile
+    from openviking.session.memory.merge_op.base import SearchReplaceBlock
+    from openviking.session.memory.piqnyx_write_losses import NEW_FILE, NOT_FOUND
+    from openviking.session.memory.streaming_memory_updater import _missed_words, _PatchEffect
+
+    first = SearchReplaceBlock(search="Бег.", replace="Бег.\nУтром.")
+    second = SearchReplaceBlock(search="Сон.", replace="Сон.\nРано.")
+    there = MemoryFile(uri=RUN, content="Ходьба.")
+    edit = _PatchEffect(None, "edit", RUN, there, there, [("content", [first, second], NOT_FOUND)], False)
+    assert _missed_words(edit) == [
+        "Правка «найди и замени» поля content не нашла текст в файле:\nНайти:\nБег.\n"
+        "Заменить на:\nБег.\nУтром.\n\nНайти:\nСон.\nЗаменить на:\nСон.\nРано."
+    ]
+    new = _PatchEffect(None, "write", RUN, None, there, [("content", [second], NEW_FILE)], True)
+    assert _missed_words(new) == [
+        "Новый файл: взят только первый блок правки поля content:\nНайти:\nСон.\n"
+        "Заменить на:\nСон.\nРано."
+    ]

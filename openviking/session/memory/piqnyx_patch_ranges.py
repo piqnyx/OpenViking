@@ -29,9 +29,11 @@ import copy
 from typing import Any, Dict, List
 
 _OWN = "_piqnyx_own_ranges"
-# The fields of a file the model of our loops is not shown when it reads the file (по
-# проверяющему, 06.12): shown a file's `ranges`, a model answering by its page could give them
-# back as its own -- the places of another extraction's messages.
+# The fields of a file the model of the extraction loop is not shown when it reads the file (по
+# проверяющему, 06.12; `compressor_v3.py` sets them on its provider alone): shown a file's
+# `ranges`, a model answering by its page could give them back as its own -- the places of
+# another extraction's messages. The merge's model is shown them: where the extraction's patches
+# of the address carry numbers, the merge's patch gets theirs (`ranges_of_the_extraction`).
 FIELDS_HIDDEN_FROM_THE_MODEL = ("ranges",)
 _NOT_KEPT = object()
 

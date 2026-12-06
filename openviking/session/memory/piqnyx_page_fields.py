@@ -154,6 +154,10 @@ def replaced_of_the_extraction(
             if uri:
                 by_uri.setdefault(uri, []).append(op)
     passed_on = {id(op) for op in input_operations or []}
+    # (третий проверяющий, п. 2) the (address, field) whose dispute is laid aside already: a
+    # second patch of the merge for the address has the same values (they are taken by the
+    # address) and lays none again.
+    disputed: Set[Any] = set()
     for merged in merged_operations or []:
         if id(merged) in passed_on:
             continue
@@ -162,6 +166,7 @@ def replaced_of_the_extraction(
             for op in by_uri.get(uri, []):
                 if not any(op is seen for seen in matched):
                     matched.append(op)
+        uris = [uri for uri in list(getattr(merged, "uris", []) or []) if uri]
         old = getattr(merged, "old_memory_file_content", None)
         for name in names:
             answered = (merged.memory_fields or {}).get(name)
@@ -188,6 +193,9 @@ def replaced_of_the_extraction(
                     merged.memory_fields[name] = given[0]
             elif len(given) > 1:
                 # (в2, Vit 06.12) the file's value given back is silence too.
+                if any((uri, name) in disputed for uri in uris):
+                    continue
+                disputed.update((uri, name) for uri in uris)
                 for value, op in zip(given, first_of, strict=True):
                     fields = {
                         key: item

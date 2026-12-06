@@ -354,7 +354,10 @@ def texts_not_brought(
     fields_of_the_kind = list(getattr(schema, "fields", None) or [])
     names = [field.name for field in fields_of_the_kind]
     patched = [field.name for field in fields_of_the_kind if field.merge_op == MergeOp.PATCH]
-    if not patched:
+    # (чтение до конца, 06.12) A kind with no «find and replace» field still has fields an
+    # address the merge deletes would lose: only a kind with no fields at all (no schema) has
+    # nothing to bring.
+    if not fields_of_the_kind:
         return []
 
     def keys_of(uris: Any) -> List[str]:
@@ -428,7 +431,12 @@ def texts_not_brought(
             [
                 name
                 for name in changeable
-                if own.get(name) not in (None, "")
+                if (
+                    own.get(name) not in (None, "")
+                    if name in replaced
+                    # (находка Ж) an addition of 0 changes no count.
+                    else _number(own.get(name)) not in (None, 0)
+                )
                 and not (name in replaced and _as_it_read_it(op, name, own.get(name)))
             ]
             if case == DELETED

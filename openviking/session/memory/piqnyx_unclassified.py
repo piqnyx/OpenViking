@@ -81,6 +81,9 @@ class Unclassified:
     intended_action: str = "write"
     intended_fields: Dict[str, Any] = field(default_factory=dict)
     details: Dict[str, Any] = field(default_factory=dict)
+    # (Вит 06.12, находка Д) the other sources of the very same thing: archive, session,
+    # extraction each; their messages are in `message_ids` with the first one's.
+    also_from: List[Dict[str, Optional[str]]] = field(default_factory=list)
 
 
 def memory_root_of(uri: Optional[str]) -> Optional[str]:
@@ -129,6 +132,23 @@ def _mark_words(item: Unclassified) -> str:
         origin.append(f"сессия {item.session_id}")
     if item.message_ids:
         origin.append(_messages_words(item.message_ids))
+    for other in item.also_from:
+        if (other.get("archive_uri"), other.get("session_id")) == (
+            item.archive_uri,
+            item.session_id,
+        ):
+            # The source already named is not named again.
+            continue
+        also = [
+            words
+            for words in (
+                f"архив {other['archive_uri']}" if other.get("archive_uri") else "",
+                f"сессия {other['session_id']}" if other.get("session_id") else "",
+            )
+            if words
+        ]
+        if also:
+            origin.append("также " + ", ".join(also))
     if origin:
         lines.append("Откуда: " + "; ".join(origin) + ".")
     intended = ", ".join(part for part in (item.intended_memory_type, item.intended_uri) if part)
@@ -147,6 +167,7 @@ def _mark(item: Unclassified, at: str) -> Dict[str, Any]:
         "archive_uri": item.archive_uri,
         "session_id": item.session_id,
         "message_ids": list(item.message_ids),
+        "also_from": [dict(other) for other in item.also_from],
         "intended": {
             "memory_type": item.intended_memory_type,
             "uri": item.intended_uri,

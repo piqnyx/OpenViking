@@ -46,7 +46,7 @@ from openviking.session.memory.memory_updater import (
     remap_stored_links,
     write_stored_links,
 )
-from openviking.session.memory.merge_op import MergeOpFactory
+from openviking.session.memory.merge_op import MergeOp, MergeOpFactory
 from openviking.session.memory.patch_merge_context_provider import (
     PatchMergeContextProvider,
     PatchMergePatch,
@@ -832,7 +832,24 @@ class StreamingMemoryUpdater:
                     "в файл не лёг"
                 )
             if group.case == DELETED:
-                return "ответ слияния удалил этот адрес; текст правки вытаскивания в файл не лёг"
+                # (находка З) what of the patch did not reach the file: its text, its fields, or
+                # both.
+                schema = (self.registry or create_default_registry()).get(group.memory_type)
+                texts = {
+                    field_def.name
+                    for field_def in getattr(schema, "fields", None) or []
+                    if field_def.merge_op == MergeOp.PATCH
+                }
+                text_too = any(name in texts for name in group.fields)
+                fields_too = any(name not in texts for name in group.fields)
+                what = (
+                    "текст и поля правки вытаскивания в файл не легли"
+                    if text_too and fields_too
+                    else "поля правки вытаскивания в файл не легли"
+                    if fields_too
+                    else "текст правки вытаскивания в файл не лёг"
+                )
+                return f"ответ слияния удалил этот адрес; {what}"
             fields = ", ".join(group.fields)
             if len(group.fields) == 1:
                 return (
@@ -926,6 +943,14 @@ class StreamingMemoryUpdater:
                         intended_uri=effect.uri,
                         intended_action=effect.action,
                         intended_fields=fields,
+                        also_from=[
+                            {
+                                "archive_uri": other_archive,
+                                "session_id": other_session,
+                                "extraction_id": other_extraction,
+                            }
+                            for _, other_extraction, other_archive, other_session, _ in also
+                        ],
                         details={
                             **details(group),
                             # (третий проверяющий, волна 2, п. 3) the blocks that did not land.

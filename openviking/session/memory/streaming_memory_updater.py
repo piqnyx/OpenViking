@@ -806,10 +806,30 @@ class StreamingMemoryUpdater:
                 return "the merge answer deletes the address"
             return "the merge answer does not give the field(s) or gives them back as they were"
 
+        def parts(group: MergeTextAside) -> tuple[bool, bool]:
+            """(находка З) Whether the fields not brought hold the text, other fields, or both."""
+            schema = (self.registry or create_default_registry()).get(group.memory_type)
+            texts = {
+                field_def.name
+                for field_def in getattr(schema, "fields", None) or []
+                if field_def.merge_op == MergeOp.PATCH
+            }
+            return (
+                any(name in texts for name in group.fields),
+                any(name not in texts for name in group.fields),
+            )
+
+        def brought(group: MergeTextAside) -> str:
+            text_too, fields_too = parts(group)
+            if text_too and fields_too:
+                return "brought neither the text nor the fields"
+            return "brought no fields" if fields_too else "brought no text"
+
         def nothing_to_lay(group: MergeTextAside) -> None:
             logger.warning(
-                "[streaming_memory_updater] the merge brought no text of the extraction's patch "
+                "[streaming_memory_updater] the merge %s of the extraction's patch "
                 "of %s to the file (field(s) %s; %s), and it changes nothing to lay aside",
+                brought(group),
                 where(group),
                 list(group.fields),
                 case_words(group),
@@ -817,8 +837,9 @@ class StreamingMemoryUpdater:
 
         def laid(group: MergeTextAside, uri: str) -> None:
             logger.warning(
-                "[streaming_memory_updater] the merge brought no text of the extraction's patch "
+                "[streaming_memory_updater] the merge %s of the extraction's patch "
                 "of %s to the file (field(s) %s; %s); laid in unclassified: %s",
+                brought(group),
                 where(group),
                 list(group.fields),
                 case_words(group),
@@ -834,14 +855,7 @@ class StreamingMemoryUpdater:
             if group.case == DELETED:
                 # (находка З) what of the patch did not reach the file: its text, its fields, or
                 # both.
-                schema = (self.registry or create_default_registry()).get(group.memory_type)
-                texts = {
-                    field_def.name
-                    for field_def in getattr(schema, "fields", None) or []
-                    if field_def.merge_op == MergeOp.PATCH
-                }
-                text_too = any(name in texts for name in group.fields)
-                fields_too = any(name not in texts for name in group.fields)
+                text_too, fields_too = parts(group)
                 what = (
                     "текст и поля правки вытаскивания в файл не легли"
                     if text_too and fields_too

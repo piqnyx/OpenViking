@@ -162,6 +162,9 @@ async def test_the_fields_alone_of_an_address_the_merge_deletes(
     assert mark["intended"]["action"] == "edit"
     for line in lines:
         assert line in file.content
+    # (мелочи после проверки) the WARNING says fields, not text.
+    [warning] = [line for line in told if "of the extraction's patch of" in line]
+    assert "the merge brought no fields of the extraction's patch of" in warning
 
 
 @pytest.mark.asyncio
@@ -209,6 +212,10 @@ async def test_the_same_patch_of_two_extractions_of_a_deleted_address_is_told_to
     assert {mark["session_id"], other["session_id"]} == {"s1", "s2"}
     origin = file.content.split("\n")[1]
     assert archive(1) in origin and archive(2) in origin
+    # (находка З, мелочи после проверки) both the text and the fields did not reach the file.
+    assert mark["why"] == (
+        "ответ слияния удалил этот адрес; текст и поля правки вытаскивания в файл не легли"
+    )
 
 
 @pytest.mark.asyncio
@@ -329,7 +336,41 @@ def test_the_mark_names_another_source_only_when_it_is_another():
         also_from=[
             {"archive_uri": "A1", "session_id": "s1", "extraction_id": "e2"},
             {"archive_uri": "A2", "session_id": "s2", "extraction_id": "e3"},
+            {"archive_uri": "A2", "session_id": "s2", "extraction_id": "e4"},
         ],
     )
     origin = _mark_words(item).split("\n")[1]
     assert origin == "Откуда: архив A1; сессия s1; также архив A2, сессия s2."
+
+
+def test_a_value_given_back_as_read_is_no_change_of_a_deleted_address():
+    """(находка Е, порча X2) A field the extraction's patch gives back as it read it in the file is
+    no change at an address the merge deletes -- checked by the patch's own read file, whatever
+    loop made the patch."""
+    from test_piqnyx_page_fields import HABITS_YAML, schema_of
+
+    from openviking.session.memory.dataclass import (
+        MemoryFile,
+        ResolvedOperation,
+        ResolvedOperations,
+    )
+    from openviking.session.memory.piqnyx_page_fields import texts_not_brought
+
+    def extraction(status):
+        op = ResolvedOperation(
+            memory_fields={"name": "run", "status": status, "count": None, "content": None},
+            memory_type="habits",
+            uris=[RUN],
+        )
+        op.old_memory_file_content = MemoryFile(
+            uri=RUN, content="Бег.", extra_fields={"name": "run", "status": "weekly", "count": 3}
+        )
+        return op
+
+    deleted = ResolvedOperations(
+        upsert_operations=[], delete_file_contents=[MemoryFile(uri=RUN, content="")], errors=[]
+    )
+    schema = schema_of(HABITS_YAML)
+    assert texts_not_brought([extraction("weekly")], deleted, [], [], schema) == []
+    [(patch, _, fields)] = texts_not_brought([extraction("daily")], deleted, [], [], schema)
+    assert fields == ["status"] and patch.memory_fields["status"] == "daily"

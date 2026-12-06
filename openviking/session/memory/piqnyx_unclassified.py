@@ -132,13 +132,13 @@ def _mark_words(item: Unclassified) -> str:
         origin.append(f"сессия {item.session_id}")
     if item.message_ids:
         origin.append(_messages_words(item.message_ids))
+    named = {(item.archive_uri, item.session_id)}
     for other in item.also_from:
-        if (other.get("archive_uri"), other.get("session_id")) == (
-            item.archive_uri,
-            item.session_id,
-        ):
-            # The source already named is not named again.
+        source = (other.get("archive_uri"), other.get("session_id"))
+        if source in named:
+            # A source already named is not named again.
             continue
+        named.add(source)
         also = [
             words
             for words in (

@@ -443,10 +443,12 @@ def laid_aside(storage):
 
 
 @pytest.mark.asyncio
-async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none(stands):
+@pytest.mark.parametrize("merged", [None, "weekly"])
+async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none(stands, merged):
     """(б3) Two extractions of one batch patch the file by its page, one with daily, one with
     monthly; the merge answer gives no status: the file keeps weekly, and each value lies in
-    «unclassified» as the change of that field alone, once."""
+    «unclassified» as the change of that field alone, once. (в2, Vit 06.12) The merge answer
+    giving the file's value back (weekly) is silence too: the same."""
     import asyncio
 
     from piqnyx_memory_stand import archive
@@ -462,7 +464,7 @@ async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none
         return answer(habits=[{"page_id": page, "name": "run", "status": status, "content": PATCH}])
 
     stand = stands(
-        Door(extraction=by_what_is_said, merge=merge_as_shown("habits", RUN, status=None))
+        Door(extraction=by_what_is_said, merge=merge_as_shown("habits", RUN, status=merged))
     )
     stand.storage.files[RUN] = habit(RUN, memory_type="habits")
     stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
@@ -527,8 +529,13 @@ def test_replace_values_against_the_file_on_functions():
         ("monthly", None),
     ]
     assert all(op.uris == [RUN] for op in apart)
-    # The border: the file's value given back while the extraction disagrees -- as it was
-    # (a question to Vit), nothing set aside.
+    # (в2, Vit 06.12) The file's value given back while the extraction disagrees -- silence
+    # too: the field as the file has it, each value aside.
     border = merged("weekly")
-    assert replaced_of_the_extraction(inputs, [border], schema) == []
+    apart = replaced_of_the_extraction(inputs, [border], schema)
     assert border.memory_fields["status"] == "weekly"
+    assert [op.memory_fields["status"] for op in apart] == ["daily", "monthly"]
+    # A value of the merge's own while the extraction disagrees: its own, nothing aside.
+    own = merged("yearly")
+    assert replaced_of_the_extraction(inputs, [own], schema) == []
+    assert own.memory_fields["status"] == "yearly"

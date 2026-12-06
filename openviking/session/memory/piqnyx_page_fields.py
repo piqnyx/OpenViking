@@ -133,8 +133,9 @@ def replaced_of_the_extraction(
     - (б3) the merge answer gives none, the extraction's patches give different values -- the
       field stays (the file's value), and each value goes back as a patch of that field alone
       (the other fields of the kind None: «no change»), one a value, for «unclassified»;
-    - a value of the merge's own (neither none nor the file's) -- its own; the file's value
-      given back while the extraction's patches disagree -- as it was (a question to Vit).
+    - (в2, Vit 06.12) the merge answer gives the file's value back, the extraction's patches
+      give different values -- silence too: as in (б3);
+    - a value of the merge's own (neither none nor the file's) -- its own.
     A patch the group passed on unmerged is not touched. Gives back the patches to lay aside."""
     names = [
         field.name
@@ -181,7 +182,8 @@ def replaced_of_the_extraction(
             if len(given) == 1:
                 if silent or given[0] != answered:
                     merged.memory_fields[name] = given[0]
-            elif len(given) > 1 and silent:
+            elif len(given) > 1:
+                # (в2, Vit 06.12) the file's value given back is silence too.
                 for value, op in zip(given, first_of, strict=True):
                     fields = {
                         key: item

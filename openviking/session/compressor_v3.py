@@ -214,6 +214,9 @@ class SessionCompressorV3:
             # piqnyx (PLAN-forma, кусок 4): a «find and replace» patch that does not land is
             # mended the main time and three more (the step's own numbers), then set aside.
             patch_repairs_then_aside=_the_steps_quick_repeats()[0],
+            # piqnyx (PLAN-forma, «Поля правки по странице»): a patch by a file's page keeps
+            # the model's `replace` and `sum` values.
+            page_fields_from_the_model=True,
         )
 
     def _get_or_create_updater(self, registry, transaction_handle=None) -> MemoryUpdater:

@@ -57,6 +57,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
     unclassified_of_loss,
 )
 from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
+from openviking.session.memory.piqnyx_page_fields import sums_of_the_extraction
 from openviking.session.memory.piqnyx_patch_ranges import (
     drawing_context_of,
     ranges_of_the_extraction,
@@ -1297,6 +1298,12 @@ async def merge_memory_operations(
             # piqnyx (PLAN-forma, «Дата шапки дневника», В2): and the extraction's numbers of
             # messages, by the same address.
             ranges_of_the_extraction(ops_list, merged.upsert_operations)
+            if patches_aside is not None:
+                # piqnyx (PLAN-forma, «Поля правки по странице»): a count is the additions of
+                # the extraction's patches of the address, not the total the merge was shown.
+                sums_of_the_extraction(
+                    ops_list, merged.upsert_operations, registry.get(memory_type)
+                )
             merged_upserts.extend(merged.upsert_operations)
             merged_deletes.extend(merged.delete_file_contents)
             merged_delete_replacements.update(
@@ -1628,6 +1635,9 @@ async def merge_one_memory_type_operations(
         # piqnyx (PLAN-forma, кусок 4): asks to mend a patch by the step's own numbers, when the
         # caller lays aside what still does not land.
         patch_repairs_then_aside=(_the_steps_quick_repeats()[0] if set_aside is not None else None),
+        # piqnyx (PLAN-forma, «Поля правки по странице»): so does a patch by a file's page keep
+        # the model's `replace` and `sum` values.
+        page_fields_from_the_model=set_aside is not None,
     )
     merged, _ = await orchestrator.run()
     merged = merged or ResolvedOperations(upsert_operations=[], delete_file_contents=[], errors=[])

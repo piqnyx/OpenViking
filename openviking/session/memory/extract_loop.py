@@ -22,6 +22,7 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.memory_isolation_handler import MemoryIsolationHandler
 from openviking.session.memory.merge_op import MergeOp
+from openviking.session.memory.piqnyx_page_fields import fields_kept_from_the_file
 from openviking.session.memory.piqnyx_patch_ranges import keep_own_ranges
 from openviking.session.memory.piqnyx_write_losses import (
     SetAsidePatch,
@@ -109,6 +110,7 @@ class ExtractLoop:
         thinking: bool = False,
         unusable_answer_as: Optional[str] = None,
         patch_repairs_then_aside: Optional[int] = None,
+        page_fields_from_the_model: bool = False,
     ):
         """
         Initialize the ExtractLoop.
@@ -129,6 +131,10 @@ class ExtractLoop:
                 still does not land is taken out of the operations and kept in
                 `patches_set_aside` for the step to lay aside. None, as by default, keeps
                 upstream's way: one ask, and the patch goes on as it is.
+            page_fields_from_the_model: piqnyx (PLAN-forma, «Поля правки по странице»): a
+                patch by a file's page takes from the file only the `immutable` fields and
+                those of the address; `replace` and `sum` stay the model's. False, as by
+                default, keeps upstream's way: every field but the patched ones from the file.
         """
         self.vlm = vlm
         self.viking_fs = viking_fs or get_viking_fs()
@@ -139,6 +145,7 @@ class ExtractLoop:
         self.thinking = bool(thinking)
         self.unusable_answer_as = unusable_answer_as
         self.patch_repairs_then_aside = patch_repairs_then_aside
+        self.page_fields_from_the_model = page_fields_from_the_model
         # piqnyx (PLAN-forma, кусок 4): the patches the last run took out of its operations.
         self.patches_set_aside: List[SetAsidePatch] = []
         # Use provided isolation_handler or create one in run()
@@ -540,6 +547,9 @@ The final output of the model must strictly follow the JSON Schema format shown 
                                 for field in schema.fields
                                 if field.merge_op != MergeOp.PATCH
                             }
+                            if getattr(self, "page_fields_from_the_model", False):
+                                # piqnyx (PLAN-forma, «Поля правки по странице»).
+                                immutable_fields = fields_kept_from_the_file(schema)
                             # piqnyx (PLAN-forma, «Дата шапки дневника», В2): the patch's own
                             # numbers of messages, before the file's are copied over them.
                             keep_own_ranges(resolved_op)

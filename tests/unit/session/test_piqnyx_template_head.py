@@ -290,9 +290,9 @@ def complaint_stand(stands, merge_page):
 
 @pytest.mark.asyncio
 async def test_a_complaint_patched_on_its_page_keeps_one_head(stands):
-    """A patch addressed by the file's page keeps every field but the patched ones as the file
-    has them (upstream, `extract_loop.py`: the fields not `patch` are copied from the file) --
-    the frequency stays; the head is one."""
+    """A patch addressed by the file's page: the head is one, the new frequency in it.
+    (Changed 06.12 with «Поля правки по странице»: before it, such a patch took every field but
+    the patched ones from the file, and the frequency stayed.)"""
     stand = complaint_stand(stands, lambda r: page_of(r, NOISE))
     await edited(stand, 1, said(1, "шумят"), "t1")
     assert body(stand.storage, NOISE) == "# Шум\n\n**Частота:** редко\n\nСоседи шумят."
@@ -300,7 +300,7 @@ async def test_a_complaint_patched_on_its_page_keeps_one_head(stands):
     await stand.close()
 
     assert body(stand.storage, NOISE) == (
-        "# Шум\n\n**Частота:** редко\n\nСоседи шумят.\nОпять ночью."
+        "# Шум\n\n**Частота:** часто\n\nСоседи шумят.\nОпять ночью."
     )
 
 

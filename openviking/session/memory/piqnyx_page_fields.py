@@ -1,0 +1,119 @@
+# piqnyx: a patch by a file's page keeps the values the model gives for the fields a template
+# replaces or adds up (PLAN-forma, «Поля правки по странице»).
+# SPDX-License-Identifier: AGPL-3.0
+"""A patch the model addresses by a file's page (the merge's always are) gets the file's
+fields copied over its own (`extract_loop.py`, upstream): every field but the «find and
+replace» ones. A `replace` field kept the file's value, the model's was thrown away; a `sum`
+field got the file's value added to itself.
+
+Vit's decision of 06.12 (А), for our loops (the loop's setting `page_fields_from_the_model`;
+upstream's way without it):
+- from the file come the `immutable` fields and the fields the address is made of (the merge
+  counts the address of its patches from their fields again, `_uris_for_merge_group_operation`:
+  a changed field of the address would move the file); `replace` and `sum` are the model's;
+  a field the model does not give is None, and the write keeps the file's value;
+- through the merge, a `sum` is the sum of the additions of the extraction's patches of the
+  same address (the merge model is shown the total after the patch, not the addition); an
+  address no extraction patch had -- the merge model's number.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Set
+
+from jinja2 import Environment, meta
+
+from openviking.session.memory.merge_op import MergeOp
+
+
+def _names_in(template: Optional[str]) -> Set[str]:
+    """The names a template takes from outside; ValueError if it cannot be read."""
+    if not template:
+        return set()
+    try:
+        return set(meta.find_undeclared_variables(Environment().parse(template)))
+    except Exception as error:
+        raise ValueError(str(error)) from error
+
+
+def fields_kept_from_the_file(schema: Any) -> Set[str]:
+    """The fields a patch by the file's page takes from the file: the `immutable` ones and
+    those of the address. A template of the address that cannot be read -- every field but
+    the «find and replace» ones, as upstream takes them."""
+    not_patched = {field.name for field in schema.fields if field.merge_op != MergeOp.PATCH}
+    try:
+        address = _names_in(schema.filename_template) | _names_in(schema.directory)
+    except ValueError:
+        return not_patched
+    return {
+        field.name
+        for field in schema.fields
+        if field.merge_op == MergeOp.IMMUTABLE
+        or (field.name in not_patched and field.name in address)
+    }
+
+
+def _number(value: Any) -> Optional[Any]:
+    """An addition as the write adds it (`merge_op/sum.py`); None -- none."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def sums_of_the_extraction(
+    input_operations: List[Any], merged_operations: List[Any], schema: Any
+) -> None:
+    """Give each `sum` field of each patch of the merge the sum of the additions of the
+    extraction's patches of its address (None if they gave none); a patch of an address none
+    of them had keeps the merge model's number. A patch the group passed on unmerged (no merge:
+    the very patch of the extraction) keeps its own addition; a second patch of the merge for
+    an address already given the additions gets none (they are added once)."""
+    names = [
+        field.name
+        for field in getattr(schema, "fields", None) or []
+        if field.merge_op == MergeOp.SUM
+    ]
+    if not names:
+        return
+    by_uri: Dict[str, List[Any]] = {}
+    for op in input_operations or []:
+        for uri in list(getattr(op, "uris", []) or []):
+            if uri:
+                by_uri.setdefault(uri, []).append(op)
+    additions_of = {
+        id(op): {name: _number((op.memory_fields or {}).get(name)) for name in names}
+        for op in input_operations or []
+    }
+    given: set = set()
+    for merged in merged_operations or []:
+        if id(merged) in additions_of:
+            continue
+        matched: List[Any] = []
+        for uri in list(getattr(merged, "uris", []) or []):
+            for op in by_uri.get(uri, []):
+                if not any(op is seen for seen in matched):
+                    matched.append(op)
+        if not matched:
+            continue
+        uris = [uri for uri in list(getattr(merged, "uris", []) or []) if uri]
+        if any(uri in given for uri in uris):
+            for name in names:
+                merged.memory_fields[name] = None
+            continue
+        given.update(uris)
+        for name in names:
+            additions = [
+                additions_of[id(op)][name]
+                for op in matched
+                if additions_of[id(op)][name] is not None
+            ]
+            merged.memory_fields[name] = sum(additions) if additions else None

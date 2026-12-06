@@ -245,6 +245,9 @@ def test_the_fields_taken_from_the_file_are_the_immutable_ones_and_those_of_the_
 
     assert fields_kept_from_the_file(schema_of(HABITS_YAML)) == {"name"}
     assert fields_kept_from_the_file(schema_of(TASKS_YAML)) == {"name", "status"}
+    # An immutable field outside the address too.
+    fixed = schema_of(HABITS_YAML.replace('"{{ name }}.md"', '"run.md"'))
+    assert fields_kept_from_the_file(fixed) == {"name"}
     diary = schema_of(
         HABITS_YAML.replace('"{{ name }}.md"', '"{{ extract_context.get_year(count) }}/x.md"')
     )
@@ -264,12 +267,19 @@ def test_the_count_of_a_merge_is_the_sum_of_the_extraction_additions_of_its_addr
 
     schema = schema_of(HABITS_YAML)
     other = f"{ROOT}/habits/walk.md"
-    inputs = [op_at(RUN, 2), op_at(RUN, "3"), op_at(RUN, None), op_at(other, 1.5), op_at(other, 1)]
+    inputs = [
+        op_at(RUN, 2),
+        op_at(RUN, "3"),
+        op_at(RUN, None),
+        op_at(other, 1.5),
+        op_at(other, 1),
+        op_at(other, "0.5"),
+    ]
     run, walk, nowhere = op_at(RUN, 99), op_at(other, 99), op_at(f"{ROOT}/habits/x.md", 7)
     sums_of_the_extraction(inputs, [run, walk, nowhere], schema)
 
     assert run.memory_fields["count"] == 5
-    assert walk.memory_fields["count"] == 2.5
+    assert walk.memory_fields["count"] == 3.0
     # An address no extraction patch had: the merge model's number.
     assert nowhere.memory_fields["count"] == 7
     # The extraction's patches of the address gave no addition: none.
@@ -328,3 +338,26 @@ def test_upstreams_loop_takes_every_field_but_the_patched_from_the_file_as_befor
 
     assert resolved() == ("run", "weekly", 3)
     assert resolved(page_fields_from_the_model=True) == ("run", "daily", 2)
+
+
+def test_patches_a_group_passes_on_unmerged_keep_their_own_additions():
+    """A group with no merge (a kind that only adds, a new file, a patch that changes nothing)
+    passes the extraction's patches on as they are: each keeps its own addition, or a file
+    patched twice would be given each addition twice."""
+    from openviking.session.memory.piqnyx_page_fields import sums_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    first, second = op_at(RUN, 2), op_at(RUN, 3)
+    sums_of_the_extraction([first, second], [first, second], schema)
+
+    assert (first.memory_fields["count"], second.memory_fields["count"]) == (2, 3)
+
+
+def test_two_merge_patches_of_one_address_add_the_extraction_additions_once():
+    from openviking.session.memory.piqnyx_page_fields import sums_of_the_extraction
+
+    schema = schema_of(HABITS_YAML)
+    one, two = op_at(RUN, 9), op_at(RUN, 9)
+    sums_of_the_extraction([op_at(RUN, 2), op_at(RUN, 3)], [one, two], schema)
+
+    assert (one.memory_fields["count"], two.memory_fields["count"]) == (5, None)

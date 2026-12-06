@@ -232,6 +232,10 @@ class MergeFieldsApart:
     values: list[Any]
     operations: list[ResolvedOperation]
     delete_files: list[MemoryFile]
+    # (второй проверяющий, п. 4) the file the dispute is of, and whether the merge answer gave
+    # the field none ("none") or gave the file's value back ("given back").
+    uri: str | None = None
+    merge_answer: str = "none"
 
 
 @dataclass(slots=True)
@@ -725,19 +729,30 @@ class StreamingMemoryUpdater:
             requests,
             why=lambda group: (
                 f"правки вытаскивания одного адреса дают разные значения поля {group.field}; "
-                "ответ слияния его не дал"
+                + (
+                    "ответ слияния повторил значение поля из файла"
+                    if group.merge_answer == "given back"
+                    else "ответ слияния его не дал"
+                )
             ),
             details=lambda group: {"field": group.field, "values": list(group.values)},
             nothing_to_lay=lambda group: None,
         )
         if not entries:
             return []
-        logger.warning(
-            "[streaming_memory_updater] the extraction's patches disagree on a field the merge "
-            "answer does not give; %d value(s) laid in unclassified: %s",
-            len(uris),
-            list(dict.fromkeys(uris)),
-        )
+        for group in fields_apart:
+            logger.warning(
+                "[streaming_memory_updater] the extraction's patches of %s disagree on the field "
+                "%s, the merge answer %s; laid in unclassified: %s",
+                group.uri,
+                group.field,
+                (
+                    "gives the file's value back"
+                    if group.merge_answer == "given back"
+                    else "does not give it"
+                ),
+                list(group.values),
+            )
         return entries
 
     async def _lay_the_effects_aside(
@@ -1125,16 +1140,29 @@ class StreamingMemoryUpdater:
 
 def _apart_by_field(
     apart: list[ResolvedOperation], schema: MemoryTypeSchema | None
-) -> list[tuple[str, list[Any], list[ResolvedOperation]]]:
-    """piqnyx (PLAN-forma, (б3)): the patches of one field each (`replaced_of_the_extraction`),
-    by the field they change: (field, its values, the patches)."""
-    names = [field.name for field in getattr(schema, "fields", None) or []]
-    groups: dict[str, list[ResolvedOperation]] = {}
+) -> list[MergeFieldsApart]:
+    """piqnyx (PLAN-forma, (б3); второй проверяющий, п. 4): the patches of one field each
+    (`replaced_of_the_extraction`), by the dispute they are of -- the file, the field, what the
+    merge answer gave -- each a group with its own values (peer and kind left to the caller)."""
+    del schema
+    groups: dict[tuple[Any, str, str], list[ResolvedOperation]] = {}
     for op in apart:
-        name = next((key for key in names if (op.memory_fields or {}).get(key) is not None), None)
-        if name is not None:
-            groups.setdefault(name, []).append(op)
-    return [(name, [op.memory_fields[name] for op in ops], ops) for name, ops in groups.items()]
+        dispute = getattr(op, "_piqnyx_dispute", None)
+        if dispute is not None:
+            groups.setdefault(dispute, []).append(op)
+    return [
+        MergeFieldsApart(
+            peer_id=None,
+            memory_type="",
+            field=name,
+            values=[op.memory_fields[name] for op in ops],
+            operations=ops,
+            delete_files=[],
+            uri=uri,
+            merge_answer=merge_answer,
+        )
+        for (uri, name, merge_answer), ops in groups.items()
+    ]
 
 
 def split_request_by_merge_group(
@@ -1385,19 +1413,10 @@ async def merge_memory_operations(
                     ops_list, merged.upsert_operations, registry.get(memory_type)
                 )
                 if apart and fields_apart is not None:
-                    for name, values, field_patches in _apart_by_field(
-                        apart, registry.get(memory_type)
-                    ):
-                        fields_apart.append(
-                            MergeFieldsApart(
-                                peer_id=peer_id,
-                                memory_type=memory_type,
-                                field=name,
-                                values=values,
-                                operations=field_patches,
-                                delete_files=[],
-                            )
-                        )
+                    for dispute in _apart_by_field(apart, registry.get(memory_type)):
+                        dispute.peer_id = peer_id
+                        dispute.memory_type = memory_type
+                        fields_apart.append(dispute)
             merged_upserts.extend(merged.upsert_operations)
             merged_deletes.extend(merged.delete_file_contents)
             merged_delete_replacements.update(

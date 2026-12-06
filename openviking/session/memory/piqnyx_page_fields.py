@@ -196,8 +196,21 @@ def replaced_of_the_extraction(
                     }
                     fields.update(dict.fromkeys(schema_names))
                     fields[name] = value
-                    apart.append(op.model_copy(update={"memory_fields": fields}))
+                    patch = op.model_copy(update={"memory_fields": fields})
+                    # (второй проверяющий, п. 4) which dispute: the file, the field, and whether
+                    # the merge answer gave none or the file's value back.
+                    patch._piqnyx_dispute = (
+                        _first_uri(merged),
+                        name,
+                        "given back" if given_back else "none",
+                    )
+                    apart.append(patch)
     return apart
+
+
+def _first_uri(op: Any) -> Any:
+    uris = [uri for uri in list(getattr(op, "uris", []) or []) if uri]
+    return uris[0] if uris else None
 
 
 def _as_it_read_it(op: Any, name: str, value: Any) -> bool:

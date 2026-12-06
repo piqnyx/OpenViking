@@ -56,6 +56,7 @@ from openviking.session.memory.piqnyx_answer_shape import (
     LossyAnswer,
     unclassified_of_loss,
 )
+from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
 from openviking.session.memory.piqnyx_template_head import text_without_frames
 from openviking.session.memory.piqnyx_unclassified import (
     Unclassified,
@@ -1035,8 +1036,14 @@ class StreamingMemoryUpdater:
             resolved_links=[],
             delete_replacements={},
         )
-        for request in requests:
-            ops = request.operations
+        # piqnyx (PLAN-forma, «Дата шапки дневника», В1): the merge and its write count
+        # `ranges` in the glued messages of the requests; a batch of several requests gets
+        # each patch's numbers moved to its request's place there (copies).
+        if len(requests) > 1:
+            operations_of_requests = operations_in_one_list(requests)
+        else:
+            operations_of_requests = [request.operations for request in requests]
+        for ops in operations_of_requests:
             all_ops.upsert_operations.extend(list(ops.upsert_operations or []))
             all_ops.delete_file_contents.extend(list(ops.delete_file_contents or []))
             all_ops.errors.extend(list(ops.errors or []))

@@ -433,6 +433,22 @@ async def test_a_merge_answer_giving_the_files_value_back_is_taken_for_silence(
     assert fields_of(stand.storage, RUN)["status"] == landed
 
 
+def warnings_of(monkeypatch):
+    """The WARNINGs of the batcher, as written."""
+    from openviking.session.memory import streaming_memory_updater as updater
+
+    told = []
+    warning = updater.logger.warning
+
+    def recording(message, *args, **kwargs):
+        if "disagree on the field" in message or "taken out whole" in message:
+            told.append(message % args)
+        return warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(updater.logger, "warning", recording)
+    return told
+
+
 def laid_aside(storage):
     prefix = f"{ROOT}/unclassified/"
     return {
@@ -444,7 +460,9 @@ def laid_aside(storage):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merged", [None, "weekly"])
-async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none(stands, merged):
+async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none(
+    stands, merged, monkeypatch
+):
     """(б3) Two extractions of one batch patch the file by its page, one with daily, one with
     monthly; the merge answer gives no status: the file keeps weekly, and each value lies in
     «unclassified» as the change of that field alone, once. (в2, Vit 06.12) The merge answer
@@ -466,6 +484,7 @@ async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none
     stand = stands(
         Door(extraction=by_what_is_said, merge=merge_as_shown("habits", RUN, status=merged))
     )
+    told = warnings_of(monkeypatch)
     stand.storage.files[RUN] = habit(RUN, memory_type="habits")
     stand.compressor.streaming_memory_updater_config = StreamingMemoryUpdaterConfig(
         max_wait_seconds=0.3, timer_check_interval_seconds=0.01
@@ -491,6 +510,12 @@ async def test_extraction_patches_disagreeing_go_aside_when_the_merge_gives_none
     assert len(stand.door.of(MERGE)) == 1
     assert fields_of(stand.storage, RUN)["status"] == "weekly"
     laid = laid_aside(stand.storage)
+    # (третий проверяющий, п. 2) and a WARNING tells of it: the file, the field, the answer.
+    answer_told = "gives the file's value back" if merged else "does not give it"
+    assert told == [
+        f"[streaming_memory_updater] the extraction's patches of {RUN} disagree on the field "
+        f"status, the merge answer {answer_told}; laid in unclassified: ['daily', 'monthly']"
+    ]
     words = sorted(file.content.split("\n\n", 1)[1] for file in laid.values())
     assert words == [
         'Поле status. Было: "weekly". Стало: "daily".',
@@ -792,9 +817,12 @@ def merge_that_changes_nothing(status, delete=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delete", [False, True])
-async def test_a_merge_patch_changing_nothing_keeps_the_extractions_fields_and_text(stands, delete):
+async def test_a_merge_patch_changing_nothing_keeps_the_extractions_fields_and_text(
+    stands, delete, monkeypatch
+):
     extraction = by_page("habits", RUN, status="daily", count=2)
     stand = stands(Door(extraction=extraction, merge=merge_that_changes_nothing(None, delete)))
+    told = warnings_of(monkeypatch)
     stand.storage.files[RUN] = habit(RUN, memory_type="habits")
     await stand.run(2, said(2, "бег"), "t2")
     await stand.close()
@@ -812,3 +840,155 @@ async def test_a_merge_patch_changing_nothing_keeps_the_extractions_fields_and_t
     assert texts[0].extra_fields["unclassified"]["why"] == (
         "правку слияния этого адреса цикл вынул целиком; текст правки вытаскивания в файл не лёг"
     )
+    # (третий проверяющий, п. 2) and a WARNING tells of it.
+    assert told == [
+        "[streaming_memory_updater] the merge patch of an address was taken out whole; the "
+        f"text of the extraction laid in unclassified: {[next(iter(laid_aside(stand.storage)))]}"
+    ]
+
+
+# Третий проверяющий, п. 2: the patch of the fields of a merge patch taken out whole, on
+# functions; the three lines it goes through in `merge_memory_operations`; the dispute's values
+# once; the WARNINGs.
+
+
+def taken_whole(uri):
+    """A merge patch its loop took out whole: no field given but the text's, the file read."""
+    from openviking.session.memory.dataclass import MemoryFile, ResolvedOperation
+
+    op = ResolvedOperation(
+        memory_fields={"name": "run", "status": None, "count": None, "content": "Бег."},
+        memory_type="habits",
+        uris=[uri],
+    )
+    op.old_memory_file_content = MemoryFile(
+        uri=uri, content="Бег.", extra_fields={"name": "run", "status": "weekly", "count": 3}
+    )
+    return op
+
+
+def extraction_at(uri, status, count, text):
+    from openviking.session.memory.dataclass import ResolvedOperation
+
+    return ResolvedOperation(
+        memory_fields={"name": "run", "status": status, "count": count, "content": text},
+        memory_type="habits",
+        uris=[uri],
+    )
+
+
+def test_the_fields_of_a_merge_patch_taken_out_whole_on_functions():
+    from openviking.session.memory.piqnyx_page_fields import fields_of_taken_out
+    from openviking.session.memory.piqnyx_write_losses import SetAsidePatch
+
+    schema = schema_of(HABITS_YAML)
+    inputs = [extraction_at(RUN, "daily", 2, "Утром.")]
+    # The same address taken out twice (the guard `seen`): one patch of the fields, one text.
+    written, apart, texts = fields_of_taken_out(
+        [taken_whole(RUN), taken_whole(RUN)], [], [], inputs, schema
+    )
+    assert apart == []
+    assert [(op.uris, op.memory_fields["status"], op.memory_fields["count"]) for op in written] == [
+        ([RUN], "daily", 2)
+    ]
+    assert written[0].memory_fields["content"] is None
+    assert [
+        (op.uris, op.memory_fields["content"], op.memory_fields["status"], op.memory_fields["name"])
+        for op in texts
+    ] == [([RUN], "Утром.", None, None)]
+    # An address the answer writes: nothing of it.
+    assert fields_of_taken_out(
+        [taken_whole(RUN)], [], [status_at(RUN, None)], inputs, schema
+    ) == ([], [], [])
+    # The merge's text of the address laid aside: the fields, no text of the extraction.
+    laid = SetAsidePatch(
+        operation=taken_whole(RUN),
+        uri=RUN,
+        field="content",
+        value="x",
+        reason="not found",
+        attempts=4,
+    )
+    written, _, texts = fields_of_taken_out([taken_whole(RUN)], [laid], [], inputs, schema)
+    assert len(written) == 1 and texts == []
+    # The extraction's fields change nothing: no patch of them; its text all the same.
+    written, _, texts = fields_of_taken_out(
+        [taken_whole(RUN)], [], [], [extraction_at(RUN, "weekly", None, "Утром.")], schema
+    )
+    assert written == [] and [op.memory_fields["content"] for op in texts] == ["Утром."]
+    # No text in the extraction's patch: none to lay.
+    _, _, texts = fields_of_taken_out(
+        [taken_whole(RUN)], [], [], [extraction_at(RUN, "daily", 2, None)], schema
+    )
+    assert texts == []
+
+
+PEER_RUN = "viking://user/default/peers/main/memories/habits/run.md"
+
+
+def test_a_patch_of_the_fields_of_a_taken_out_merge_patch_gets_the_groups_peer_source_and_numbers(
+    monkeypatch,
+):
+    """The patch of the fields goes the way of the merge's patches: the group's peer over the
+    one the model gave, the extraction's source, the extraction's numbers of messages."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from openviking.session.memory import streaming_memory_updater as updater
+    from openviking.session.memory.dataclass import ResolvedOperations
+    from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
+    from openviking.session.memory.piqnyx_patch_ranges import keep_own_ranges, own_ranges
+
+    registry = MemoryTypeRegistry(load_schemas=False)
+    registry.register(schema_of(HABITS_YAML))
+    extraction = extraction_at(PEER_RUN, "daily", 2, "Утром.")
+    extraction.memory_fields.update(peer_id="main", source_extraction_id="ex1", ranges="0-1")
+    keep_own_ranges(extraction)
+    taken = taken_whole(PEER_RUN)
+    taken.memory_fields["peer_id"] = "ghost"
+
+    async def merge_of_the_group(**kwargs):
+        kwargs["taken_out"][:] = [taken]
+        return ResolvedOperations(upsert_operations=[], delete_file_contents=[], errors=[])
+
+    monkeypatch.setattr(updater, "merge_one_memory_type_operations", merge_of_the_group)
+    merged = asyncio.run(
+        updater.merge_memory_operations(
+            operations=ResolvedOperations(
+                upsert_operations=[extraction], delete_file_contents=[], errors=[]
+            ),
+            messages=[],
+            ctx=SimpleNamespace(user=SimpleNamespace(user_id="default")),
+            registry=registry,
+            patches_aside=[],
+            silent_patches=[],
+            fields_apart=[],
+            text_aside=[],
+        )
+    )
+
+    [written] = merged.upsert_operations
+    assert written.uris == [PEER_RUN]
+    assert written.memory_fields["peer_id"] == "main"
+    assert written.memory_fields["source_extraction_id"] == "ex1"
+    assert own_ranges(written) == "0-1"
+    assert (written.memory_fields["status"], written.memory_fields["count"]) == ("daily", 2)
+
+
+def test_two_merge_patches_of_one_address_lay_the_values_of_a_dispute_once():
+    from openviking.session.memory.dataclass import MemoryFile
+    from openviking.session.memory.piqnyx_page_fields import replaced_of_the_extraction
+    from openviking.session.memory.streaming_memory_updater import _apart_by_field
+
+    schema = schema_of(HABITS_YAML)
+    old = MemoryFile(uri=RUN, content="Бег.", extra_fields={"name": "run", "status": "weekly"})
+    one, two = status_at(RUN, None), status_at(RUN, None)
+    one.old_memory_file_content = two.old_memory_file_content = old
+    apart = replaced_of_the_extraction(
+        [status_at(RUN, "daily"), status_at(RUN, "monthly")], [one, two], schema
+    )
+
+    assert [op.memory_fields["status"] for op in apart] == ["daily", "monthly"]
+    [group] = _apart_by_field(apart, schema)
+    assert group.values == ["daily", "monthly"]
+    assert (one.memory_fields["status"], two.memory_fields["status"]) == (None, None)

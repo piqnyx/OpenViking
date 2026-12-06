@@ -9,6 +9,15 @@ address is counted from the same numbers), the text of 03.12 replaced. Vit's dec
 (В1): before the merge of a batch of several requests, the numbers of every patch are moved by
 the place of its request in the glued list; a batch of one request is as it was.
 
+The same numbers kept in a file (`ranges` is `immutable`: the numbers of the extraction that
+made it) were counted, when the file was written again, in the messages of the extraction under
+way: a diary of 04.12 patched from a later extraction whose messages 0-1 are of 03.12 got the
+head of 03.12 (or `# None`, when there are no such places). Vit's decision of 06.12 (В2, «по
+варианту (а)»): the head of a file there is drawn by the numbers of the patch itself -- kept
+before the loop copies the file's fields over them; through the merge, by the numbers of the
+extraction's patches of the same address, joined. The field in the file stays as it was; a
+merge answer at an address no extraction patch had -- as it was.
+
 Everything runs on the stand: the real compressor, extraction and merge loops, batcher and
 write; the storage and the door are the stand's; the diary comes from a folder of own
 templates, as on the server.
@@ -21,7 +30,18 @@ import re
 
 import pytest
 from piqnyx_memory_stand import MERGE, Door, archive
-from test_piqnyx_template_head import ROOT, TemplateStand, answer, body, said
+from test_piqnyx_template_head import (
+    DIARY_YAML,
+    HEAD,
+    ROOT,
+    TemplateStand,
+    answer,
+    blocks,
+    body,
+    page_of,
+    said,
+    stored,
+)
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
@@ -35,10 +55,31 @@ _RANGES = re.compile(r"\n  ranges:\n    @@ [^\n]*\n    \+([^\n]*)")
 _TEXT = re.compile(r"\+(Ночь\.|Утро\.)")
 
 
+# The diary of a kind that only adds (no merge): as the server's own kinds may be.
+DAYS_YAML = (
+    DIARY_YAML.replace("memory_type: diary", "memory_type: days")
+    .replace("/memories/diary", "/memories/days")
+    .replace("fields:", 'operation_mode: "add_only"\nfields:')
+)
+DAYS = f"{ROOT}/days/2026/12/04.md"
+
+
+class DateStand(TemplateStand):
+    POLICY = {
+        "memory_types": ["diary", "days"],
+        "working_memory": {"enabled": False},
+    }
+
+    def __init__(self, monkeypatch, tmp_path, *, door):
+        super().__init__(monkeypatch, tmp_path, door=door)
+        (tmp_path / "templates" / "days.yaml").write_text(DAYS_YAML, encoding="utf-8")
+        OpenVikingConfigSingleton.reset_instance()
+
+
 @pytest.fixture
 def stands(monkeypatch, tmp_path):
     def make(door):
-        return TemplateStand(monkeypatch, tmp_path, door=door)
+        return DateStand(monkeypatch, tmp_path, door=door)
 
     yield make
     OpenVikingConfigSingleton.reset_instance()
@@ -153,3 +194,189 @@ def test_the_place_of_a_request_is_counted_in_pieces_of_long_messages():
     assert [ops.upsert_operations[0].memory_fields["ranges"] for ops in moved] == ["0-3", "4-5"]
     # The requests themselves are not changed.
     assert second.operations.upsert_operations[0].memory_fields["ranges"] == "0-1"
+
+
+# В2. The head of a file there: by the numbers of the patch, not by the file's old ones.
+
+PATCH = blocks("Утро.", "Утро.\n\nВечер.")
+
+
+def later_extraction():
+    """An extraction of 04.12 whose first two messages are of the night of 03.12: the file's
+    numbers "0-1" point at them here; the patch's own "2-3" -- at the day of the file."""
+    return said(2, "ночь", at="2026-12-03T23:00:00") + said(3, "вечер")
+
+
+def file_of(kind_uri, kind):
+    return stored(kind_uri, f"{HEAD}\n\nУтро.", ranges="0-1", memory_type=kind)
+
+
+def by_page_once_read(kind, uri, content):
+    """The extraction's answer: by the file's page once the request shows the file, by the
+    fields before -- with the patch's own numbers "2-3" either way."""
+
+    def answer_of(request):
+        try:
+            page = page_of(request, uri)
+            answer_of.by_page = True
+        except AssertionError:
+            page = 100
+        return answer(**{kind: [{"page_id": page, "content": content, "ranges": "2-3"}]})
+
+    answer_of.by_page = False
+    return answer_of
+
+
+def kept_ranges(storage, uri):
+    from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
+
+    return MemoryFileUtils.read(storage.files[uri]).extra_fields["ranges"]
+
+
+@pytest.mark.asyncio
+async def test_a_diary_patched_through_the_merge_from_a_later_extraction_keeps_its_date(stands):
+    stand = stands(
+        Door(
+            extraction=lambda r: answer(
+                diary=[{"page_id": 100, "content": PATCH, "ranges": "2-3"}]
+            ),
+            # The merge answers by the file's page with the numbers it reads in the file.
+            merge=lambda r: answer(
+                diary=[{"page_id": page_of(r, D04), "content": PATCH, "ranges": "0-1"}]
+            ),
+        )
+    )
+    stand.storage.files[D04] = file_of(D04, "diary")
+    await stand.run(2, later_extraction(), "t2")
+    await stand.close()
+
+    [merge] = stand.door.of(MERGE)
+    # The merge is shown the head of the file's own day, not one of 03.12.
+    assert "2026-12-03" not in merge.text.split("# Memory File Patches", 1)[1]
+    assert body(stand.storage, D04) == f"{HEAD}\n\nУтро.\n\nВечер."
+    assert kept_ranges(stand.storage, D04) == "0-1"
+
+
+@pytest.mark.asyncio
+async def test_a_diary_patched_with_no_merge_keeps_its_date(stands):
+    stand = stands(
+        Door(
+            extraction=lambda r: answer(days=[{"page_id": 100, "content": PATCH, "ranges": "2-3"}])
+        )
+    )
+    stand.storage.files[DAYS] = file_of(DAYS, "days")
+    await stand.run(2, later_extraction(), "t2")
+    await stand.close()
+
+    assert not stand.door.of(MERGE)
+    assert body(stand.storage, DAYS) == f"{HEAD}\n\nУтро.\n\nВечер."
+    assert kept_ranges(stand.storage, DAYS) == "0-1"
+
+
+@pytest.mark.asyncio
+async def test_a_patch_by_the_file_page_keeps_its_own_numbers_for_the_head(stands):
+    """A patch by the file's page gets every field but the patched ones copied from the file
+    (`extract_loop.py`, upstream -- not changed here): its own numbers are kept before."""
+    extraction = by_page_once_read("days", DAYS, PATCH)
+    stand = stands(Door(extraction=extraction))
+    stand.storage.files[DAYS] = file_of(DAYS, "days")
+    await stand.run(2, later_extraction(), "t2")
+    await stand.close()
+
+    assert extraction.by_page
+
+    assert not stand.door.of(MERGE)
+    assert body(stand.storage, DAYS) == f"{HEAD}\n\nУтро.\n\nВечер."
+    assert kept_ranges(stand.storage, DAYS) == "0-1"
+
+
+@pytest.mark.asyncio
+async def test_a_merge_of_a_patch_by_the_file_page_takes_its_kept_numbers(stands):
+    extraction = by_page_once_read("diary", D04, PATCH)
+    stand = stands(
+        Door(
+            extraction=extraction,
+            merge=lambda r: answer(
+                diary=[{"page_id": page_of(r, D04), "content": PATCH, "ranges": "0-1"}]
+            ),
+        )
+    )
+    stand.storage.files[D04] = file_of(D04, "diary")
+    await stand.run(2, later_extraction(), "t2")
+    await stand.close()
+
+    assert extraction.by_page and stand.door.of(MERGE)
+    assert body(stand.storage, D04) == f"{HEAD}\n\nУтро.\n\nВечер."
+
+
+# В2 on functions.
+
+
+def op_at(uri, ranges, **kept):
+    from openviking.session.memory.dataclass import ResolvedOperation
+
+    op = ResolvedOperation(
+        memory_fields={"content": "x", "ranges": ranges}, memory_type="diary", uris=[uri]
+    )
+    for value in kept.values():
+        op._piqnyx_own_ranges = value
+    return op
+
+
+def test_the_merge_takes_the_numbers_of_the_extraction_patches_of_its_address():
+    from openviking.session.memory.piqnyx_patch_ranges import (
+        own_ranges,
+        ranges_of_the_extraction,
+    )
+
+    inputs = [op_at(D04, "0-1", own="2-3"), op_at(D04, "4-5"), op_at(D04, "2-3"), op_at(D03, "7")]
+    one, other, nowhere = (
+        op_at(D04, "0-1", own="0-1"),
+        op_at(D03, "0-1"),
+        op_at(DAYS, "0-1", own="9"),
+    )
+    ranges_of_the_extraction(inputs, [one, other, nowhere])
+
+    assert own_ranges(one) == "2-3,4-5"
+    assert own_ranges(other) == "7"
+    # An address no extraction patch had: as it was -- the numbers the merge answer carries.
+    assert own_ranges(nowhere) == "0-1"
+
+
+def test_the_numbers_kept_are_moved_in_a_batch_too():
+    from types import SimpleNamespace
+
+    from openviking.session.memory.piqnyx_patch_ranges import own_ranges
+
+    from openviking.session.memory.dataclass import ResolvedOperations
+    from openviking.session.memory.piqnyx_batch_ranges import operations_in_one_list
+
+    def request(op):
+        ops = ResolvedOperations(upsert_operations=[op], delete_file_contents=[], errors=[])
+        return SimpleNamespace(operations=ops, messages=said(1, "x"))
+
+    moved = operations_in_one_list(
+        [request(op_at(D03, "0-1")), request(op_at(D04, "0-1", own="1"))]
+    )
+
+    assert own_ranges(moved[1].upsert_operations[0]) == "3"
+
+
+def test_the_context_for_drawing_reads_the_patch_numbers_for_the_file_ones_alone():
+    from openviking.session.memory.piqnyx_patch_ranges import context_for_drawing
+
+    from openviking.session.memory.memory_updater import ExtractContext
+
+    context = ExtractContext(later_extraction())
+    drawing = context_for_drawing(context, stored="0-1", own="2-3")
+    day = drawing.get_first_message_time_with_weekday_from_ranges
+    assert (day("0-1"), day("2-3"), day("0")) == ("2026-12-04 (Friday)",) * 2 + (
+        "2026-12-03 (Thursday)",
+    )
+    assert drawing.messages is context.messages
+    # The context itself is not changed.
+    assert context.get_first_message_time_with_weekday_from_ranges("0-1") == "2026-12-03 (Thursday)"
+    # Nothing to read instead: the context as it is.
+    for in_file, own in (("0-1", None), ("0-1", "0-1"), (None, "2-3"), ("", "2-3"), ("0-1", "x-y")):
+        assert context_for_drawing(context, stored=in_file, own=own) is context
+    assert context_for_drawing(None, stored="0-1", own="2-3") is None

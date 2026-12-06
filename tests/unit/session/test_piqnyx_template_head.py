@@ -367,20 +367,19 @@ async def test_a_copy_of_the_header_not_exact_is_kept(stands):
 
 
 @pytest.mark.asyncio
-async def test_a_header_drawn_otherwise_in_another_extraction_is_not_taken_by_a_guess(stands):
-    """The diary's date comes from the messages of the extraction under way at the places the
-    file's `ranges` keep (another bug, its own step): a header drawn otherwise now is not
-    exactly the one in the file, and the one in the file stays -- no letter is lost."""
+async def test_a_header_drawn_otherwise_before_is_not_taken_by_a_guess(stands):
+    """A head a write drew wrong before (the diary's date was counted in the messages of a
+    later extraction -- `# None` where it had no such places; mended by «Дата шапки
+    дневника», В2) is not exactly the head drawn now: it stays -- no letter is lost.
+    (Changed 06.12 with В2: before it, this test held the wrong head drawn anew on top.)"""
     patch = blocks("Утро.", "Утро.\n\nВечер.")
     stand = stands(Door(extraction=diary(patch, ranges="2-3"), merge=diary_merge(patch)))
-    stand.storage.files[DIARY] = stored(
-        DIARY, f"{HEAD}\n\nУтро.", ranges="0-1", memory_type="diary"
-    )
+    stand.storage.files[DIARY] = stored(DIARY, "# None\n\nУтро.", ranges="0-1", memory_type="diary")
     messages = said(2, "ночь", at="2026-12-03T23:00:00") + said(3, "вечер")
     await edited(stand, 2, messages, "t2")
     await stand.close()
 
-    assert body(stand.storage, DIARY) == f"# 2026-12-03 (Thursday)\n\n{HEAD}\n\nУтро.\n\nВечер."
+    assert body(stand.storage, DIARY) == f"{HEAD}\n\n# None\n\nУтро.\n\nВечер."
 
 
 # 5. The preview the merge decides by.

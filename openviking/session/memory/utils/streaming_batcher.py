@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from openviking.telemetry import tracer
+from openviking.utils.piqnyx_persistence import answer_wanted_while
 from openviking_cli.utils import get_logger
 
 logger = get_logger(__name__)
@@ -130,7 +131,10 @@ class StreamingBatcher(Generic[T, R]):
                     tracer.set("flush_reason", reason)
                     tracer.set("request_count", len(items))
                     tracer.set("input_size", sum(self._item_size(item.payload) for item in items))
-                    result = await self.process_batch([item.payload for item in items], reason)
+                    # piqnyx (PLAN-razliv, 10.12): the batch runs in a task of its own; a link of
+                    # its merge waiting out a storm asks whether any submitter still waits.
+                    with answer_wanted_while(lambda: any(not item.future.done() for item in items)):
+                        result = await self.process_batch([item.payload for item in items], reason)
                     metadata = self._get_result_metadata(result)
                     if metadata is not None:
                         metadata.setdefault("batch_id", batch_id)

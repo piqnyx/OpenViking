@@ -44,7 +44,12 @@ from openviking.session.memory.utils import (
 from openviking.session.memory.utils.json_parser import DroppedPart, JsonUtils
 from openviking.storage.viking_fs import VikingFS, get_viking_fs
 from openviking.telemetry import bind_telemetry_stage, tracer
-from openviking.utils.piqnyx_persistence import AnswerCutAtTheLimit, UnusableAnswer
+from openviking.utils.piqnyx_persistence import (
+    AnswerCutAtTheLimit,
+    UnusableAnswer,
+    answer_still_wanted,
+    until_cured,
+)
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.config import get_openviking_config
 
@@ -791,12 +796,24 @@ The final output of the model must strictly follow the JSON Schema format shown 
         if not self._disable_tools_for_iteration and self._tool_schemas:
             tools = self._tool_schemas
             tool_choice = "auto"
-        with bind_telemetry_stage("memory_extract"):
-            response = await self.vlm.get_completion_async(
+        # piqnyx (PLAN-razliv, 10.12): a storm at the door is waited out by this link of the
+        # chain, not by the whole chain -- the step's repeats ran the extraction again from its
+        # first request on a memory the failed run had already written to (events, other types).
+        # The same judge and pauses as the step's (`until_cured`); a merge whose spill no one
+        # waits for any more stops waiting (`answer_still_wanted`, set by the updater's batch).
+        async def ask_the_door():
+            return await self.vlm.get_completion_async(
                 messages=messages,
                 tools=tools,
                 tool_choice=tool_choice,
                 thinking=self.thinking,
+            )
+
+        with bind_telemetry_stage("memory_extract"):
+            response = await until_cured(
+                ask_the_door,
+                operation="memory chain request",
+                wanted=answer_still_wanted,
             )
         tracer.info(f"llm_response={response}")
         self._last_llm_failure_kind = None

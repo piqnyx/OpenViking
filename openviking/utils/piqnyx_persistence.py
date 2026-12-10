@@ -25,9 +25,11 @@ Which answers count as curable is decided on measured texts only
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
 from openviking.utils.model_retry import (
@@ -73,6 +75,34 @@ _NETWORK_ERRORS = (asyncio.TimeoutError, TimeoutError, ConnectionError)
 
 # Read through the module, so that a test can stand a clock in its place.
 _sleep = asyncio.sleep
+
+# piqnyx (PLAN-razliv, 10.12): whether anyone still waits for the answer a link of the memory
+# chain waits out a storm for. A merge runs in the updater's batch, a task of its own: cancelling
+# the spill does not cancel it, and a merge waiting until cured would write after the cancel (and
+# over a memory put back from a copy). The batch says who waits; none -- the link stops.
+_ANSWER_WANTED: ContextVar[Optional[Callable[[], bool]]] = ContextVar(
+    "piqnyx_answer_wanted", default=None
+)
+
+
+class AnswerNoLongerWanted(Exception):
+    """No one waits for the answer any more: the link stops waiting, nothing is written."""
+
+
+@contextlib.contextmanager
+def answer_wanted_while(still_wanted: Callable[[], bool]):
+    """For the code run inside: the answer is wanted while `still_wanted()` says so."""
+    token = _ANSWER_WANTED.set(still_wanted)
+    try:
+        yield
+    finally:
+        _ANSWER_WANTED.reset(token)
+
+
+def answer_still_wanted() -> bool:
+    """Whether the answer is still wanted; outside a batch that says, always."""
+    still_wanted = _ANSWER_WANTED.get()
+    return True if still_wanted is None else bool(still_wanted())
 
 
 def _chain(error: BaseException) -> List[BaseException]:
@@ -210,13 +240,15 @@ async def until_cured(
     operation: str,
     settings: Optional[Tuple[float, float]] = None,
     on_wait: Optional[Callable[[int, str, float, BaseException], Awaitable[Any]]] = None,
+    wanted: Optional[Callable[[], bool]] = None,
 ) -> T:
     """Run `fn` and repeat it for as long as it fails with trouble waiting can cure.
 
     `on_wait(failed_attempts, kind, wait, error)` is told before every wait; if it
     breaks, that is written down and the repeats go on. Trouble waiting cannot
     cure is raised as it came. A cancel goes through at once, from the step and
-    from the wait alike.
+    from the wait alike. `wanted()`, when given, is asked after every failure and
+    after every wait: once no one wants the answer, `AnswerNoLongerWanted` is raised.
     """
     failed_attempts = 0
     while True:
@@ -228,6 +260,8 @@ async def until_cured(
             kind = curable(error)
             if kind is None:
                 raise
+            if wanted is not None and not wanted():
+                raise AnswerNoLongerWanted(f"{operation}: no one waits for the answer") from error
             failed_attempts += 1
             base, cap = settings if settings is not None else retry_settings()
             wait = retry_delay(failed_attempts, base, cap)
@@ -251,6 +285,8 @@ async def until_cured(
                         trouble,
                     )
             await _sleep(wait)
+            if wanted is not None and not wanted():
+                raise AnswerNoLongerWanted(f"{operation}: no one waits for the answer") from error
             continue
         if failed_attempts:
             logger.info("%s passed after %d failed attempts", operation, failed_attempts)

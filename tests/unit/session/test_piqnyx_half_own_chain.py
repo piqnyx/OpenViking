@@ -234,8 +234,8 @@ async def test_a_storm_in_a_half_cut_by_weight_is_waited_out(
     monkeypatch, tmp_path, waits, weight, trouble
 ):
     # After the cut by weight the first half meets a storm at the door, longer than the
-    # quick repeats. The step waits it out, as it does for a part no cut came before
-    # (PIQNYX.md, stage 1); it used to see «too heavy» of the parent in the storm's chain,
+    # quick repeats. It is waited out (by the link it hit since 10.12, by the step before), as
+    # for a part no cut came before (PIQNYX.md, stage 1); it used to see «too heavy» of the parent in the storm's chain,
     # give up waiting and fail the archive.
     too_heavy = weigh_by(monkeypatch, weight)
 
@@ -252,10 +252,9 @@ async def test_a_storm_in_a_half_cut_by_weight_is_waited_out(
     failed = stand.storage.marker(archive(1), ".failed.json")
     assert failed is None, failed["error"]
     assert waits, "the step never waited"
-    assert any(
-        stage.startswith(f"repeating {STEP}: attempt 1 failed (provider_unavailable)")
-        for stage in stand.stages
-    ), stand.stages
+    # piqnyx (PLAN-razliv, 10.12): the storm is waited out by the link it hit (the loop's request,
+    # `until_cured`), not by the step: the step is never repeated, the chain is not begun again.
+    assert not any(stage.startswith(f"repeating {STEP}") for stage in stand.stages), stand.stages
     assert refused(stand) == []
     assert stand.storage.memories() == [ANNA, BORIS]
     assert closed(stand)

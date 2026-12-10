@@ -76,3 +76,35 @@ async def test_when_the_spill_is_cancelled_every_merge_is_cancelled(two_types):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert two_types.y_cancelled
+
+
+@pytest.mark.asyncio
+async def test_a_spill_cancelled_while_the_batches_are_fetched_starts_no_merge(monkeypatch):
+    # The batches are fetched under a lock; a cancel there must not leave an earlier type's merge
+    # started with no one to wait for it or cancel it.
+    started: list[str] = []
+    fetching_y = asyncio.Event()
+    monkeypatch.setattr(
+        module, "split_request_by_merge_group", lambda _request: [("x", "x"), ("y", "y")]
+    )
+
+    async def submit(request):
+        started.append(request)
+        await asyncio.Event().wait()
+
+    async def batcher(_self, key):
+        if key == "y":
+            fetching_y.set()
+            await asyncio.Event().wait()
+        return type("B", (), {"submit": staticmethod(submit)})
+
+    monkeypatch.setattr(StreamingMemoryUpdater, "_get_group_batcher", batcher)
+    updater = StreamingMemoryUpdater(registry=object())
+    task = asyncio.ensure_future(updater._submit_grouped_merge_request(object()))
+    await asyncio.wait_for(fetching_y.wait(), timeout=5)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.05)
+    assert started == []

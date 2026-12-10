@@ -362,9 +362,12 @@ class StreamingMemoryUpdater:
         grouped_requests = split_request_by_merge_group(request)
         if not grouped_requests:
             return None
+        # piqnyx (PLAN-razliv, 10.12): every batch is fetched (under a lock) before any merge is
+        # started, so a cancel while fetching leaves no merge running with no one to cancel it.
+        batchers = [await self._get_group_batcher(group_key) for group_key, _ in grouped_requests]
         submissions = [
-            asyncio.ensure_future((await self._get_group_batcher(group_key)).submit(group_request))
-            for group_key, group_request in grouped_requests
+            asyncio.ensure_future(batcher.submit(group_request))
+            for batcher, (_, group_request) in zip(batchers, grouped_requests, strict=True)
         ]
         try:
             group_results = list(await asyncio.gather(*submissions))

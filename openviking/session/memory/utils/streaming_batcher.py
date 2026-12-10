@@ -119,6 +119,13 @@ class StreamingBatcher(Generic[T, R]):
                     return None
                 items = self._buffer
                 self._buffer = []
+            # piqnyx (PLAN-razliv, 10.12): a submission cancelled while it waited in the buffer --
+            # behind a merge waiting out a storm under this lock -- is left out: no one waits for
+            # it, and its spill was cancelled. A result is set only at the end, so a done future
+            # here is a cancelled one.
+            items = [item for item in items if not item.future.done()]
+            if not items:
+                return None
 
             batch_id = uuid.uuid4().hex
             batch_trace_id = uuid.uuid4().hex

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
 import re
 from typing import List
 
@@ -58,11 +59,17 @@ from openviking.session.memory.dataclass import (
 )
 from openviking.session.memory.extract_loop import ExtractLoop
 from openviking.session.memory.memory_type_registry import create_default_registry
-from openviking.session.memory.memory_updater import ExtractContext, MemoryUpdater
+from openviking.session.memory.memory_updater import (
+    ExtractContext,
+    MemoryUpdater,
+    MemoryUpdateResult,
+)
 from openviking.session.memory.merge_op.base import SearchReplaceBlock, StrPatch
 from openviking.session.memory.streaming_memory_updater import (
     MemoryUpdateRequest,
     StreamingMemoryUpdater,
+    StreamingMemoryUpdateResult,
+    combine_streaming_memory_results,
 )
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
@@ -2465,6 +2472,159 @@ async def test_a_patch_that_changes_nothing_the_merge_answer_is_silent_of_is_not
     assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
     assert body(stand.storage, BOB) == "# bob"
     assert everything_laid(stand.storage) == []
+
+
+# PLAN-razliv (разлив 1, 11.12): the merge gives a new file a name of its own -- upstream sends
+# several new files through the merge to even their names out (`classify_memory_merge_mode`).
+# Only the name changed, the rest word for word: the same patch, not a silent one. Before, the
+# patch was laid in «unclassified» beside the file (a copy), and a link to it was lost.
+
+BOBBY = f"{USER_ROOT}/entities/person/bobby.md"
+
+
+def bob_and_carl(request) -> str:
+    """The second extraction: two new files, bob and carl."""
+    return entities("bob", "carl")
+
+
+def bob_and_carl_linked(request) -> str:
+    """The second extraction: bob and carl, and a link from bob to carl."""
+    body_ = json.loads(entities("bob", "carl"))
+    body_["links"] = [
+        {
+            "f": 100,
+            "t": 101,
+            "link_type": "related_to",
+            "weight": 0.9,
+            "match_text": None,
+            "description": "bob knows carl",
+        }
+    ]
+    return json.dumps(body_)
+
+
+def bob_renamed(bob_content="# bob\nbob was spoken of."):
+    """The merge's answer: bob under the name bobby, carl as he was."""
+
+    def answer(request) -> str:
+        return json.dumps(
+            {
+                "entities": [
+                    {"page_id": 100, "category": "person", "name": "bobby", "content": bob_content},
+                    {
+                        "page_id": 101,
+                        "category": "person",
+                        "name": "carl",
+                        "content": "# carl\ncarl was spoken of.",
+                    },
+                ],
+                "delete_ids": [],
+            }
+        )
+
+    return answer
+
+
+def with_links() -> None:
+    """The stand's config with the links between memories on, as the server has them."""
+    path = os.environ["OPENVIKING_CONFIG_FILE"]
+    with open(path) as file:
+        config = json.load(file)
+    config.setdefault("memory", {})["link_enabled"] = True
+    with open(path, "w") as file:
+        json.dump(config, file)
+    OpenVikingConfigSingleton.reset_instance()
+
+
+@pytest.mark.asyncio
+async def test_a_new_file_the_merge_only_renamed_is_not_laid_aside(sessions, merge_journal):
+    stand = sessions(Door(extraction=first_honest_then(bob_and_carl), merge=bob_renamed()))
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "bob", "carl"), assistant(2)], "t2")
+    await stand.close()
+
+    assert kinds(stand) == [EXTRACTION, EXTRACTION, MERGE]
+    # The merge's name stays; the file is bob's, written once.
+    assert body(stand.storage, BOBBY) == "# bob\nbob was spoken of."
+    assert BOB not in stand.storage.files
+    assert everything_laid(stand.storage) == []
+    assert (BOBBY, "entities") in diff_adds(stand.storage, archive(2))
+    assert not [line for line in merge_journal if "names no address" in line[1]]
+    assert (await stand.task("t2")).status == TaskStatus.COMPLETED
+
+
+def bob_kept(request) -> str:
+    """The merge's answer: bob and carl as the extraction gave them."""
+    return entities("bob", "carl")
+
+
+@pytest.mark.asyncio
+async def test_a_link_between_new_files_the_merge_keeps_is_written(sessions):
+    # The stand's guard: with the links on, a link between two new files lands on bob.
+    stand = sessions(Door(extraction=first_honest_then(bob_and_carl_linked), merge=bob_kept))
+    with_links()
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "bob", "carl"), assistant(2)], "t2")
+    await stand.close()
+
+    bob = MemoryFileUtils.read(stand.storage.files[BOB], uri=BOB)
+    assert [(link["to_uri"], link["link_type"]) for link in bob.links or []] == [
+        (CARL, "related_to")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_link_to_a_new_file_the_merge_only_renamed_is_kept(sessions):
+    stand = sessions(Door(extraction=first_honest_then(bob_and_carl_linked), merge=bob_renamed()))
+    with_links()
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "bob", "carl"), assistant(2)], "t2")
+    await stand.close()
+
+    bobby = MemoryFileUtils.read(stand.storage.files[BOBBY], uri=BOBBY)
+    assert [(link["to_uri"], link["link_type"]) for link in bobby.links or []] == [
+        (CARL, "related_to")
+    ]
+
+
+def test_the_renames_of_each_memory_type_reach_the_links_of_the_whole_request():
+    # A request's memory types merge apart and their results are put together before its links
+    # are written: a link from one type's file to another type's renamed file follows it.
+    def result_of(renamed):
+        return StreamingMemoryUpdateResult(
+            operations=ResolvedOperations(
+                upsert_operations=[], delete_file_contents=[], errors=[], piqnyx_renamed=renamed
+            ),
+            apply_result=MemoryUpdateResult(),
+            request_count=1,
+        )
+
+    combined = combine_streaming_memory_results(
+        result_of({BOB: BOBBY}), result_of({CARL: f"{USER_ROOT}/entities/person/karl.md"})
+    )
+    assert combined.operations.piqnyx_renamed == {
+        BOB: BOBBY,
+        CARL: f"{USER_ROOT}/entities/person/karl.md",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_new_file_the_merge_renamed_and_reworded_is_laid_aside_as_before(sessions):
+    stand = sessions(
+        Door(
+            extraction=first_honest_then(bob_and_carl),
+            merge=bob_renamed("# bobby\nbobby, as the merge words him."),
+        )
+    )
+    await stand.run(1, [remember(1, "anna"), assistant(1)], "t1")
+    await stand.run(2, [remember(2, "bob", "carl"), assistant(2)], "t2")
+    await stand.close()
+
+    # Not only the name changed: not known for the same patch -- laid aside, as before.
+    assert body(stand.storage, BOBBY) == "# bobby\nbobby, as the merge words him."
+    [(uri, file)] = laid_in(stand.storage).items()
+    mark = file.extra_fields["unclassified"]
+    assert (mark["why"], mark["intended"]["uri"]) == (SILENT_WHY, BOB)
 
 
 # Кусок 4, правки по общему проверяющему (06.12): «нет адреса» судится по адресам, которые ответу

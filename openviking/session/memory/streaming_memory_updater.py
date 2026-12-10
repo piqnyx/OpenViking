@@ -63,6 +63,7 @@ from openviking.session.memory.piqnyx_page_fields import (
     READ_GONE,
     TAKEN_OUT_WHOLE,
     fields_of_taken_out,
+    fields_of_the_address,
     replaced_of_the_extraction,
     sums_of_the_extraction,
     texts_not_brought,
@@ -393,8 +394,13 @@ class StreamingMemoryUpdater:
         links = merge_link_lists(list(getattr(request.operations, "resolved_links", []) or []))
         if not links:
             return
+        # piqnyx (PLAN-razliv, 11.12): and a new file the merge renamed (`_renamed_new_files`).
         links = remap_stored_links(
-            links, dict(getattr(result.operations, "delete_replacements", {}) or {})
+            links,
+            {
+                **dict(getattr(result.operations, "piqnyx_renamed", {}) or {}),
+                **dict(getattr(result.operations, "delete_replacements", {}) or {}),
+            },
         )
         valid_links = await filter_valid_links(
             links,
@@ -1529,6 +1535,7 @@ async def merge_memory_operations(
     merged_upserts = list(passthrough_upserts)
     merged_deletes: list[MemoryFile] = []
     merged_delete_replacements: dict[str, str] = {}
+    merged_renames: dict[str, str] = {}
     merged_links = merge_link_lists(list(getattr(operations, "resolved_links", []) or []))
     registry = registry or create_default_registry()
     # piqnyx (PLAN-forma, кусок 4): what each group's merge took out of its answer, when the
@@ -1594,6 +1601,13 @@ async def merge_memory_operations(
                 registry=registry,
                 ctx=ctx,
             )
+            if silent_patches is not None:
+                # piqnyx (PLAN-razliv, 11.12): a new file the merge only renamed is the same
+                # patch -- the matches by address below (provenance, ranges, fields, «silent»)
+                # find it under the merge's name, and the extraction's links follow it.
+                merged_renames.update(
+                    _renamed_new_files(ops_list, merged, registry.get(memory_type))
+                )
             _inherit_source_metadata_to_merged_operations(ops_list, merged.upsert_operations)
             # piqnyx (PLAN-forma, «Дата шапки дневника», В2): and the extraction's numbers of
             # messages, by the same address.
@@ -1794,6 +1808,7 @@ async def merge_memory_operations(
         errors=list(operations.errors),
         resolved_links=merged_links,
         delete_replacements=merged_delete_replacements,
+        piqnyx_renamed=merged_renames,
     )
 
 
@@ -2069,6 +2084,62 @@ async def merge_one_memory_type_operations(
     if isinstance(dropped, list) and dropped:
         raise LossyAnswer(MERGE, merged, dropped)
     return merged
+
+
+def _renamed_new_files(
+    operations: list[ResolvedOperation],
+    answer: ResolvedOperations,
+    schema: MemoryTypeSchema | None,
+) -> dict[str, str]:
+    """piqnyx (PLAN-razliv, 11.12): the extraction's new files the merge answer only renamed.
+    Upstream sends several new files through the merge to even their names out
+    (`classify_memory_merge_mode`), and the answer names no patch it came from. A patch of a new
+    file whose address the answer does not name, and a new file of the answer no patch is of,
+    are one file when every field the answer gives, but those of the address, is the patch's,
+    and neither has another such pair. The patch takes the answer's address and its fields of
+    the address -- the name stays the merge's; a recount of the address from them gives it too.
+    Anything less sure is left as it was («silent»). Gives back the old address -> the new."""
+    if schema is None:
+        return {}
+    address = fields_of_the_address(schema)
+    compared = {field.name for field in schema.fields} - address
+    if not address or not compared:
+        return {}
+
+    def keys(op: ResolvedOperation) -> set[str]:
+        return {_same_batch_delete_conflict_key(uri) for uri in op.uris or [] if uri}
+
+    answered = set().union(*(keys(op) for op in answer.upsert_operations))
+    asked = set().union(*(keys(op) for op in operations))
+    patches = [
+        op
+        for op in operations
+        if op.uris and op.old_memory_file_content is None and not keys(op) & answered
+    ]
+    files = [
+        op
+        for op in answer.upsert_operations
+        if op.uris and op.old_memory_file_content is None and not keys(op) & asked
+    ]
+
+    def same(patch: ResolvedOperation, file: ResolvedOperation) -> bool:
+        names = [name for name in compared if name in (file.memory_fields or {})]
+        return bool(names) and all(
+            (patch.memory_fields or {}).get(name) == file.memory_fields.get(name) for name in names
+        )
+
+    renamed: dict[str, str] = {}
+    for patch in patches:
+        pairs = [file for file in files if same(patch, file)]
+        if len(pairs) != 1 or sum(1 for other in patches if same(other, pairs[0])) != 1:
+            continue
+        [file] = pairs
+        for name in address:
+            if name in file.memory_fields:
+                patch.memory_fields[name] = file.memory_fields[name]
+        renamed.update({uri: file.uris[0] for uri in patch.uris if uri})
+        patch.uris = list(file.uris)
+    return renamed
 
 
 def _patches_the_answer_is_silent_of(
@@ -3370,6 +3441,9 @@ def combine_streaming_memory_results(
         )
         combined_operations.delete_replacements.update(
             dict(getattr(result.operations, "delete_replacements", {}) or {})
+        )
+        combined_operations.piqnyx_renamed.update(
+            dict(getattr(result.operations, "piqnyx_renamed", {}) or {})
         )
         combined_apply_result.written_uris.extend(result.apply_result.written_uris)
         combined_apply_result.edited_uris.extend(result.apply_result.edited_uris)

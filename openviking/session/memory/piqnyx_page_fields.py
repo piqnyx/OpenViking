@@ -38,6 +38,15 @@ def _names_in(template: Optional[str]) -> Set[str]:
         raise ValueError(str(error)) from error
 
 
+def fields_of_the_address(schema: Any) -> Set[str]:
+    """piqnyx (PLAN-razliv, 11.12): the fields a file's address is made of -- the names its
+    filename template and directory take. Nothing, when a template cannot be read."""
+    try:
+        return _names_in(schema.filename_template) | _names_in(schema.directory)
+    except ValueError:
+        return set()
+
+
 def fields_kept_from_the_file(schema: Any) -> Set[str]:
     """The fields a patch by the file's page takes from the file: the `immutable` ones and
     those of the address. A template of the address that cannot be read -- every field but

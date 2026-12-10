@@ -309,6 +309,9 @@ class ResolvedOperations(BaseModel):
     errors: List[str]
     resolved_links: List[StoredLink] = Field(default_factory=list)
     delete_replacements: Dict[str, str] = Field(default_factory=dict)
+    # piqnyx (PLAN-razliv, 11.12): the address an extraction's new file was asked under -> the
+    # name the merge gave it (`_renamed_new_files`); the extraction's links follow it.
+    piqnyx_renamed: Dict[str, str] = Field(default_factory=dict)
 
     def has_errors(self) -> bool:
         return len(self.errors) > 0

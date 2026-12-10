@@ -247,8 +247,9 @@ async def until_cured(
     `on_wait(failed_attempts, kind, wait, error)` is told before every wait; if it
     breaks, that is written down and the repeats go on. Trouble waiting cannot
     cure is raised as it came. A cancel goes through at once, from the step and
-    from the wait alike. `wanted()`, when given, is asked after every failure and
-    after every wait: once no one wants the answer, `AnswerNoLongerWanted` is raised.
+    from the wait alike. `wanted()`, when given, is asked after every failure, after
+    every wait and after the answer: once no one wants the answer, `AnswerNoLongerWanted`
+    is raised and the answer is not handed on.
     """
     failed_attempts = 0
     while True:
@@ -288,6 +289,10 @@ async def until_cured(
             if wanted is not None and not wanted():
                 raise AnswerNoLongerWanted(f"{operation}: no one waits for the answer") from error
             continue
+        # piqnyx (PLAN-razliv, 10.12): the request was on its way when no one wanted its answer
+        # any more (the spill was cancelled): the door's answer is not handed on, nothing is written.
+        if wanted is not None and not wanted():
+            raise AnswerNoLongerWanted(f"{operation}: answered, but no one waits for the answer")
         if failed_attempts:
             logger.info("%s passed after %d failed attempts", operation, failed_attempts)
         return result

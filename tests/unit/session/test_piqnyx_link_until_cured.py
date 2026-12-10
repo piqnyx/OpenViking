@@ -289,3 +289,46 @@ async def test_a_merge_cancelled_during_its_wait_does_not_write_when_the_storm_h
 
     assert spill.get("cancelled"), "the merge never waited"
     assert stand.storage.files[ANNA] == before
+
+
+@pytest.mark.asyncio
+async def test_a_merge_answered_after_its_spill_was_cancelled_writes_nothing(monkeypatch, tmp_path):
+    # The merge's request is on its way to the door when the spill is cancelled; the door then
+    # answers 200. No one waits for the answer any more: it is not written (Fable, 10.12, 1).
+    stand = SessionStand(
+        monkeypatch, tmp_path, door=Door(extraction=first_honest_then(anna_and_bob), merge=merged)
+    )
+    real_create = stand.door.chat.completions.create
+    held = {"hold": False, "on_its_way": False}
+    gate = asyncio.Event()
+
+    async def create(**body):
+        if held["hold"] and "memory patch merge agent" in str(body["messages"][0]["content"]):
+            held["on_its_way"] = True
+            await gate.wait()
+        return await real_create(**body)
+
+    stand.door.chat.completions.create = create
+    try:
+        await stand.run(1, ANNA_SPOKEN, "t1")
+        before = stand.storage.files[ANNA]
+        held["hold"] = True
+        run = asyncio.ensure_future(stand.run(2, ANNA_AGAIN, "t2"))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not held["on_its_way"]:
+            await asyncio.sleep(0)
+        assert held["on_its_way"], "the merge's request never left"
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        # The door answers the request that was on its way.
+        gate.set()
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0)
+    finally:
+        gate.set()
+        await stand.close()
+
+    assert stand.storage.files[ANNA] == before
+    assert not any(uri.endswith("/bob.md") for uri in stand.storage.memories())

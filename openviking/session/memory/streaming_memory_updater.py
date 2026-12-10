@@ -363,10 +363,21 @@ class StreamingMemoryUpdater:
         if not grouped_requests:
             return None
         submissions = [
-            (await self._get_group_batcher(group_key)).submit(group_request)
+            asyncio.ensure_future((await self._get_group_batcher(group_key)).submit(group_request))
             for group_key, group_request in grouped_requests
         ]
-        group_results = list(await asyncio.gather(*submissions))
+        try:
+            group_results = list(await asyncio.gather(*submissions))
+        except BaseException:
+            # piqnyx (PLAN-razliv, 10.12): `gather` raises the first failure and leaves the other
+            # memory types' merges running. The step then cuts the part and extracts it again, while
+            # a sibling waiting out a storm would later write the whole part's patches: merged twice.
+            # The siblings not yet done are cancelled; their batches see no one waiting.
+            for submission in submissions:
+                if not submission.done():
+                    submission.cancel()
+            await asyncio.gather(*submissions, return_exceptions=True)
+            raise
         result = combine_streaming_memory_results(*group_results, fallback_request_count=1)
         await self._apply_post_group_links(request, result)
         return result

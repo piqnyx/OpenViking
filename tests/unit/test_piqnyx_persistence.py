@@ -307,3 +307,90 @@ def test_a_config_that_cannot_be_read_means_the_queue_is_not_trusted():
 
     assert persistence.queue_survives_a_stop(broken) is False
     assert persistence.queue_survives_a_stop(lambda: object()) is False
+
+
+async def test_the_wait_ends_soon_after_no_one_wants_the_answer(monkeypatch):
+    # piqnyx (PLAN-razliv, 10.12, Fable 4): a merge waiting out a storm held its batch's lock for
+    # the whole pause (up to 900 s) after its spill was cancelled. With `wanted` given, the pause
+    # asks again at least once a second.
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(persistence, "_sleep", sleep)
+
+    async def step():
+        raise Exception(STORM)
+
+    with pytest.raises(persistence.AnswerNoLongerWanted):
+        await persistence.until_cured(
+            step,
+            operation="memory chain request",
+            settings=(900.0, 900.0),
+            wanted=lambda: sum(slept) < 5,
+        )
+
+    assert sum(slept) <= 6
+    assert all(seconds <= 1 for seconds in slept)
+
+
+async def test_without_wanted_the_pause_is_one_wait_as_before(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(persistence, "_sleep", clock.sleep)
+    calls = []
+
+    async def step():
+        calls.append(1)
+        if len(calls) == 1:
+            raise Exception(STORM)
+        return "done"
+
+    assert await persistence.until_cured(step, operation="x", settings=(900.0, 900.0)) == "done"
+    assert clock.waits == [900.0]
+
+
+async def test_with_wanted_the_whole_pause_is_slept_while_the_answer_is_wanted(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(persistence, "_sleep", clock.sleep)
+    calls = []
+
+    async def step():
+        calls.append(1)
+        if len(calls) == 1:
+            raise Exception(STORM)
+        return "done"
+
+    result = await persistence.until_cured(
+        step, operation="x", settings=(2.5, 900.0), wanted=lambda: True
+    )
+    assert result == "done"
+    assert sum(clock.waits) == 2.5
+    assert all(seconds <= 1 for seconds in clock.waits)
+
+
+async def test_no_one_wanting_the_answer_in_the_last_second_of_the_pause_asks_the_door_no_more(
+    monkeypatch,
+):
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(persistence, "_sleep", sleep)
+    calls = []
+
+    async def step():
+        calls.append(1)
+        raise Exception(STORM)
+
+    with pytest.raises(persistence.AnswerNoLongerWanted):
+        await persistence.until_cured(
+            step,
+            operation="memory chain request",
+            settings=(2.5, 900.0),
+            wanted=lambda: sum(slept) < 2.5,
+        )
+
+    assert sum(slept) == 2.5
+    assert len(calls) == 1

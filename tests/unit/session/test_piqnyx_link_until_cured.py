@@ -38,6 +38,7 @@ from piqnyx_memory_stand import (
     write_config,
 )
 
+from openviking.session.memory import streaming_memory_updater as streaming_module
 from openviking.utils import piqnyx_persistence
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfigSingleton
 
@@ -332,3 +333,53 @@ async def test_a_merge_answered_after_its_spill_was_cancelled_writes_nothing(mon
 
     assert stand.storage.files[ANNA] == before
     assert not any(uri.endswith("/bob.md") for uri in stand.storage.memories())
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_spill_does_not_leave_its_merge_holding_the_batch_through_the_pause(
+    monkeypatch, tmp_path
+):
+    # Fable (10.12, 4): after the cancel the merge slept out its pause (up to 900 s) before asking
+    # whether anyone waits, holding its memory type's batch all that time. Here a pause of a real
+    # minute; the batch must be free within a few seconds of the cancel.
+    monkeypatch.setenv(piqnyx_persistence.ENV_BASE_SECONDS, "60")
+    monkeypatch.setenv(piqnyx_persistence.ENV_MAX_SECONDS, "60")
+    real_sleep = piqnyx_persistence._sleep
+    pausing = asyncio.Event()
+
+    async def pause(seconds):
+        pausing.set()
+        await real_sleep(seconds)
+
+    monkeypatch.setattr(piqnyx_persistence, "_sleep", pause)
+
+    def merge(_request):
+        raise storm()
+
+    stand = SessionStand(
+        monkeypatch, tmp_path, door=Door(extraction=first_honest_then(anna_and_bob), merge=merge)
+    )
+
+    def batches_busy() -> bool:
+        return any(
+            batcher._flush_lock.locked()
+            for updater in streaming_module._streaming_memory_updater_registry.values()
+            for batcher in updater._group_batchers.values()
+        )
+
+    try:
+        stand.door.merge = merged
+        await stand.run(1, ANNA_SPOKEN, "t1")
+        stand.door.merge = merge
+        run = asyncio.ensure_future(stand.run(2, ANNA_AGAIN, "t2"))
+        await asyncio.wait_for(pausing.wait(), timeout=30)
+        assert batches_busy(), "the merge did not hold its batch while it paused"
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and batches_busy():
+            await asyncio.sleep(0.05)
+        assert not batches_busy(), "the merge held its batch through the pause after the cancel"
+    finally:
+        await stand.close()

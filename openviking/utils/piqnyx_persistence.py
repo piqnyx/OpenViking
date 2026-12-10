@@ -76,6 +76,9 @@ _NETWORK_ERRORS = (asyncio.TimeoutError, TimeoutError, ConnectionError)
 # Read through the module, so that a test can stand a clock in its place.
 _sleep = asyncio.sleep
 
+# piqnyx (PLAN-razliv, 10.12): how often a pause asks whether anyone still waits for the answer.
+WANTED_ASKED_EVERY_SECONDS = 1.0
+
 # piqnyx (PLAN-razliv, 10.12): whether anyone still waits for the answer a link of the memory
 # chain waits out a storm for. A merge runs in the updater's batch, a task of its own: cancelling
 # the spill does not cancel it, and a merge waiting until cured would write after the cancel (and
@@ -247,9 +250,9 @@ async def until_cured(
     `on_wait(failed_attempts, kind, wait, error)` is told before every wait; if it
     breaks, that is written down and the repeats go on. Trouble waiting cannot
     cure is raised as it came. A cancel goes through at once, from the step and
-    from the wait alike. `wanted()`, when given, is asked after every failure, after
-    every wait and after the answer: once no one wants the answer, `AnswerNoLongerWanted`
-    is raised and the answer is not handed on.
+    from the wait alike. `wanted()`, when given, is asked after every failure, every
+    second of a wait and after the answer: once no one wants the answer,
+    `AnswerNoLongerWanted` is raised and the answer is not handed on.
     """
     failed_attempts = 0
     while True:
@@ -285,9 +288,20 @@ async def until_cured(
                         operation,
                         trouble,
                     )
-            await _sleep(wait)
-            if wanted is not None and not wanted():
-                raise AnswerNoLongerWanted(f"{operation}: no one waits for the answer") from error
+            # piqnyx (PLAN-razliv, 10.12): with `wanted` the pause is slept a second at a time and
+            # asked after each: a merge whose spill was cancelled does not hold its batch through a
+            # pause of up to the cap. Without it the pause is one wait, as before.
+            left = wait
+            while True:
+                step = left if wanted is None else min(left, WANTED_ASKED_EVERY_SECONDS)
+                await _sleep(step)
+                left -= step
+                if wanted is not None and not wanted():
+                    raise AnswerNoLongerWanted(
+                        f"{operation}: no one waits for the answer"
+                    ) from error
+                if left <= 0:
+                    break
             continue
         # piqnyx (PLAN-razliv, 10.12): the request was on its way when no one wanted its answer
         # any more (the spill was cancelled): the door's answer is not handed on, nothing is written.

@@ -979,22 +979,66 @@ def test_a_cut_target_with_the_path_of_a_live_file_reaches_that_file():
     assert _rules(notes) == [mini.TARGET_NOT_SHOWN]
 
 
-def test_a_target_the_list_does_not_have_and_no_path_has_no_rule_yet():
-    # proba-kf, K2 assistant: add to «…/bot_lines/self_irony/eva_u_servera.md», a file not shown.
-    answer = _answer(
-        {
-            "kind": "values",
-            "intent": "add",
-            "target": f"{VALUES}/freedom/volya.md",
-            "content": "Воля.",
-        }
-    )
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file", "new"])
+def test_a_target_the_list_does_not_have_is_read_as_the_path_when_there_is_no_path(intent):
+    # proba-kf, K2 assistant: add to «…/bot_lines/self_irony/eva_u_servera.md», a file not shown
+    # and no path -- the model made a new file and put its path where the target stands (Вит
+    # 24.12). The record goes on as with any path: to a file that is not there yet.
+    target = f"{VALUES}/freedom/volya.md"
+    record = {"kind": "values", "intent": intent, "target": target, "content": "Воля."}
 
-    records, notes = normalize(answer, _person())
+    records, notes = normalize(_answer(record), _person())
+
+    assert [(r.kind, r.intent, r.address, r.exists) for r in records] == [
+        ("values", intent, target, False)
+    ]
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_AS_PATH, False, False, target)
+    ]
+
+
+@pytest.mark.parametrize("intent", ["add", "new"])
+def test_a_target_is_not_read_as_the_path_when_the_record_has_a_path(intent):
+    # The record has its path, and the path lies under no kind of the group: thrown away as ever.
+    record = {"kind": "values", "intent": intent, "target": f"{VALUES}/freedom/volya.md"}
+    record.update(path="elsewhere/volya.md", content="Воля.")
+
+    records, notes = normalize(_answer(record), _person())
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.TARGET_UNKNOWN, True, True)
+    assert [note.rule for note in notes if note.dropped] == [mini.NO_PLACE]
+    assert mini.TARGET_AS_PATH not in _rules(notes)
+
+
+def test_a_target_read_as_the_path_goes_through_the_rules_of_paths():
+    target = f"{VALUES}/fredom/воля.md"
+    record = {"kind": "character", "intent": "add", "target": target, "content": "Воля."}
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert [(r.kind, r.address) for r in records] == [("values", f"{VALUES}/other/volya.md")]
+    assert _rules(notes) == [
+        mini.TARGET_AS_PATH,
+        mini.FOLDER_TO_OTHER,
+        mini.NAME_TRANSLITERATED,
+        mini.KIND_BY_PATH,
+    ]
+
+
+@pytest.mark.parametrize("target", [None, "", "values/volya.md", "volya", ["a.md"]])
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file"])
+def test_no_path_and_no_target_under_a_kind_of_the_group_leave_nowhere_to_go(intent, target):
+    # Nothing names the file: no path, and a target that is no file of the list and lies under no
+    # kind of the group.
+    record = {"kind": "values", "intent": intent, "content": "Воля."}
+    if target is not None:
+        record["target"] = target
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_UNKNOWN, True, False, target if isinstance(target, str) else "")
     ]
 
 
@@ -1257,24 +1301,45 @@ def test_the_name_of_an_event_passes_the_rule_of_names():
     assert _rules(notes) == [mini.NAME_TRANSLITERATED]
 
 
-def test_an_event_add_to_a_file_nobody_showed_and_no_path_has_no_rule_yet():
-    # Only a page of the diary needs no path: the name of an event is in its path, and here
-    # there is none.
-    answer = _answer(
-        {
-            "kind": "events",
-            "intent": "add",
-            "target": "events/2026/09/03/pogoda.md",
-            "ranges": "3",
-            "content": "Ещё.",
-        }
-    )
+@pytest.mark.parametrize("intent", ["add", "new"])
+def test_an_event_without_a_path_takes_its_name_from_a_target_read_as_the_path(intent):
+    # The date is the code's as ever: of the target only the name of the file is read.
+    target = "events/2026/08/29/pogoda.md"
+    record = {"kind": "events", "intent": intent, "target": target, "ranges": "3"}
+    record["content"] = "Ещё."
 
-    records, notes = normalize(answer, _events(days=DAYS))
+    records, notes = normalize(_answer(record), _events(days=DAYS))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [
+        (intent, "events/2026/09/03/pogoda.md", False)
+    ]
+    assert [(note.rule, note.was) for note in notes] == [(mini.TARGET_AS_PATH, target)]
+
+
+@pytest.mark.parametrize("intent", ["correct", "remove_part", "remove_file"])
+def test_a_change_of_an_event_the_list_has_not_is_thrown_away_without_a_path_too(intent):
+    target = "events/2026/08/29/pogoda.md"
+    record = {"kind": "events", "intent": intent, "target": target, "ranges": "3"}
+    record["content"] = "Не так."
+
+    records, notes = normalize(_answer(record), _events(days=DAYS))
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.TARGET_UNKNOWN, True, True)
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.TARGET_NOT_THERE, True, target)
+    ]
+
+
+def test_a_diary_add_with_a_cut_target_goes_to_the_page_of_its_ranges_as_before():
+    # A page of the diary needs no path, and its target is not read as one.
+    record = {"kind": "diary", "intent": "add", "target": "diary/2026/08/29.md", "ranges": "3-4"}
+    record["content"] = "День."
+
+    records, notes = normalize(_answer(record), _life(days=DAYS))
+
+    assert [(r.intent, r.address) for r in records] == [("add", f"{DIARY}/2026/09/03.md")]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, "diary/2026/08/29.md", "")
     ]
 
 

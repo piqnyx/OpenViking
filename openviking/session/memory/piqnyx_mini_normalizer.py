@@ -59,7 +59,8 @@ NO_OTHER = "no_other"  # a folder the list has not, or none, and the kind has no
 TARGET_WINS = "target_wins"  # the target is a file of the list and the path is another one
 TARGET_NOT_SHOWN = "target_not_shown"  # the target is no file of the list: the path decides
 TARGET_NOT_THERE = "target_not_there"  # a change of a dated file that the list has not
-TARGET_UNKNOWN = "target_unknown"  # no file of the list for the target and no path (no rule yet)
+TARGET_AS_PATH = "target_as_path"  # no path: a target that lies under a kind is read as the path
+TARGET_UNKNOWN = "target_unknown"  # no path, and the target names no file and lies under no kind
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
@@ -307,29 +308,35 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             return None
     else:
         owner = _kind_of(path, shown)
-        if (
-            owner is None
-            and not path
-            and isinstance(kind, str)
-            and _is_a_date(shown.kinds.get(kind))
-        ):
-            owner = shown.kinds[kind]  # the path of such a page is its date, and the code writes it
+        was = target if isinstance(target, str) else ""
+        by_target = False
+        if owner is None and not path:
+            if isinstance(kind, str) and _is_a_date(shown.kinds.get(kind)):
+                owner = shown.kinds[kind]  # the path of such a page is its date: the code's alone
+            else:
+                # No path, and the target lies under a kind of the group: the model put the path
+                # where the target stands, and the target is read as the path.
+                owner = _kind_of(was, shown)
+                if owner is not None:
+                    path, by_target = was, True
         dated = owner is not None and DAY in owner.parts
         # The date is never read out of a path, but a path that is a file of the list, whole, is
         # that file.
         listed = dated and intent != NEW and path in shown.files
         if intent != NEW:
             # A target that is no file of the list does not count: the record goes by its path.
-            was = target if isinstance(target, str) else ""
             if owner is None and not path:
-                notes.append(Note(TARGET_UNKNOWN, index, dropped=True, no_rule=True, was=was))
+                notes.append(Note(TARGET_UNKNOWN, index, dropped=True, was=was))
                 return None
             if dated and not listed and intent != ADD:
                 # The date the code writes is the day of the talk, and the file of that day is not
                 # the file the model named: only an add goes there.
                 notes.append(Note(TARGET_NOT_THERE, index, dropped=True, was=was))
                 return None
-            notes.append(Note(TARGET_NOT_SHOWN, index, was=was, now=path))
+            if not by_target:
+                notes.append(Note(TARGET_NOT_SHOWN, index, was=was, now=path))
+        if by_target:
+            notes.append(Note(TARGET_AS_PATH, index, was=was))
         if owner is None:
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None

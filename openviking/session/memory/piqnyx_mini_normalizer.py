@@ -47,6 +47,7 @@ DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no 
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
 FOREIGN_KEY = "foreign_key"  # a key the form does not have, of a record or beside (no rule yet)
+KEYS_SHIFTED = "keys_shifted"  # the action stood under the name of a kind, not under `intent`
 KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
 NO_PLACE = "no_place"  # the path lies under no kind of the group
 DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
@@ -259,19 +260,25 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     if not isinstance(sent, dict):
         notes.append(Note(NOT_A_RECORD, index, dropped=True))
         return None
+    intent = sent.get("intent")
+    # No `intent`, and a key named as a kind of memory holds an action: the model shifted the keys,
+    # and that key is the action. Two such keys are not guessed between (no rule).
+    shifted = [
+        key
+        for key, value in sent.items()
+        if "intent" not in sent and key not in _KEYS and key in shown.all_kinds and value in ACTIONS
+    ]
+    taken = shifted[0] if len(shifted) == 1 else None
+    if taken is not None:
+        intent = sent[taken]
+        notes.append(Note(KEYS_SHIFTED, index, was=taken, now=intent))
     for key in getattr(sent, "twice", ()):
         notes.append(Note(DUPLICATE_KEY, index, no_rule=True, was=key))
-    for key in sorted(str(key) for key in set(sent) - _KEYS):
+    for key in sorted(str(key) for key in set(sent) - _KEYS - {taken}):
         notes.append(Note(FOREIGN_KEY, index, no_rule=True, was=key))
-    intent = sent.get("intent")
     if not isinstance(intent, str) or intent not in ACTIONS:
-        # No `intent`, and a key named as a kind holds an action: the model shifted the keys. That
-        # such a key is the action is a proposal, not a rule yet.
-        shifted = "intent" not in sent and any(
-            key in shown.all_kinds and value in ACTIONS for key, value in sent.items()
-        )
         was = "" if intent is None else str(intent)
-        notes.append(Note(NO_ACTION, index, dropped=True, no_rule=shifted, was=was))
+        notes.append(Note(NO_ACTION, index, dropped=True, no_rule=len(shifted) > 1, was=was))
         return None
     content = sent.get("content")
     if not isinstance(content, str) or not content.strip():

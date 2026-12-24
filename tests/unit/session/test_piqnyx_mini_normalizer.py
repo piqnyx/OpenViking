@@ -412,32 +412,86 @@ def test_an_action_that_is_not_one_of_the_five_is_thrown_away(intent):
     ]
 
 
-def test_an_action_under_the_name_of_a_kind_has_no_rule_yet():
+@pytest.mark.parametrize("key", ["values", "tech_setup"])
+def test_an_action_under_the_name_of_a_kind_is_the_action(key):
     # proba-all41, K1 mind, three records: «"kind": "beliefs", "opinions": "new", "target": "new"…»
-    # -- the model shifted the keys. That it is the action is a proposal, not a rule (TZ-mini 6.1):
-    # the record is thrown away, and the note tells that a rule is missing.
-    record = _new("character", f"{VALUES}/freedom/svoboda.md")
+    # -- the model shifted the keys: the name of a kind stands where `intent` should (Вит 24.12).
+    # The name of any kind of memory will do, of this group or not: the path tells the kind.
+    path = f"{VALUES}/freedom/svoboda.md"
+    record = _new("character", path)
+    record[key] = record.pop("intent")
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert [(r.kind, r.intent, r.address) for r in records] == [("values", "new", path)]
+    assert [(note.rule, note.dropped, note.no_rule, note.was, note.now) for note in notes] == [
+        (mini.KEYS_SHIFTED, False, False, key, "new"),
+        (mini.KIND_BY_PATH, False, False, "character", "values"),
+    ]
+
+
+@pytest.mark.parametrize("action", ["add", "correct", "remove_part", "remove_file"])
+def test_any_action_may_stand_under_the_name_of_a_kind(action):
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = {"kind": "values", "values": action, "target": live, "content": "Ещё."}
+
+    records, notes = normalize(_answer(record), _person(files=[live]))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [(action, live, True)]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.KEYS_SHIFTED, "values", action)
+    ]
+
+
+def test_a_record_with_shifted_keys_goes_through_the_other_rules_like_any_record():
+    record = _new("values", f"{VALUES}/freedom/svoboda.md", content="  ")
     record["values"] = record.pop("intent")
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped) for note in notes] == [
+        (mini.KEYS_SHIFTED, False),
+        (mini.NOTHING_TO_WRITE, True),
+    ]
+
+
+def test_two_actions_under_the_names_of_kinds_are_not_guessed_between():
+    # Which of the two is the action is not decided: the record is thrown away, as it was.
+    record = _new("character", f"{VALUES}/freedom/svoboda.md")
+    del record["intent"]
+    record.update(values="new", worries="add")
 
     records, notes = normalize(_answer(record), _person())
 
     assert records == []
     assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
         (mini.FOREIGN_KEY, False, True, "values"),
+        (mini.FOREIGN_KEY, False, True, "worries"),
         (mini.NO_ACTION, True, True, ""),
     ]
 
 
-def test_the_name_of_a_kind_of_another_group_counts_as_the_name_of_a_kind_too():
-    # «Named as a kind» (TZ-mini 6.1) is any kind of memory, not only one of this group.
-    record = _new("character", f"{VALUES}/freedom/svoboda.md")
-    record["tech_setup"] = record.pop("intent")
+def test_a_key_of_the_form_is_never_the_shifted_action_whatever_the_kinds_are_called():
+    # «"target": "new"» is the form itself; were a kind of memory ever called «target», it would
+    # not make every record without an action a new one.
+    record = _new("values", f"{VALUES}/freedom/svoboda.md")
+    del record["intent"]
+    kinds = [Kind("values", base=VALUES, parts=(LISTED, NAME))]
+    shown = mini.Shown(
+        kinds={kind.name: kind for kind in kinds},
+        folders=frozenset({f"{VALUES}/freedom"}),
+        files=frozenset(),
+        all_kinds=frozenset({"values", "target"}),
+        days=(),
+        first_day="2026-09-02",
+    )
 
-    _records, notes = normalize(_answer(record), _person())
+    records, notes = normalize(_answer(record), shown)
 
+    assert records == []
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.FOREIGN_KEY, False, True),
-        (mini.NO_ACTION, True, True),
+        (mini.NO_ACTION, True, False)
     ]
 
 
@@ -456,11 +510,14 @@ def test_no_other_key_makes_a_record_without_an_action_a_case_without_a_rule(mor
     del record["intent"]
     record.update(more)
 
+    key = next(key for key in more if key != "intent")
+
     records, notes = normalize(_answer(record), _person())
 
     assert records == []
-    assert [(note.rule, note.no_rule) for note in notes if note.dropped] == [
-        (mini.NO_ACTION, False)
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOREIGN_KEY, False, True, key),
+        (mini.NO_ACTION, True, False, more.get("intent") or ""),
     ]
 
 

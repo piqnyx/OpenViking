@@ -969,17 +969,36 @@ def test_a_kind_of_one_file_is_known_by_its_file_whatever_the_model_called_it():
             "target": "identity.md",
             "content": "Просит забыть.",
         },
-        {"kind": "identity", "intent": "add", "target": "soul.md", "content": "Имя — Эва."},
     ],
 )
-def test_what_a_kind_of_one_file_does_not_have_has_no_rule_yet(record):
-    # A kind of one file has add, correct and remove_part, and one target. Nothing else was met or
-    # decided.
+def test_an_action_a_kind_of_one_file_does_not_have_has_no_rule_yet(record):
+    # A kind of one file has add, correct and remove_part. Nothing else was met or decided.
     records, notes = normalize(_answer(record), _identity(files=["identity.md"]))
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.ONE_FILE_NOT_IN_FORM, True, True)
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.ONE_FILE_NOT_IN_FORM, True, True, record["intent"])
+    ]
+
+
+@pytest.mark.parametrize("target", [None, "", "identity", "new", "memories/identity.md", "soul.md"])
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part"])
+def test_a_record_of_a_kind_of_one_file_goes_to_its_file_whatever_its_target(intent, target):
+    # The kind has one file, so where to put the record is no question (TZ-mini 14.3 leaves it open
+    # for the other kinds only). A target that is not the file does not count, and is noted.
+    record = {"kind": "identity", "intent": intent, "content": "Имя — Эва."}
+    if target is not None:
+        record["target"] = target
+
+    records, notes = normalize(_answer(record), _identity(files=["identity.md"]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        intent,
+        "identity.md",
+        True,
+    )
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, False, target or "", "identity.md")
     ]
 
 

@@ -58,7 +58,7 @@ TARGET_UNKNOWN = "target_unknown"  # no file of the list for the target and no p
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
-ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: not its action or target
+ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
 
@@ -206,10 +206,13 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
     one = _of_one_file(kind, target, shown)
     if one is not None:
-        # A kind of one file has three actions and one target; nothing else is decided (no rule).
-        if intent not in _ONE_FILE_ACTIONS or target != one.file:
+        # A kind of one file has three actions; nothing is decided of the others (no rule).
+        if intent not in _ONE_FILE_ACTIONS:
             notes.append(Note(ONE_FILE_NOT_IN_FORM, index, dropped=True, no_rule=True, was=intent))
             return None
+        if target != one.file:  # the kind has one file: there is nowhere else for the record to go
+            was = target if isinstance(target, str) else ""
+            notes.append(Note(TARGET_NOT_SHOWN, index, was=was, now=one.file))
         owner, address = one, one.file
     elif owner is not None:
         # A file of the list for the target is where the record goes, whatever its path says.

@@ -280,7 +280,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     kind, target, path = sent.get("kind"), sent.get("target"), sent.get("path")
     path = path if isinstance(path, str) else ""
     owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
-    one = _of_one_file(kind, target, shown)
+    one = _of_one_file(kind, target, path, shown)
     if one is not None:
         # A kind of one file has three actions; nothing is decided of the others (no rule).
         if intent not in _ONE_FILE_ACTIONS:
@@ -392,12 +392,14 @@ def _names_nothing(piece: str) -> bool:
     return not any(sign.isprintable() and not sign.isspace() and sign != "." for sign in stem)
 
 
-def _of_one_file(kind: Any, target: Any, shown: Shown) -> Optional[Kind]:
-    """The kind of one file the record is for: named by the record or aimed at by its target."""
+def _of_one_file(kind: Any, target: Any, path: str, shown: Shown) -> Optional[Kind]:
+    """The kind of one file the record is for: named by the record, or aimed at by its target or,
+    when the target is no file of the list («target wins»), by its path."""
     named = shown.kinds.get(kind) if isinstance(kind, str) else None
     if named is not None and named.file:
         return named
-    return next((one for one in shown.kinds.values() if one.file and one.file == target), None)
+    aims = [target] if isinstance(target, str) and target in shown.files else [target, path]
+    return next((one for one in shown.kinds.values() if one.file and one.file in aims), None)
 
 
 def _is_a_date(kind: Optional[Kind]) -> bool:

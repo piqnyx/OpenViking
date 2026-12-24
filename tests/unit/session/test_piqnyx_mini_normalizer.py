@@ -1300,14 +1300,18 @@ def test_a_part_of_the_file_of_a_kind_of_one_file_can_be_removed():
     assert notes == []
 
 
-def test_a_kind_of_one_file_is_known_by_its_file_whatever_the_model_called_it():
+@pytest.mark.parametrize("files", [[], ["identity.md"]])
+def test_a_kind_of_one_file_is_known_by_its_file_whatever_the_model_called_it(files):
+    # The file may be there already or not yet (the first spill).
     answer = _answer(
         {"kind": "persona", "intent": "add", "target": "identity.md", "content": "Имя — Эва."}
     )
 
-    records, notes = normalize(answer, _identity())
+    records, notes = normalize(answer, _identity(files=files))
 
-    assert (records[0].kind, records[0].address) == ("identity", "identity.md")
+    assert [(r.kind, r.address, r.exists) for r in records] == [
+        ("identity", "identity.md", bool(files))
+    ]
     assert _rules(notes) == [mini.KIND_BY_PATH]
 
 
@@ -1357,6 +1361,44 @@ def test_a_record_of_a_kind_of_one_file_goes_to_its_file_whatever_its_target(int
     )
     assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
         (mini.TARGET_NOT_SHOWN, False, target or "", "identity.md")
+    ]
+
+
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part"])
+@pytest.mark.parametrize("target", [None, "", "memories/identity.md"])
+def test_a_kind_of_one_file_is_known_by_a_path_that_is_its_file(intent, target):
+    # The model missed both the name of the kind and the target, and the path names the file whole.
+    record = {"kind": "persona", "intent": intent, "path": "identity.md", "content": "Имя — Эва."}
+    if target is not None:
+        record["target"] = target
+
+    records, notes = normalize(_answer(record), _identity(files=["identity.md"]))
+
+    assert [(r.kind, r.intent, r.address, r.exists) for r in records] == [
+        ("identity", intent, "identity.md", True)
+    ]
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, False, target or "", "identity.md"),
+        (mini.KIND_BY_PATH, False, "persona", "identity"),
+    ]
+
+
+def test_a_live_target_wins_over_a_path_that_is_the_file_of_a_kind_of_one_file():
+    # «Target wins»: the path is looked at only when the target is no file of the list.
+    live = f"{VALUES}/freedom/svoboda.md"
+    kinds = [
+        Kind("values", base=VALUES, parts=(LISTED, NAME)),
+        Kind("identity", file="identity.md"),
+    ]
+    shown = _shown(kinds, folders=[f"{VALUES}/freedom"], files=[live, "identity.md"])
+    record = {"kind": "values", "intent": "add", "target": live, "path": "identity.md"}
+    record["content"] = "Ещё."
+
+    records, notes = normalize(_answer(record), shown)
+
+    assert [(r.kind, r.address) for r in records] == [("values", live)]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.TARGET_WINS, "identity.md", live)
     ]
 
 

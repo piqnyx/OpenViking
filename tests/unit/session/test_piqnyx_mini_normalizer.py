@@ -771,7 +771,10 @@ def test_the_table_of_transliteration_is_the_one_of_the_request():
     [
         ("tsifrovoy_al truizm.md", "tsifrovoy_al_truizm.md"),  # proba-kf, K3 person
         ("a  b c.md", "a__b_c.md"),  # every blank, one for one
-        (" svoboda .md", "_svoboda_.md"),
+        (" svoboda .md", "svoboda.md"),  # at the edges of the name and before «.md»: cut off
+        ("delo.md ", "delo.md"),
+        ("delo  .md", "delo.md"),
+        ("  al truizm .md  ", "al_truizm.md"),
     ],
 )
 def test_a_blank_in_the_name_of_a_file_becomes_an_underscore(sent, mended):
@@ -809,7 +812,15 @@ def test_a_blank_does_not_hide_a_name_that_is_not_in_form_otherwise():
 
 @pytest.mark.parametrize(
     "name",
-    ["svoboda", "Svoboda.md", "svo-boda.md", "svo\x00boda.md", "a\tb.md", "a\xa0b.md"],
+    [
+        "svoboda",
+        "Svoboda.md",
+        "svo-boda.md",
+        "svo\x00boda.md",
+        "a\tb.md",
+        "a\xa0b.md",
+        "svoboda.md\t",  # only the plain blank is mended
+    ],
 )
 def test_a_name_no_rule_mends_goes_on_with_a_note(name):
     # Not decided: a name without «.md», a capital letter, a hyphen, a sign nobody can see inside a

@@ -52,7 +52,7 @@ KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the
 NO_PLACE = "no_place"  # the path lies under no kind of the group
 DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
 DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group; it stays
-NAME_BLANKS = "name_blanks"  # blanks in the name of the file: made underscores
+NAME_BLANKS = "name_blanks"  # blanks in the name of the file: underscores inside, none at the edges
 NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
 FOLDER_TO_OTHER = "folder_to_other"  # a folder the list has not, or none; the kind has «other»
@@ -500,11 +500,18 @@ def _day_of(ranges: Any, index: int, shown: Shown, notes: List[Note]) -> str:
 
 
 def _named(sent: str, index: int, notes: List[Note]) -> str:
-    """The name of a file put in form: Cyrillic letters transliterated, blanks made underscores."""
+    """The name of a file put in form: Cyrillic letters transliterated, blanks mended.
+
+    A blank inside the name becomes an underscore (the model broke a word in two); blanks at the
+    edges of the name and before «.md» are cut off.
+    """
     latin = transliterate(sent)
     if latin != sent:
         notes.append(Note(NAME_TRANSLITERATED, index, was=sent, now=latin))
-    name = latin.replace(" ", "_")  # the model broke a word in two
+    name = latin.strip(" ")
+    if name.endswith(".md"):
+        name = name[:-3].rstrip(" ") + ".md"
+    name = name.replace(" ", "_")
     if name != latin:
         notes.append(Note(NAME_BLANKS, index, was=latin, now=name))
     if not name.endswith(".md") or not _NAME_IN_FORM.fullmatch(name[:-3]):

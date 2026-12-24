@@ -59,6 +59,7 @@ NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is ther
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: not its action or target
+FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
@@ -282,10 +283,20 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
                 return None
             notes.append(Note(FOLDER_TO_OTHER, index, was=piece, now=OTHER))
             piece = OTHER
+        elif _names_nothing(piece):  # no folder or no file to write, and «..» leaves the folder
+            notes.append(Note(NO_PLACE, index, dropped=True, was=path))
+            return None
+        elif part == FREE and not _NAME_IN_FORM.fullmatch(piece):
+            notes.append(Note(FOLDER_NOT_IN_FORM, index, no_rule=True, was=piece))
         elif part == NAME:
             piece = _named(piece, index, notes)
         address = f"{address}/{piece}"
     return address
+
+
+def _names_nothing(piece: str) -> bool:
+    """Whether a piece of a path is no name at all: empty, blanks or dots, «.md» or not."""
+    return not (piece[:-3] if piece.endswith(".md") else piece).strip(". ")
 
 
 def _of_one_file(kind: Any, target: Any, shown: Shown) -> Optional[Kind]:
@@ -312,7 +323,7 @@ def _dated(
     name = ""
     if kind.parts[-1] == NAME:
         name = path.rpartition("/")[2]
-        if not name:
+        if _names_nothing(name):
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
         name = "/" + _named(name, index, notes)

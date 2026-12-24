@@ -395,6 +395,17 @@ def test_cyrillic_letters_of_a_name_are_transliterated(sent, mended):
     ]
 
 
+@pytest.mark.parametrize("name", ["", ".", "..", ".md", "...md", " .md"])
+def test_a_path_that_names_no_file_is_thrown_away(name):
+    # No name, or dots for a name: there is no file to write, and «..» would leave the folder.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/freedom/{name}")), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.NO_PLACE, True, False, f"{VALUES}/freedom/{name}")
+    ]
+
+
 def test_the_table_of_transliteration_is_the_one_of_the_request():
     # TZ-mini 5.4.5: the same table the request gives the model.
     table = (
@@ -447,8 +458,8 @@ def test_a_folder_the_list_does_not_have_of_a_kind_without_other_is_thrown_away(
     records, notes = normalize(_answer(_new("goals", f"{GOALS}/weeks/pokhudet.md")), _person())
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.NO_OTHER, True, False)
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.NO_OTHER, True, False, "weeks")
     ]
 
 
@@ -461,9 +472,42 @@ def test_a_new_folder_where_the_kind_allows_one_stays():
     assert notes == []
 
 
-def test_a_path_with_a_wrong_number_of_parts_has_no_rule_yet():
-    # proba-all41, K8 person: «person/character/values/stoitsizm.md», no folder at all. Not decided.
-    records, notes = normalize(_answer(_new("values", f"{VALUES}/stoitsizm.md")), _person())
+@pytest.mark.parametrize("folder", ["", ".", "..", " "])
+def test_a_new_folder_that_is_no_name_is_thrown_away(folder):
+    path = f"{NOTES}/{folder}/ochered.md"
+
+    records, notes = normalize(_answer(_new("project_notes", path)), _life())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [(mini.NO_PLACE, True, path)]
+
+
+@pytest.mark.parametrize("folder", ["Мой проект", "My_Project", "gemini-proxy"])
+def test_a_new_folder_not_in_the_form_of_names_has_no_rule_yet(folder):
+    # Not met in the probes (0 of 5700 records). Not decided: the record goes on, with a note.
+    path = f"{NOTES}/{folder}/ochered.md"
+
+    records, notes = normalize(_answer(_new("project_notes", path)), _life())
+
+    assert records[0].address == path
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOLDER_NOT_IN_FORM, False, True, folder)
+    ]
+
+
+def test_the_folder_of_a_kind_ends_where_its_name_ends():
+    # «…/valuesX/…» is not under «…/values».
+    records, notes = normalize(_answer(_new("values", f"{VALUES}X/freedom/svoboda.md")), _person())
+
+    assert records == []
+    assert _rules(notes) == [mini.NO_PLACE]
+
+
+@pytest.mark.parametrize("tail", ["stoitsizm.md", "freedom/deep/stoitsizm.md"])
+def test_a_path_with_a_wrong_number_of_parts_has_no_rule_yet(tail):
+    # proba-all41, K8 person: «person/character/values/stoitsizm.md», no folder at all. Not decided;
+    # nor is a folder too many.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/{tail}")), _person())
 
     assert records == []
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
@@ -490,7 +534,9 @@ def test_a_live_target_wins_over_a_path():
     records, notes = normalize(answer, _person(files=[live]))
 
     assert (records[0].address, records[0].exists) == (live, True)
-    assert [(note.rule, note.dropped) for note in notes] == [(mini.TARGET_WINS, False)]
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.TARGET_WINS, False, f"{VALUES}/other/volya.md", live)
+    ]
 
 
 def test_a_new_record_with_a_live_file_for_its_target_goes_to_that_file():
@@ -524,7 +570,9 @@ def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_i
         f"{VALUES}/freedom/svoboda.md",
         False,
     )
-    assert [(note.rule, note.dropped) for note in notes] == [(mini.TARGET_NOT_SHOWN, False)]
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, False, "values/svoboda.md", f"{VALUES}/freedom/svoboda.md")
+    ]
 
 
 def test_a_cut_target_with_the_path_of_a_live_file_reaches_that_file():
@@ -567,7 +615,9 @@ def test_a_new_record_whose_address_is_a_live_file_is_paired_with_it():
     records, notes = normalize(_answer(_new("values", live)), _person(files=[live]))
 
     assert (records[0].intent, records[0].address, records[0].exists) == ("new", live, True)
-    assert [(note.rule, note.dropped) for note in notes] == [(mini.NEW_ON_LIVE, False)]
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.NEW_ON_LIVE, False, live)
+    ]
 
 
 def test_a_record_of_one_kind_aimed_at_a_file_of_another_has_no_rule_yet():
@@ -759,7 +809,9 @@ def test_a_diary_page_needs_no_path_at_all():
     assert notes == []
 
 
-@pytest.mark.parametrize("path", ["events/2026/09/03/", "events/"])
+@pytest.mark.parametrize(
+    "path", ["events/2026/09/03/", "events/", "events/2026/09/03/..", "events/.md"]
+)
 def test_an_event_whose_path_names_no_file_is_thrown_away(path):
     records, notes = normalize(_answer(_new("events", path, ranges="3")), _events(days=DAYS))
 
@@ -807,6 +859,16 @@ def test_a_record_with_no_path_and_no_kind_of_the_group_is_thrown_away(kind):
 
     assert records == []
     assert [(note.rule, note.dropped) for note in notes] == [(mini.NO_PLACE, True)]
+
+
+def test_a_diary_page_with_a_path_outside_the_diary_is_thrown_away():
+    # A page needs no path; a path that leads elsewhere is a path under no kind of the group.
+    answer = _answer(_new("diary", "elsewhere/2026/09/02.md", ranges="0-2"))
+
+    records, notes = normalize(answer, _life(days=DAYS))
+
+    assert records == []
+    assert _rules(notes) == [mini.NO_PLACE]
 
 
 def test_an_add_to_a_diary_page_of_the_list_keeps_the_page():

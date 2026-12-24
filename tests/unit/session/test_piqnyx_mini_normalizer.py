@@ -428,6 +428,19 @@ def test_an_action_under_the_name_of_a_kind_has_no_rule_yet():
     ]
 
 
+def test_the_name_of_a_kind_of_another_group_counts_as_the_name_of_a_kind_too():
+    # «Named as a kind» (TZ-mini 6.1) is any kind of memory, not only one of this group.
+    record = _new("character", f"{VALUES}/freedom/svoboda.md")
+    record["tech_setup"] = record.pop("intent")
+
+    _records, notes = normalize(_answer(record), _person())
+
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.FOREIGN_KEY, False, True),
+        (mini.NO_ACTION, True, True),
+    ]
+
+
 @pytest.mark.parametrize(
     "more",
     [
@@ -435,6 +448,7 @@ def test_an_action_under_the_name_of_a_kind_has_no_rule_yet():
         {"values": "forget"},  # not an action
         {"values": ["new"]},  # not an action
         {"values": "new", "intent": "forget"},  # the record has its `intent`
+        {"values": "new", "intent": None},  # and here it has: an `intent` of nothing
     ],
 )
 def test_no_other_key_makes_a_record_without_an_action_a_case_without_a_rule(more):
@@ -953,6 +967,8 @@ def test_the_date_of_an_event_is_the_day_of_its_ranges_not_the_one_in_its_path()
         ("8, 3-400", "17"),  # numbers past the end of the talk are not there
         ("3-4,4,4,4-8", "17"),  # a message named twice is one message
         ("8-3, 4", "03"),  # a range written backwards names nothing
+        ("0-1, abc, 5-8", "17"),  # a part that is no range names nothing, the rest stand
+        ("3?, 3", "03"),
     ],
 )
 def test_the_day_of_a_record_is_the_day_most_messages_of_its_ranges_fall_on(ranges, day):
@@ -1016,7 +1032,18 @@ def test_a_message_without_a_day_is_not_counted():
     assert notes == []
 
 
-@pytest.mark.parametrize("first_day", ["", "вчера", "2026-9-2"])
+def test_a_day_of_a_message_that_is_not_a_date_and_nothing_else_gives_no_place():
+    # A day is «YYYY-MM-DD» whole; a day and a time, cut by the place of the signs, would give a
+    # folder nobody meant.
+    answer = _answer(_new("events", "events/2026/09/02/pogoda.md", ranges="0"))
+
+    records, notes = normalize(answer, _events(days=["2026-09-02T10:00"]))
+
+    assert records == []
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.NO_PLACE, True)]
+
+
+@pytest.mark.parametrize("first_day", ["", "вчера", "2026-9-2", "2026-09-02T10:00"])
 def test_a_file_with_a_date_in_its_path_has_no_place_when_no_day_is_known(first_day):
     shown = _shown(
         [Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))],
@@ -1414,6 +1441,17 @@ def test_a_live_target_wins_over_a_path_that_is_the_file_of_a_kind_of_one_file()
     assert [(note.rule, note.was, note.now) for note in notes] == [
         (mini.TARGET_WINS, "identity.md", live)
     ]
+
+
+def test_a_path_beside_the_exact_target_of_a_kind_of_one_file_is_not_read():
+    # The record names its file by the target; whatever stands in its path, the file is one.
+    record = {"kind": "identity", "intent": "add", "target": "identity.md", "content": "Имя — Эва."}
+    record["path"] = "elsewhere/imya.md"
+
+    records, notes = normalize(_answer(record), _identity(files=["identity.md"]))
+
+    assert [(r.kind, r.address, r.exists) for r in records] == [("identity", "identity.md", True)]
+    assert notes == []
 
 
 # --- several records, several rules ---------------------------------------------------------------

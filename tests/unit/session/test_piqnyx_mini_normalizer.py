@@ -1055,18 +1055,21 @@ def test_a_new_record_whose_address_is_a_live_file_is_paired_with_it():
     ]
 
 
-def test_a_record_of_one_kind_aimed_at_a_file_of_another_has_no_rule_yet():
-    # proba-kd, K9 assistant: an interaction_feedback record with a directives file for the target.
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file", "new"])
+def test_a_record_of_one_kind_aimed_at_a_file_of_another_is_thrown_away(intent):
+    # proba-kd, K9 assistant: an interaction_feedback record (Vit's praise) with a directives file
+    # for the target. Which of the two the model got wrong the code cannot tell, and a good file is
+    # not to be spoiled with a text of another kind (Вит 24.12).
     live = f"{VALUES}/freedom/svoboda.md"
     answer = _answer(
-        {"kind": "worries", "intent": "add", "target": live, "content": "Тревога о свободе."}
+        {"kind": "worries", "intent": intent, "target": live, "content": "Тревога о свободе."}
     )
 
     records, notes = normalize(answer, _person(files=[live]))
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.KIND_AGAINST_TARGET, True, True)
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.KIND_AGAINST_TARGET, True, False, "worries")
     ]
 
 

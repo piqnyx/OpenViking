@@ -62,7 +62,7 @@ TARGET_NOT_THERE = "target_not_there"  # a change of a dated file that the list 
 TARGET_AS_PATH = "target_as_path"  # no path: a target that lies under a kind is read as the path
 TARGET_UNKNOWN = "target_unknown"  # no path, and the target names no file and lies under no kind
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
-KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
+KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, and a target of another kind
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
@@ -304,7 +304,8 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         if path and path != target:
             notes.append(Note(TARGET_WINS, index, was=path, now=target))
         if isinstance(kind, str) and kind in shown.kinds and kind != owner.name:
-            notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, no_rule=True, was=kind))
+            # Which of the two the model got wrong is not known, and the file is not to be spoiled.
+            notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, was=kind))
             return None
     else:
         owner = _kind_of(path, shown)

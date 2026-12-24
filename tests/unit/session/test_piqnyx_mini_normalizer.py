@@ -1,0 +1,216 @@
+# piqnyx: the answer of a mini extraction, checked and mended by code before the merge (TZ 6.1).
+# SPDX-License-Identifier: AGPL-3.0
+"""A mini extraction answers with `{"records": [...]}`: what to do with which file of its group.
+The model errs in the form of it -- a folder's name for the kind, a folder the list does not have,
+a Cyrillic letter in a file's name, a date of its own in the path. `normalize` passes every record
+through the rules the plan has decided (TZ-mini 6.1): what a rule mends goes on, what no rule can
+mend is thrown away with a note, and a case nobody has decided yet is told apart by its note
+(`no_rule`).
+
+The cases are the ones the probes met (proba-all41, proba-kf, proba-kd; the survey is
+`razbor/obzor.py`): the paths and the names below are as the model sent them. The view of memory
+(`Shown`) is a small copy of what the request of a group shows: the kinds with the shape of their
+paths, the folders and the files.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from openviking.session.memory import piqnyx_mini_normalizer as mini
+from openviking.session.memory.piqnyx_mini_normalizer import (
+    DAY,
+    FREE,
+    LISTED,
+    MONTH,
+    NAME,
+    YEAR,
+    Kind,
+    Shown,
+    normalize,
+)
+from openviking.utils.piqnyx_persistence import UnusableAnswer
+
+VALUES = "person/character/values"
+WORRIES = "person/psychology/worries"
+DIARY = "life/chronology/diary"
+NOTES = "life/projects/project_notes"
+GOALS = "person/development/goals"
+
+ALL_KINDS = frozenset(
+    {
+        "values",
+        "worries",
+        "goals",
+        "diary",
+        "project_notes",
+        "events",
+        "identity",
+        "tech_setup",
+        "media",
+    }
+)
+
+
+def _shown(kinds, folders=(), files=(), days=(), first_day="2026-09-02"):
+    return Shown(
+        kinds={kind.name: kind for kind in kinds},
+        folders=frozenset(folders),
+        files=frozenset(files),
+        all_kinds=ALL_KINDS,
+        days=tuple(days),
+        first_day=first_day,
+    )
+
+
+def _person(files=()):
+    return _shown(
+        [
+            Kind("values", base=VALUES, parts=(LISTED, NAME)),
+            Kind("worries", base=WORRIES, parts=(LISTED, NAME)),
+            Kind("goals", base=GOALS, parts=(LISTED, NAME)),
+        ],
+        folders=[
+            f"{VALUES}/freedom",
+            f"{VALUES}/work",
+            f"{VALUES}/other",
+            f"{WORRIES}/home",
+            f"{WORRIES}/other",
+            f"{GOALS}/now",
+            f"{GOALS}/months",
+        ],
+        files=files,
+    )
+
+
+def _life(files=(), days=()):
+    return _shown(
+        [
+            Kind("diary", base=DIARY, parts=(YEAR, MONTH, DAY)),
+            Kind("project_notes", base=NOTES, parts=(FREE, NAME)),
+        ],
+        folders=[f"{NOTES}/openclaw"],
+        files=files,
+        days=days,
+    )
+
+
+def _events(days=()):
+    return _shown([Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))], days=days)
+
+
+def _identity(files=()):
+    return _shown([Kind("identity", file="identity.md")], files=files)
+
+
+def _answer(*records, **extra):
+    return json.dumps({"records": list(records), **extra}, ensure_ascii=False)
+
+
+def _new(kind, path, content="Вит считает свободу самым ценным.", **more):
+    return {
+        "kind": kind,
+        "intent": "new",
+        "target": "new",
+        "path": path,
+        "content": content,
+        **more,
+    }
+
+
+def _rules(notes):
+    return [note.rule for note in notes]
+
+
+# --- a record with nothing to mend ----------------------------------------------------------------
+
+
+def test_a_record_in_good_form_goes_on_as_it_is():
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/freedom/svoboda.md")), _person())
+
+    assert notes == []
+    assert len(records) == 1
+    record = records[0]
+    assert (record.kind, record.intent, record.address) == (
+        "values",
+        "new",
+        f"{VALUES}/freedom/svoboda.md",
+    )
+    assert record.content == "Вит считает свободу самым ценным."
+    assert record.exists is False
+    assert record.doubt == ""
+
+
+def test_an_empty_answer_is_a_good_answer():
+    # TZ-mini 6.3: the group found nothing to remember -- no records, no notes, nobody asked again.
+    assert normalize('{"records": []}', _person()) == ([], [])
+
+
+def test_an_add_to_a_file_of_the_list_goes_to_that_file():
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(
+        {
+            "kind": "values",
+            "intent": "add",
+            "target": live,
+            "content": "Свобода — отсутствие цензоров.",
+        }
+    )
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert notes == []
+    assert (records[0].intent, records[0].address, records[0].exists) == ("add", live, True)
+
+
+def test_a_doubt_that_names_a_kind_of_another_group_stays():
+    answer = _answer(_new("values", f"{VALUES}/work/bezuprechnost.md", doubt="tech_setup"))
+
+    records, notes = normalize(answer, _person())
+
+    assert notes == []
+    assert records[0].doubt == "tech_setup"
+
+
+# --- the answer as a whole ------------------------------------------------------------------------
+
+
+def test_an_answer_only_the_repair_reads_is_read():
+    # proba-kd, F5 life: a whole object and one more quote after it.
+    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md")) + '\n"'
+
+    records, notes = normalize(answer, _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/freedom/svoboda.md"]
+    assert _rules(notes) == [mini.ANSWER_REPAIRED]
+    assert notes[0].dropped is False
+
+
+def test_a_fence_of_markdown_around_the_answer_is_no_trouble():
+    answer = "```json\n" + _answer(_new("values", f"{VALUES}/freedom/svoboda.md")) + "\n```"
+
+    records, notes = normalize(answer, _person())
+
+    assert len(records) == 1 and notes == []
+
+
+@pytest.mark.parametrize(
+    "answer", ["", "   ", "Извини, не могу.", "[]", '{"record": []}', '{"records": {}}']
+)
+def test_an_answer_that_is_not_the_form_cannot_be_used(answer):
+    # The chain asks the group again (TZ-mini 6.4); the normalizer only tells it so.
+    with pytest.raises(UnusableAnswer):
+        normalize(answer, _person())
+
+
+def test_a_record_that_is_not_an_object_is_thrown_away():
+    answer = json.dumps({"records": ["values", _new("values", f"{VALUES}/freedom/svoboda.md")]})
+
+    records, notes = normalize(answer, _person())
+
+    assert len(records) == 1
+    assert [(note.rule, note.index, note.dropped) for note in notes] == [
+        (mini.NOT_A_RECORD, 0, True)
+    ]

@@ -1,0 +1,160 @@
+# piqnyx: the answer of a mini extraction, checked and mended by code before the merge (TZ 6.1).
+# SPDX-License-Identifier: AGPL-3.0
+"""The answer of a mini extraction, checked and mended by code.
+
+A mini extraction is one request for one group of kinds of memory; it answers with
+`{"records": [{kind, intent, target, path, ranges, content, doubt}]}`: what the talk brought for
+which file of the group. The model errs in the form of it, and the same few ways every time.
+`normalize` reads the answer and passes every record through the rules: what a rule mends goes on
+to the merge, what no rule can mend is thrown away, and every such step leaves a note for the
+caller's log. Nothing is guessed: a record is never moved by a likeness of names.
+
+The normalizer knows nothing of the storage and asks no model. What the request showed the model
+-- the kinds of the group with the shape of their paths, the folders and the files that are there,
+the day of every message -- comes to it as plain data (`Shown`), made by whoever built the request.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, FrozenSet, List, Mapping, Optional, Tuple
+
+import json_repair
+
+from openviking.utils.piqnyx_persistence import UnusableAnswer
+
+# The parts of a kind's path after its folder, in the words of the template of the file's name.
+LISTED = "listed"  # a folder the model picks from the list
+FREE = "free"  # a folder from the list or a new one
+NAME = "name"  # the name of the file
+YEAR, MONTH, DAY = "year", "month", "day"  # the date; the code alone writes it
+
+NEW = "new"
+
+# What a note tells of.
+ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON only
+NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
+
+_WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+
+
+@dataclass(frozen=True)
+class Kind:
+    """A kind of memory, as the request of its group shows it.
+
+    `base` is the kind's folder under the root of memory and `parts` what follows it, the file last
+    («person/character/values» + (LISTED, NAME)). A kind of one file (profile, identity, soul) has
+    neither: `file` is its one file in the root.
+    """
+
+    name: str
+    base: str = ""
+    parts: Tuple[str, ...] = ()
+    file: str = ""
+
+
+@dataclass(frozen=True)
+class Shown:
+    """What the request of a group showed the model, and the days of the talk it read.
+
+    `folders` and `files` are paths under the root of memory, as the list in the request gives them;
+    `all_kinds` the names of every kind of memory; `days[n]` the day («YYYY-MM-DD») of the message
+    numbered n in the talk, `first_day` the day the talk began.
+    """
+
+    kinds: Mapping[str, Kind]
+    folders: FrozenSet[str]
+    files: FrozenSet[str]
+    all_kinds: FrozenSet[str]
+    days: Tuple[str, ...]
+    first_day: str
+
+
+@dataclass(frozen=True)
+class Record:
+    """A record that passed the rules: what to do (`intent`) with which file (`address`).
+
+    `exists` tells whether the file is there already -- the merge then reads it. `ranges` and
+    `doubt` go on as the model sent them, when they stood the rules.
+    """
+
+    kind: str
+    intent: str
+    address: str
+    exists: bool
+    content: str
+    ranges: str = ""
+    doubt: str = ""
+
+
+@dataclass(frozen=True)
+class Note:
+    """What a rule did to the record numbered `index` in the answer (-1: to the answer as a whole).
+
+    `dropped`: the record was thrown away. `no_rule`: nobody has decided this case yet -- the note
+    is there to be counted. `was` and `now`: what the rule changed, where it changed something.
+    """
+
+    rule: str
+    index: int
+    dropped: bool = False
+    no_rule: bool = False
+    was: str = ""
+    now: str = ""
+
+
+def normalize(answer: str, shown: Shown) -> Tuple[List[Record], List[Note]]:
+    """Read the answer of a mini extraction and pass its records through the rules.
+
+    Returns the records that go on to the merge and the notes of what was mended or thrown away.
+    Raises `UnusableAnswer` when the answer is not the form at all: the chain asks the group again.
+    An answer with no records is a good answer: the group found nothing to remember.
+    """
+    notes: List[Note] = []
+    records: List[Record] = []
+    for index, sent in enumerate(_read(answer, notes)):
+        record = _one(sent, index, shown, notes)
+        if record is not None:
+            records.append(record)
+    return records, notes
+
+
+def _read(answer: str, notes: List[Note]) -> List[Any]:
+    """The list under `records`, read as JSON or, failing that, by the repair of JSON."""
+    text = _FENCE.sub("", answer.strip()) if isinstance(answer, str) else ""
+    if not text:
+        raise UnusableAnswer("the answer of the mini extraction is empty")
+    repaired = False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = json_repair.loads(text)
+        repaired = True
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        raise UnusableAnswer(
+            "the answer of the mini extraction is not an object with a list of records"
+        )
+    if repaired:
+        notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER))
+    return data["records"]
+
+
+def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Record]:
+    """One record through the rules: the record that goes on, or None when it was thrown away."""
+    if not isinstance(sent, dict):
+        notes.append(Note(NOT_A_RECORD, index, dropped=True))
+        return None
+    intent = sent.get("intent")
+    address = sent.get("path") if intent == NEW else sent.get("target")
+    return Record(
+        kind=sent.get("kind"),
+        intent=intent,
+        address=address,
+        exists=address in shown.files,
+        content=sent.get("content") or "",
+        ranges=sent.get("ranges") or "",
+        doubt=sent.get("doubt") or "",
+    )

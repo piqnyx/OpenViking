@@ -42,7 +42,7 @@ _ONE_FILE_ACTIONS = (ADD, "correct", "remove_part")  # what a kind of one file h
 # What a note tells of.
 ANSWER_REPAIRED = "answer_repaired"  # read by the repair of JSON, or found after other text
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
-AFTER_THE_ANSWER = "after_the_answer"  # text after the first whole value (no rule yet)
+AFTER_THE_ANSWER = "after_the_answer"  # text after the answer; no rule when it may hold records
 DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no rule yet)
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
@@ -209,7 +209,10 @@ def _read(answer: str, notes: List[Note]) -> List[Any]:
     if repaired:
         notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER, was=before[:_NOTED]))
     if after:
-        notes.append(Note(AFTER_THE_ANSWER, _WHOLE_ANSWER, no_rule=True, was=after[:_NOTED]))
+        # A record is an object: what has no brace holds no record and is no loss. What has one
+        # may be a second answer, and of that nothing is decided.
+        second = "{" in after
+        notes.append(Note(AFTER_THE_ANSWER, _WHOLE_ANSWER, no_rule=second, was=after[:_NOTED]))
     for key in getattr(data, "twice", ()):
         notes.append(Note(DUPLICATE_KEY, _WHOLE_ANSWER, no_rule=True, was=key))
     for key in sorted(str(key) for key in data if key != "records"):

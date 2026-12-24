@@ -285,7 +285,7 @@ def test_a_stray_sign_after_the_answer_is_noted_as_what_stands_after_it():
 
     assert [record.address for record in records] == [path]
     assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
-        (mini.AFTER_THE_ANSWER, False, True, '"')
+        (mini.AFTER_THE_ANSWER, False, False, '"')
     ]
 
 
@@ -328,7 +328,7 @@ def test_words_after_the_answer_are_noted_too():
 
     assert [record.address for record in records] == [path]
     assert [(note.rule, note.no_rule, note.was) for note in notes] == [
-        (mini.AFTER_THE_ANSWER, True, "Готово.")
+        (mini.AFTER_THE_ANSWER, False, "Готово.")
     ]
 
 
@@ -337,6 +337,39 @@ def test_an_answer_no_parse_can_stand_cannot_be_used(answer):
     # Whatever the parse and the repair raise, the chain gets the one error it asks again on.
     with pytest.raises(UnusableAnswer):
         normalize(answer, _person())
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        '\n{"records": [{"kind": "values", "intent": "new", "tar',  # a second answer, cut short
+        " " + "Думаю. " * 100 + '{"records": []}',  # an object past what the note keeps
+        "\n{}",
+    ],
+)
+def test_a_tail_with_a_brace_may_hold_records_and_has_no_rule_yet(tail):
+    # A record is an object: a tail without a brace holds no record, and a tail with one may. What
+    # to do with a second answer is for the chain to decide.
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("values", path)) + tail, _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.AFTER_THE_ANSWER, False, True, tail.strip()[:500])
+    ]
+
+
+def test_the_end_of_a_list_after_the_answer_holds_no_records():
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize("[" + _answer(_new("values", path)) + "]", _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, False, "["),
+        (mini.AFTER_THE_ANSWER, False, "]"),
+    ]
 
 
 def test_a_key_of_a_record_given_twice_has_no_rule_yet_and_is_noted():

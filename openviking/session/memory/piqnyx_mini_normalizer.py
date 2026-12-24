@@ -41,6 +41,8 @@ NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
 FOREIGN_KEY = "foreign_key"  # a key the form of a record does not have (no rule yet)
+KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
+NO_PLACE = "no_place"  # the path lies under no kind of the group
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -167,9 +169,22 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
             return None
         content = ""
-    address = sent.get("path") if intent == NEW else sent.get("target")
+    kind = sent.get("kind")
+    if intent == NEW:
+        address = sent.get("path")
+        owner = _kind_of(address, shown)
+        if owner is None:
+            was = address if isinstance(address, str) else ""
+            notes.append(Note(NO_PLACE, index, dropped=True, was=was))
+            return None
+        if kind != owner.name:  # the path tells the kind, whatever the model called it
+            was = kind if isinstance(kind, str) else ""
+            notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
+            kind = owner.name
+    else:
+        address = sent.get("target")
     return Record(
-        kind=sent.get("kind"),
+        kind=kind,
         intent=intent,
         address=address,
         exists=address in shown.files,
@@ -177,3 +192,13 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         ranges=sent.get("ranges") or "",
         doubt=sent.get("doubt") or "",
     )
+
+
+def _kind_of(path: Any, shown: Shown) -> Optional[Kind]:
+    """The kind of the group under whose folder the path lies: the deepest one, or None."""
+    if not isinstance(path, str):
+        return None
+    owners = [
+        kind for kind in shown.kinds.values() if kind.base and path.startswith(kind.base + "/")
+    ]
+    return max(owners, key=lambda kind: len(kind.base)) if owners else None

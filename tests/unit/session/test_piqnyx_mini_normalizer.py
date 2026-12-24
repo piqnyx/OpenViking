@@ -271,3 +271,63 @@ def test_a_key_the_form_does_not_have_has_no_rule_yet_and_the_record_goes_on():
     assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
         (mini.FOREIGN_KEY, False, True, "why_here")
     ]
+
+
+# --- the kind -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sent", ["character", "beliefs", 'kind": "values', "quotes/values"])
+def test_a_kind_that_is_not_a_kind_is_taken_by_the_path(sent):
+    # proba-all41, K1 mind: «beliefs»; proba-kf, K3 voice: «quotes/user_lines»; proba-kd, K3 events
+    # after the repair: «kind": "events». The path tells the kind (TZ-mini 6.1).
+    records, notes = normalize(_answer(_new(sent, f"{VALUES}/freedom/svoboda.md")), _person())
+
+    assert records[0].kind == "values"
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.KIND_BY_PATH, False, sent, "values")
+    ]
+
+
+def test_a_kind_of_the_group_that_the_path_denies_is_taken_by_the_path():
+    records, notes = normalize(_answer(_new("worries", f"{VALUES}/freedom/svoboda.md")), _person())
+
+    assert records[0].kind == "values"
+    assert _rules(notes) == [mini.KIND_BY_PATH]
+
+
+def test_of_two_kinds_one_inside_the_other_the_deeper_one_owns_the_path():
+    # No template nests the folders of two kinds today (51 kinds, 0 pairs); if one ever does, the
+    # record goes to the kind whose folder is the nearer one.
+    shown = _shown(
+        [
+            Kind("values", base=VALUES, parts=(LISTED, NAME)),
+            Kind("worries", base=f"{VALUES}/fears", parts=(LISTED, NAME)),
+        ],
+        folders=[f"{VALUES}/fears", f"{VALUES}/fears/home"],
+    )
+
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/fears/home/shtorm.md")), shown)
+
+    assert records[0].kind == "worries"
+    assert _rules(notes) == [mini.KIND_BY_PATH]
+
+
+def test_a_path_under_no_kind_of_the_group_is_thrown_away():
+    # proba-kd, F2 person: «path/person/character/user_persona/other/…». Nothing is guessed.
+    answer = _answer(_new("values", "path/person/character/values/other/vovlechennost.md"))
+
+    records, notes = normalize(answer, _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.NO_PLACE, True, False)
+    ]
+
+
+def test_a_new_record_without_a_path_is_thrown_away():
+    answer = _answer({"kind": "values", "intent": "new", "target": "new", "content": "Свобода."})
+
+    records, notes = normalize(answer, _person())
+
+    assert records == []
+    assert _rules(notes) == [mini.NO_PLACE]

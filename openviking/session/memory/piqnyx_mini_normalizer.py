@@ -416,7 +416,8 @@ def _dated(
     name = ""
     if kind.parts[-1] == NAME:
         name = path.rpartition("/")[2]
-        if _names_nothing(transliterate(name)):
+        # A last piece of digits alone is a piece of the date the model wrote, not a name.
+        if _names_nothing(transliterate(name)) or name.isdigit():
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
         name = "/" + _named(name, index, notes)

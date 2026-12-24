@@ -1065,6 +1065,9 @@ def test_a_diary_page_needs_no_path_at_all():
         "events/2026/09/03/\t.md",
         "events/2026/09/03/\xa0",
         "events/2026/09/03/ъ.md",
+        "events/2026/09/03",  # the date and no name: its last piece is a piece of the date
+        "events/2026/09",
+        "events/2026",
     ],
 )
 def test_an_event_whose_path_names_no_file_is_thrown_away(path):
@@ -1072,6 +1075,19 @@ def test_an_event_whose_path_names_no_file_is_thrown_away(path):
 
     assert records == []
     assert [(note.rule, note.dropped) for note in notes] == [(mini.NO_PLACE, True)]
+
+
+@pytest.mark.parametrize(
+    "path", ["events/priezd.md", "events/2026/09/03/2026.md", "events/2026/09/03/7_noyabrya.md"]
+)
+def test_an_event_takes_its_name_from_the_last_piece_of_the_path_whatever_stands_before(path):
+    # The folders of the date are the code's; a name may begin with a number or be a number.
+    name = path.rpartition("/")[2]
+
+    records, notes = normalize(_answer(_new("events", path, ranges="6")), _events(DAYS))
+
+    assert [record.address for record in records] == [f"events/2026/09/17/{name}"]
+    assert notes == []
 
 
 def test_the_name_of_an_event_passes_the_rule_of_names():

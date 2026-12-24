@@ -216,6 +216,13 @@ class MemoryTypeRegistry:
             stage=stage,
             peer_enabled=data.get("peer_enabled", True),
             overview_template=data.get("overview_template"),
+            # piqnyx (TZ-mini 5.5): the keys a mini extraction takes of the template, read as the
+            # request was measured with -- texts without their edges, every neighbour unless the
+            # template says otherwise, the mark of doubt unless the template says a plain false.
+            piqnyx_extract_notes=(data.get("extract_notes") or "").strip(),
+            piqnyx_neighbours=data.get("neighbours", "all"),
+            piqnyx_doubt=data.get("doubt", True) is not False,
+            piqnyx_extract_prompt=(data.get("extract_prompt") or "").strip(),
         )
 
     async def initialize_memory_files(

@@ -13,6 +13,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Literal,
     Optional,
     Protocol,
     TypeVar,
@@ -210,6 +211,21 @@ class MemoryTypeSchema(BaseModel):
     )
     overview_template: Optional[str] = Field(
         None, description="Overview template for auto-generating .overview.md files"
+    )
+    # piqnyx (TZ-mini 5.5): what the request of a mini extraction takes of the template beside
+    # the upstream keys. The keys of the YAML are `extract_notes`, `neighbours`, `doubt` and
+    # `extract_prompt`; the defaults are what the request was measured with.
+    piqnyx_extract_notes: str = Field(
+        "", description="What is special about the kind: a line of the request of its group"
+    )
+    piqnyx_neighbours: Union[Literal["all", "none"], List[str]] = Field(
+        "all", description="The kinds of other groups the request lists: all, none or the names"
+    )
+    piqnyx_doubt: bool = Field(
+        True, description="Whether the request asks for the mark of doubt on this kind"
+    )
+    piqnyx_extract_prompt: str = Field(
+        "", description="A request of the kind's own in place of the common one; {file} is its file"
     )
 
     def filename_has_variables(self):

@@ -652,16 +652,29 @@ def test_a_doubt_that_is_not_a_kind_is_dropped_and_the_record_stays(mark):
     ]
 
 
-def test_a_doubt_that_names_a_kind_of_its_own_group_has_no_rule_yet():
-    # 12 of 2247 records of proba-kd. Not decided: the record and its mark go on as sent, noted.
+def test_a_doubt_that_names_a_kind_of_its_own_group_stays_for_the_common_pass():
+    # 30 of the 1122 marks of three probes. The request tells the model to choose between the
+    # kinds of its group, yet where it marks one of them it often wrote the same thing twice
+    # (proba-all41, K5 world: a subscription under finances and under tech_setup, each with a mark
+    # for the other). The mark stays, and the common pass reads it as any other (Вит 24.12).
     answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md", doubt="worries"))
 
     records, notes = normalize(answer, _person())
 
-    assert records[0].doubt == "worries"
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.DOUBT_OF_OWN_GROUP, False, True)
+    assert [(record.kind, record.doubt) for record in records] == [("values", "worries")]
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.DOUBT_OF_OWN_GROUP, False, False, "worries")
     ]
+
+
+def test_a_doubt_that_names_the_kind_of_the_record_itself_stays_too():
+    # Nothing is decided of such a mark apart: it is a mark for a kind of the group like any.
+    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md", doubt="values"))
+
+    records, notes = normalize(answer, _person())
+
+    assert [record.doubt for record in records] == ["values"]
+    assert _rules(notes) == [mini.DOUBT_OF_OWN_GROUP]
 
 
 # --- the name of the file -------------------------------------------------------------------------

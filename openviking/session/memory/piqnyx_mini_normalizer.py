@@ -51,7 +51,7 @@ KEYS_SHIFTED = "keys_shifted"  # the action stood under the name of a kind, not 
 KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
 NO_PLACE = "no_place"  # the path lies under no kind of the group
 DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
-DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group (no rule yet)
+DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group; it stays
 NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
 FOLDER_TO_OTHER = "folder_to_other"  # a folder the list has not, or none; the kind has «other»
@@ -505,7 +505,7 @@ def _doubt(sent: Any, index: int, shown: Shown, notes: List[Note]) -> str:
         notes.append(Note(DOUBT_DROPPED, index, was=str(sent)))
         return ""
     if sent in shown.kinds:
-        notes.append(Note(DOUBT_OF_OWN_GROUP, index, no_rule=True, was=sent))
+        notes.append(Note(DOUBT_OF_OWN_GROUP, index, was=sent))  # stays: for the common pass
     return sent
 
 

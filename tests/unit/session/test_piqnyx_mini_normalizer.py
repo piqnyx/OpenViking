@@ -205,6 +205,19 @@ def test_an_answer_that_is_not_the_form_cannot_be_used(answer):
         normalize(answer, _person())
 
 
+def test_a_key_beside_the_records_has_no_rule_yet_and_the_records_go_on():
+    # «reasoning» and the like beside `records`: a loss for the old parse (TZ-mini 6.4), not decided
+    # for this one. The records are read; the key is noted.
+    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md"), reasoning="Подумала.")
+
+    records, notes = normalize(answer, _person())
+
+    assert len(records) == 1
+    assert [(note.rule, note.index, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOREIGN_KEY, -1, False, True, "reasoning")
+    ]
+
+
 def test_a_record_that_is_not_an_object_is_thrown_away():
     answer = json.dumps({"records": ["values", _new("values", f"{VALUES}/freedom/svoboda.md")]})
 
@@ -848,4 +861,41 @@ def test_what_a_kind_of_one_file_does_not_have_has_no_rule_yet(record):
     assert records == []
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
         (mini.ONE_FILE_NOT_IN_FORM, True, True)
+    ]
+
+
+# --- several records, several rules ---------------------------------------------------------------
+
+
+def test_every_rule_a_record_needs_is_applied_and_noted():
+    answer = _answer(_new("beliefs", f"{VALUES}/fredom/отношение_k_vlasti.md", doubt="sensory"))
+
+    records, notes = normalize(answer, _person())
+
+    assert (records[0].kind, records[0].address, records[0].doubt) == (
+        "values",
+        f"{VALUES}/other/otnoshenie_k_vlasti.md",
+        "",
+    )
+    assert sorted(_rules(notes)) == sorted(
+        [mini.KIND_BY_PATH, mini.DOUBT_DROPPED, mini.FOLDER_TO_OTHER, mini.NAME_TRANSLITERATED]
+    )
+
+
+def test_the_notes_tell_the_number_of_the_record_in_the_answer():
+    answer = _answer(
+        _new("values", f"{VALUES}/freedom/svoboda.md"),
+        _new("values", "path/elsewhere/a.md"),
+        _new("values", f"{VALUES}/work/b.md", doubt="hygiene"),
+    )
+
+    records, notes = normalize(answer, _person())
+
+    assert [record.address for record in records] == [
+        f"{VALUES}/freedom/svoboda.md",
+        f"{VALUES}/work/b.md",
+    ]
+    assert [(note.index, note.rule) for note in notes] == [
+        (1, mini.NO_PLACE),
+        (2, mini.DOUBT_DROPPED),
     ]

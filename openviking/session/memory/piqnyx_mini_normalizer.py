@@ -42,7 +42,7 @@ ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
-FOREIGN_KEY = "foreign_key"  # a key the form of a record does not have (no rule yet)
+FOREIGN_KEY = "foreign_key"  # a key the form does not have, of a record or beside (no rule yet)
 KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
 NO_PLACE = "no_place"  # the path lies under no kind of the group
 DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
@@ -58,9 +58,7 @@ NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is ther
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: not its action or target
-PARTS_NOT_IN_FORM = (
-    "parts_not_in_form"  # more or fewer parts than the kind's path has (no rule yet)
-)
+PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -176,6 +174,8 @@ def _read(answer: str, notes: List[Note]) -> List[Any]:
         )
     if repaired:
         notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER))
+    for key in sorted(str(key) for key in data if key != "records"):
+        notes.append(Note(FOREIGN_KEY, _WHOLE_ANSWER, no_rule=True, was=key))
     return data["records"]
 
 

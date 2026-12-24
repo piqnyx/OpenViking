@@ -730,12 +730,53 @@ def test_the_table_of_transliteration_is_the_one_of_the_request():
 
 
 @pytest.mark.parametrize(
+    "sent, mended",
+    [
+        ("tsifrovoy_al truizm.md", "tsifrovoy_al_truizm.md"),  # proba-kf, K3 person
+        ("a  b c.md", "a__b_c.md"),  # every blank, one for one
+        (" svoboda .md", "_svoboda_.md"),
+    ],
+)
+def test_a_blank_in_the_name_of_a_file_becomes_an_underscore(sent, mended):
+    # The model broke a word in two (Вит 24.12).
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/{sent}")), _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/work/{mended}"]
+    assert [(note.rule, note.dropped, note.no_rule, note.was, note.now) for note in notes] == [
+        (mini.NAME_BLANKS, False, False, sent, mended)
+    ]
+
+
+def test_a_name_is_transliterated_first_and_its_blanks_mended_then():
+    records, notes = normalize(
+        _answer(_new("events", "events/2026/09/02/цифровой альтруизм.md", ranges="6")),
+        _events(DAYS),
+    )
+
+    assert [record.address for record in records] == ["events/2026/09/17/tsifrovoy_altruizm.md"]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.NAME_TRANSLITERATED, "цифровой альтруизм.md", "tsifrovoy altruizm.md"),
+        (mini.NAME_BLANKS, "tsifrovoy altruizm.md", "tsifrovoy_altruizm.md"),
+    ]
+
+
+def test_a_blank_does_not_hide_a_name_that_is_not_in_form_otherwise():
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/Al truizm.md")), _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/work/Al_truizm.md"]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.NAME_BLANKS, False, "Al truizm.md"),
+        (mini.NAME_NOT_IN_FORM, True, "Al_truizm.md"),
+    ]
+
+
+@pytest.mark.parametrize(
     "name",
-    ["tsifrovoy_al truizm.md", "svoboda", "Svoboda.md", "svo-boda.md", "svo\x00boda.md", "a\tb.md"],
+    ["svoboda", "Svoboda.md", "svo-boda.md", "svo\x00boda.md", "a\tb.md", "a\xa0b.md"],
 )
 def test_a_name_no_rule_mends_goes_on_with_a_note(name):
-    # proba-kf, K3 person: «tsifrovoy_al truizm.md» -- a blank inside. Not decided; nor are a name
-    # without «.md», a capital letter, a hyphen, a sign nobody can see inside a name.
+    # Not decided: a name without «.md», a capital letter, a hyphen, a sign nobody can see inside a
+    # name (a tab, a no-break blank).
     sent = f"{VALUES}/work/{name}"
 
     records, notes = normalize(_answer(_new("values", sent)), _person())

@@ -32,13 +32,19 @@ NAME = "name"  # the name of the file
 YEAR, MONTH, DAY = "year", "month", "day"  # the date; the code alone writes it
 
 NEW = "new"
+REMOVE_FILE = "remove_file"
+ACTIONS = (NEW, "add", "correct", "remove_part", REMOVE_FILE)
 
 # What a note tells of.
 ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON only
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
+NO_ACTION = "no_action"  # `intent` is not one of the five actions
+NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
+FOREIGN_KEY = "foreign_key"  # a key the form of a record does not have (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+_KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
 
 
 @dataclass(frozen=True)
@@ -147,14 +153,27 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     if not isinstance(sent, dict):
         notes.append(Note(NOT_A_RECORD, index, dropped=True))
         return None
+    for key in sorted(str(key) for key in set(sent) - _KEYS):
+        notes.append(Note(FOREIGN_KEY, index, no_rule=True, was=key))
     intent = sent.get("intent")
+    if not isinstance(intent, str) or intent not in ACTIONS:
+        notes.append(
+            Note(NO_ACTION, index, dropped=True, was="" if intent is None else str(intent))
+        )
+        return None
+    content = sent.get("content")
+    if not isinstance(content, str) or not content.strip():
+        if intent != REMOVE_FILE:  # a delete of a whole file says it all by itself
+            notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
+            return None
+        content = ""
     address = sent.get("path") if intent == NEW else sent.get("target")
     return Record(
         kind=sent.get("kind"),
         intent=intent,
         address=address,
         exists=address in shown.files,
-        content=sent.get("content") or "",
+        content=content,
         ranges=sent.get("ranges") or "",
         doubt=sent.get("doubt") or "",
     )

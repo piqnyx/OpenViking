@@ -214,3 +214,60 @@ def test_a_record_that_is_not_an_object_is_thrown_away():
     assert [(note.rule, note.index, note.dropped) for note in notes] == [
         (mini.NOT_A_RECORD, 0, True)
     ]
+
+
+# --- what cannot be mended ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("intent", [None, "", "forget", "NEW", 7])
+def test_an_action_that_is_not_one_of_the_five_is_thrown_away(intent):
+    record = _new("values", f"{VALUES}/freedom/svoboda.md")
+    if intent is None:
+        del record["intent"]
+    else:
+        record["intent"] = intent
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.NO_ACTION, True, False)
+    ]
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n", ["Свобода."]])
+def test_a_record_with_nothing_to_write_is_thrown_away(content):
+    record = _new("values", f"{VALUES}/freedom/svoboda.md")
+    if content is None:
+        del record["content"]
+    else:
+        record["content"] = content
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert _rules(notes) == [mini.NOTHING_TO_WRITE]
+
+
+def test_a_delete_of_a_file_needs_no_words():
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer({"kind": "values", "intent": "remove_file", "target": live})
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert (records[0].intent, records[0].address, records[0].content) == ("remove_file", live, "")
+    assert notes == []
+
+
+def test_a_key_the_form_does_not_have_has_no_rule_yet_and_the_record_goes_on():
+    # proba-kd, F5 life: «why_here». Not decided: the record goes on without it, with a note.
+    answer = _answer(
+        _new("values", f"{VALUES}/freedom/svoboda.md", why_here="Количественный факт.")
+    )
+
+    records, notes = normalize(answer, _person())
+
+    assert len(records) == 1
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOREIGN_KEY, False, True, "why_here")
+    ]

@@ -340,6 +340,44 @@ def test_an_action_that_is_not_one_of_the_five_is_thrown_away(intent):
     ]
 
 
+def test_an_action_under_the_name_of_a_kind_has_no_rule_yet():
+    # proba-all41, K1 mind, three records: «"kind": "beliefs", "opinions": "new", "target": "new"…»
+    # -- the model shifted the keys. That it is the action is a proposal, not a rule (TZ-mini 6.1):
+    # the record is thrown away, and the note tells that a rule is missing.
+    record = _new("character", f"{VALUES}/freedom/svoboda.md")
+    record["values"] = record.pop("intent")
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOREIGN_KEY, False, True, "values"),
+        (mini.NO_ACTION, True, True, ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"action": "new"},  # not the name of a kind
+        {"values": "forget"},  # not an action
+        {"values": ["new"]},  # not an action
+        {"values": "new", "intent": "forget"},  # the record has its `intent`
+    ],
+)
+def test_no_other_key_makes_a_record_without_an_action_a_case_without_a_rule(more):
+    record = _new("character", f"{VALUES}/freedom/svoboda.md")
+    del record["intent"]
+    record.update(more)
+
+    records, notes = normalize(_answer(record), _person())
+
+    assert records == []
+    assert [(note.rule, note.no_rule) for note in notes if note.dropped] == [
+        (mini.NO_ACTION, False)
+    ]
+
+
 @pytest.mark.parametrize("content", [None, "", "  \n", ["Свобода."]])
 def test_a_record_with_nothing_to_write_is_thrown_away(content):
     record = _new("values", f"{VALUES}/freedom/svoboda.md")
@@ -354,13 +392,30 @@ def test_a_record_with_nothing_to_write_is_thrown_away(content):
     assert _rules(notes) == [mini.NOTHING_TO_WRITE]
 
 
-def test_a_delete_of_a_file_needs_no_words():
+def test_a_delete_of_a_file_without_its_reason_is_thrown_away_like_any_record_without_text():
+    # The request asks for the reason in `content`; no action is an exception.
     live = f"{VALUES}/freedom/svoboda.md"
     answer = _answer({"kind": "values", "intent": "remove_file", "target": live})
 
     records, notes = normalize(answer, _person(files=[live]))
 
-    assert (records[0].intent, records[0].address, records[0].content) == ("remove_file", live, "")
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.NOTHING_TO_WRITE, True, False)
+    ]
+
+
+def test_a_delete_of_a_file_goes_on_with_its_reason():
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(
+        {"kind": "values", "intent": "remove_file", "target": live, "content": "Просит забыть."}
+    )
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert [(r.intent, r.address, r.exists, r.content) for r in records] == [
+        ("remove_file", live, True, "Просит забыть.")
+    ]
     assert notes == []
 
 
@@ -383,8 +438,8 @@ def test_a_key_the_form_does_not_have_has_no_rule_yet_and_the_record_goes_on():
 
 @pytest.mark.parametrize("sent", ["character", "beliefs", 'kind": "values', "quotes/values"])
 def test_a_kind_that_is_not_a_kind_is_taken_by_the_path(sent):
-    # proba-all41, K1 mind: «beliefs»; proba-kf, K3 voice: «quotes/user_lines»; proba-kd, K3 events
-    # after the repair: «kind": "events». The path tells the kind (TZ-mini 6.1).
+    # A folder for a kind («beliefs», TZ-mini 6.1); proba-kf, K3 voice: «quotes/user_lines»;
+    # proba-kd, K3 events after the repair: «kind": "events». The path tells the kind.
     records, notes = normalize(_answer(_new(sent, f"{VALUES}/freedom/svoboda.md")), _person())
 
     assert records[0].kind == "values"
@@ -640,7 +695,21 @@ def test_a_new_record_with_a_live_file_for_its_target_goes_to_that_file():
     records, notes = normalize(_answer(record), _person(files=[live]))
 
     assert (records[0].intent, records[0].address, records[0].exists) == ("new", live, True)
-    assert _rules(notes) == [mini.TARGET_WINS]
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.TARGET_WINS, False, f"{VALUES}/other/volya.md"),
+        (mini.NEW_ON_LIVE, False, live),
+    ]
+
+
+def test_a_new_record_is_noted_as_new_on_a_live_file_whatever_way_it_came_to_the_file():
+    # By the target alone, without a path: the merge gets the old file too, and the note says so.
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = {"kind": "values", "intent": "new", "target": live, "content": "Свобода."}
+
+    records, notes = normalize(_answer(record), _person(files=[live]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == ("new", live, True)
+    assert [(note.rule, note.was) for note in notes] == [(mini.NEW_ON_LIVE, live)]
 
 
 def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_its_path():

@@ -71,7 +71,6 @@ _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "dou
 _DATE = (YEAR, MONTH, DAY)
 _RANGE = re.compile(r"\s*(\d{1,9})\s*(?:-\s*(\d{1,9})\s*)?")  # «12-15» or «7», blanks allowed
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-_CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
 _NAME_IN_FORM = re.compile(r"[a-z0-9_]+")
 # The table the request gives the model for the names of files (TZ-mini 5.4.5).
 _TRANSLIT = {
@@ -118,8 +117,9 @@ class Shown:
 class Record:
     """A record that passed the rules: what to do (`intent`) with which file (`address`).
 
-    `exists` tells whether the file is there already -- the merge then reads it. `ranges` and
-    `doubt` go on as the model sent them, when they stood the rules.
+    `exists` tells whether the file is there already -- the merge then reads it. `ranges` goes on
+    as the model sent it when it is a string, read or not («» otherwise); `doubt` -- when it stood
+    the rules.
     """
 
     kind: str
@@ -233,16 +233,18 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         notes.append(Note(FOREIGN_KEY, index, no_rule=True, was=key))
     intent = sent.get("intent")
     if not isinstance(intent, str) or intent not in ACTIONS:
-        notes.append(
-            Note(NO_ACTION, index, dropped=True, was="" if intent is None else str(intent))
+        # No `intent`, and a key named as a kind holds an action: the model shifted the keys. That
+        # such a key is the action is a proposal, not a rule yet.
+        shifted = "intent" not in sent and any(
+            key in shown.all_kinds and value in ACTIONS for key, value in sent.items()
         )
+        was = "" if intent is None else str(intent)
+        notes.append(Note(NO_ACTION, index, dropped=True, no_rule=shifted, was=was))
         return None
     content = sent.get("content")
     if not isinstance(content, str) or not content.strip():
-        if intent != REMOVE_FILE:  # a delete of a whole file says it all by itself
-            notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
-            return None
-        content = ""
+        notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
+        return None
     kind, target, path = sent.get("kind"), sent.get("target"), sent.get("path")
     path = path if isinstance(path, str) else ""
     owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
@@ -289,8 +291,8 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             address = _placed(path, owner, index, shown, notes)
         if address is None:
             return None
-        if intent == NEW and address in shown.files:
-            notes.append(Note(NEW_ON_LIVE, index, was=address))
+    if intent == NEW and address in shown.files:  # the merge gets the old file too
+        notes.append(Note(NEW_ON_LIVE, index, was=address))
     if kind != owner.name:  # the path tells the kind, whatever the model called it
         was = kind if isinstance(kind, str) else ""
         notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
@@ -406,7 +408,7 @@ def _day_of(ranges: Any, index: int, shown: Shown, notes: List[Note]) -> str:
 
 def _named(sent: str, index: int, notes: List[Note]) -> str:
     """The name of a file put in form: Cyrillic letters transliterated."""
-    name = transliterate(sent) if _CYRILLIC.search(sent) else sent
+    name = transliterate(sent)
     if name != sent:
         notes.append(Note(NAME_TRANSLITERATED, index, was=sent, now=name))
     if not name.endswith(".md") or not _NAME_IN_FORM.fullmatch(name[:-3]):

@@ -1523,6 +1523,25 @@ def test_a_change_of_an_event_the_list_has_not_is_thrown_away_without_a_path_too
     ]
 
 
+@pytest.mark.parametrize("intent", ["add", "new"])
+def test_a_record_called_diary_goes_to_the_page_of_its_day_though_its_target_lies_elsewhere(
+    intent,
+):
+    # The kind says diary, the target lies under another kind of the group, and there is no path.
+    # Which of the two the model meant is not decided (TZ-mini 14.3); as it is, the kind stands:
+    # a page of the diary needs no path. Held here so that a change of it is a decision.
+    target = f"{NOTES}/openclaw/ochered.md"
+    record = {"kind": "diary", "intent": intent, "target": target, "ranges": "3-4"}
+    record["content"] = "День."
+
+    records, notes = normalize(_answer(record), _life(days=DAYS))
+
+    assert [(r.kind, r.intent, r.address) for r in records] == [
+        ("diary", intent, f"{DIARY}/2026/09/03.md")
+    ]
+    assert _rules(notes) == ([mini.TARGET_NOT_SHOWN] if intent == "add" else [])
+
+
 def test_a_diary_add_with_a_cut_target_goes_to_the_page_of_its_ranges_as_before():
     # A page of the diary needs no path, and its target is not read as one.
     record = {"kind": "diary", "intent": "add", "target": "diary/2026/08/29.md", "ranges": "3-4"}
@@ -1762,8 +1781,8 @@ def test_an_action_a_kind_of_one_file_does_not_have_has_no_rule_yet(record):
 @pytest.mark.parametrize("target", [None, "", "identity", "new", "memories/identity.md", "soul.md"])
 @pytest.mark.parametrize("intent", ["add", "correct", "remove_part"])
 def test_a_record_of_a_kind_of_one_file_goes_to_its_file_whatever_its_target(intent, target):
-    # The kind has one file, so where to put the record is no question (TZ-mini 14.3 leaves it open
-    # for the other kinds only). A target that is not the file does not count, and is noted.
+    # The kind has one file, so where to put the record is no question (TZ-mini 6.1). A target
+    # that is not the file does not count, and is noted.
     record = {"kind": "identity", "intent": intent, "content": "Имя — Эва."}
     if target is not None:
         record["target"] = target

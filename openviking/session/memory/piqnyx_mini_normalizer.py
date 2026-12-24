@@ -55,6 +55,7 @@ TARGET_NOT_SHOWN = "target_not_shown"  # the target is no file of the list: the 
 TARGET_UNKNOWN = "target_unknown"  # no file of the list for the target and no path (no rule yet)
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
+DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 PARTS_NOT_IN_FORM = (
     "parts_not_in_form"  # more or fewer parts than the kind's path has (no rule yet)
 )
@@ -62,6 +63,8 @@ PARTS_NOT_IN_FORM = (
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
+_DATE = (YEAR, MONTH, DAY)
+_RANGE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?")  # «12-15» or «7», blanks allowed
 _CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
 _NAME_IN_FORM = re.compile(r"[a-z0-9_]+")
 # The table the request gives the model for the names of files (TZ-mini 5.4.5).
@@ -205,18 +208,28 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, no_rule=True, was=kind))
             return None
     else:
+        owner = _kind_of(path, shown)
+        if (
+            owner is None
+            and not path
+            and isinstance(kind, str)
+            and _is_a_date(shown.kinds.get(kind))
+        ):
+            owner = shown.kinds[kind]  # the path of such a page is its date, and the code writes it
         if intent != NEW:
             # A target that is no file of the list does not count: the record goes by its path.
             was = target if isinstance(target, str) else ""
-            if not path:
+            if owner is None and not path:
                 notes.append(Note(TARGET_UNKNOWN, index, dropped=True, no_rule=True, was=was))
                 return None
             notes.append(Note(TARGET_NOT_SHOWN, index, was=was, now=path))
-        owner = _kind_of(path, shown)
         if owner is None:
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
-        address = _placed(path, owner, index, shown, notes)
+        if DAY in owner.parts:
+            address = _dated(path, owner, sent.get("ranges"), index, shown, notes)
+        else:
+            address = _placed(path, owner, index, shown, notes)
         if address is None:
             return None
         if intent == NEW and address in shown.files:
@@ -226,13 +239,14 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
         kind = owner.name
     doubt = _doubt(sent.get("doubt"), index, shown, notes)
+    ranges = sent.get("ranges")
     return Record(
         kind=kind,
         intent=intent,
         address=address,
         exists=address in shown.files,
         content=content,
-        ranges=sent.get("ranges") or "",
+        ranges=ranges if isinstance(ranges, str) else "",
         doubt=doubt,
     )
 
@@ -261,6 +275,48 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
             piece = _named(piece, index, notes)
         address = f"{address}/{piece}"
     return address
+
+
+def _is_a_date(kind: Optional[Kind]) -> bool:
+    """Whether the path of the kind's file is a date and nothing else (a page of the diary)."""
+    return kind is not None and bool(kind.parts) and all(part in _DATE for part in kind.parts)
+
+
+def _dated(
+    path: str, kind: Kind, ranges: Any, index: int, shown: Shown, notes: List[Note]
+) -> Optional[str]:
+    """The address of a file of a kind with a date in its path; None: thrown away.
+
+    The date is the code's alone: the day of the first message the ranges name, whatever date the
+    model wrote. Of the model's path only the name of the file is read, where the kind has one.
+    """
+    name = ""
+    if kind.parts[-1] == NAME:
+        name = path.rpartition("/")[2]
+        if not name:
+            notes.append(Note(NO_PLACE, index, dropped=True, was=path))
+            return None
+        name = "/" + _named(name, index, notes)
+    day = _day_of(ranges, index, shown, notes)
+    date = {YEAR: day[:4], MONTH: day[5:7], DAY: day[8:10]}
+    folder = "/".join(date[part] for part in kind.parts if part in date)
+    return f"{kind.base}/{folder}{name or '.md'}"
+
+
+def _day_of(ranges: Any, index: int, shown: Shown, notes: List[Note]) -> str:
+    """The day of the first message the ranges name; the day the talk began when they name none."""
+    starts = []
+    if isinstance(ranges, str):
+        for part in ranges.split(","):
+            found = _RANGE.fullmatch(part)
+            if found:
+                starts.append(int(found.group(1)))
+    for start in sorted(starts):
+        if start < len(shown.days):
+            return shown.days[start]
+    was = ranges if isinstance(ranges, str) else ""
+    notes.append(Note(DATE_OF_THE_START, index, was=was, now=shown.first_day))
+    return shown.first_day
 
 
 def _named(sent: str, index: int, notes: List[Note]) -> str:

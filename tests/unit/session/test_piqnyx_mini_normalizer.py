@@ -601,3 +601,151 @@ def test_a_folder_name_for_the_kind_of_an_add_is_taken_by_the_target():
 
     assert (records[0].kind, records[0].address) == ("values", live)
     assert _rules(notes) == [mini.KIND_BY_PATH]
+
+
+# --- the kinds with a date in the path ------------------------------------------------------------
+
+DAYS = ["2026-09-02"] * 3 + ["2026-09-03"] * 2 + ["2026-09-17"] * 4
+
+
+def test_the_date_of_an_event_is_the_day_of_the_first_message_of_its_ranges():
+    # The date the model wrote in the path is never read (TZ-mini 6.1); the name is.
+    answer = _answer(_new("events", "events/2026/09/02/pogoda_v_grigoleti.md", ranges="5-6,3"))
+
+    records, notes = normalize(answer, _events(days=DAYS))
+
+    assert records[0].address == "events/2026/09/03/pogoda_v_grigoleti.md"
+    assert records[0].ranges == "5-6,3"
+    assert notes == []
+
+
+def test_the_date_of_a_diary_page_is_the_day_of_the_first_message_of_its_ranges():
+    answer = _answer(_new("diary", f"{DIARY}/2026/09/02.md", ranges="6 - 8"))
+
+    records, notes = normalize(answer, _life(days=DAYS))
+
+    assert records[0].address == f"{DIARY}/2026/09/17.md"
+    assert notes == []
+
+
+def test_a_diary_page_of_a_day_that_has_a_file_is_paired_with_it():
+    # TZ-mini 5.3.2: the second spill of the same day adds to the file of the day.
+    live = f"{DIARY}/2026/09/17.md"
+
+    records, notes = normalize(
+        _answer(_new("diary", f"{DIARY}/2026/09/02.md", ranges="6-8")), _life([live], DAYS)
+    )
+
+    assert (records[0].address, records[0].exists) == (live, True)
+    assert _rules(notes) == [mini.NEW_ON_LIVE]
+
+
+@pytest.mark.parametrize("ranges", [None, "", "вчера", "400-450", "-3", [5, 6]])
+def test_ranges_that_point_at_no_message_give_the_day_the_talk_began(ranges):
+    # Vit, 14.12. proba-all41: 7 diary records came without ranges at all.
+    record = _new("events", "events/2026/09/17/pogoda_v_grigoleti.md")
+    if ranges is not None:
+        record["ranges"] = ranges
+
+    records, notes = normalize(_answer(record), _events(days=DAYS))
+
+    assert records[0].address == "events/2026/09/02/pogoda_v_grigoleti.md"
+    assert records[0].ranges == (ranges if isinstance(ranges, str) else "")
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.DATE_OF_THE_START, False)]
+
+
+def test_a_diary_add_to_a_page_nobody_showed_goes_to_the_page_of_its_ranges():
+    # proba-all41, K6 life: add, target «…/diary/2026/12/08.md», no path. The path of a diary page
+    # is its date.
+    answer = _answer(
+        {
+            "kind": "diary",
+            "intent": "add",
+            "target": f"{DIARY}/2026/12/08.md",
+            "ranges": "3-4",
+            "content": "День.",
+        }
+    )
+
+    records, notes = normalize(answer, _life(days=DAYS))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        "add",
+        f"{DIARY}/2026/09/03.md",
+        False,
+    )
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN]
+
+
+def test_a_diary_page_needs_no_path_at_all():
+    # The path of a diary page is its date and nothing else, and the date is the code's alone.
+    answer = _answer(
+        {"kind": "diary", "intent": "new", "target": "new", "ranges": "0-2", "content": "Утро."}
+    )
+
+    records, notes = normalize(answer, _life(days=DAYS))
+
+    assert (records[0].kind, records[0].address) == ("diary", f"{DIARY}/2026/09/02.md")
+    assert notes == []
+
+
+@pytest.mark.parametrize("path", ["events/2026/09/03/", "events/"])
+def test_an_event_whose_path_names_no_file_is_thrown_away(path):
+    records, notes = normalize(_answer(_new("events", path, ranges="3")), _events(days=DAYS))
+
+    assert records == []
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.NO_PLACE, True)]
+
+
+def test_the_name_of_an_event_passes_the_rule_of_names():
+    answer = _answer(_new("events", "events/2026/09/02/погода_v_grigoleti.md", ranges="3"))
+
+    records, notes = normalize(answer, _events(days=DAYS))
+
+    assert records[0].address == "events/2026/09/03/pogoda_v_grigoleti.md"
+    assert _rules(notes) == [mini.NAME_TRANSLITERATED]
+
+
+def test_an_event_add_to_a_file_nobody_showed_and_no_path_has_no_rule_yet():
+    # Only a page of the diary needs no path: the name of an event is in its path, and here
+    # there is none.
+    answer = _answer(
+        {
+            "kind": "events",
+            "intent": "add",
+            "target": "events/2026/09/03/pogoda.md",
+            "ranges": "3",
+            "content": "Ещё.",
+        }
+    )
+
+    records, notes = normalize(answer, _events(days=DAYS))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.TARGET_UNKNOWN, True, True)
+    ]
+
+
+@pytest.mark.parametrize("kind", [None, ["diary"], "dnevnik"])
+def test_a_record_with_no_path_and_no_kind_of_the_group_is_thrown_away(kind):
+    record = {"intent": "new", "target": "new", "ranges": "0-2", "content": "Утро."}
+    if kind is not None:
+        record["kind"] = kind
+
+    records, notes = normalize(_answer(record), _life(days=DAYS))
+
+    assert records == []
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.NO_PLACE, True)]
+
+
+def test_an_add_to_a_diary_page_of_the_list_keeps_the_page():
+    live = f"{DIARY}/2026/09/02.md"
+    answer = _answer(
+        {"kind": "diary", "intent": "add", "target": live, "ranges": "6-8", "content": "Вечер."}
+    )
+
+    records, notes = normalize(answer, _life([live], DAYS))
+
+    assert (records[0].address, records[0].exists) == (live, True)
+    assert notes == []

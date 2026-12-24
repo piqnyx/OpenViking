@@ -461,9 +461,13 @@ def _dated(
     """
     name = ""
     if kind.parts[-1] == NAME:
-        name = path.rpartition("/")[2]
-        # A last piece of digits alone is a piece of the date the model wrote, not a name.
-        if _names_nothing(transliterate(name)) or name.isdigit():
+        pieces = path[len(kind.base) + 1 :].split("/")
+        name = pieces[-1]
+        # A last piece of digits alone is a piece of the date the model wrote, not a name; with
+        # «.md» too, when the path stops where the date stops («events/2026/09/03.md»).
+        stem = name[:-3] if name.endswith(".md") else name
+        of_the_date = name.isdigit() or (stem.isdigit() and len(pieces) < len(kind.parts))
+        if _names_nothing(transliterate(name)) or of_the_date:
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
         name = "/" + _named(name, index, notes)

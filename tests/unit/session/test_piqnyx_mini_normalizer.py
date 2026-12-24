@@ -1434,6 +1434,9 @@ def test_a_diary_page_needs_no_path_at_all():
         "events/2026/09/03",  # the date and no name: its last piece is a piece of the date
         "events/2026/09",
         "events/2026",
+        "events/2026/09/03.md",  # the same with «.md»: the path stops where the date stops
+        "events/2026/09.md",
+        "events/2026.md",
     ],
 )
 def test_an_event_whose_path_names_no_file_is_thrown_away(path):

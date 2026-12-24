@@ -54,8 +54,8 @@ DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
 DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group (no rule yet)
 NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
-FOLDER_TO_OTHER = "folder_to_other"  # a folder the list does not have; the kind has «other»
-NO_OTHER = "no_other"  # a folder the list does not have, and the kind has no «other»
+FOLDER_TO_OTHER = "folder_to_other"  # a folder the list has not, or none; the kind has «other»
+NO_OTHER = "no_other"  # a folder the list has not, or none, and the kind has no «other»
 TARGET_WINS = "target_wins"  # the target is a file of the list and the path is another one
 TARGET_NOT_SHOWN = "target_not_shown"  # the target is no file of the list: the path decides
 TARGET_NOT_THERE = "target_not_there"  # a change of a dated file that the list has not
@@ -65,7 +65,7 @@ KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of an
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
-PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
+PARTS_NOT_IN_FORM = "parts_not_in_form"  # more parts than the kind's path has (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _NOTED = 500  # how much of what stands around the answer a note keeps
@@ -368,6 +368,19 @@ def transliterate(text: str) -> str:
 def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) -> Optional[str]:
     """The address of a new file of the kind, every part of its path checked; None: thrown away."""
     sent = path[len(kind.base) + 1 :].split("/")
+    if len(sent) == len(kind.parts) - 1:
+        # One piece and no folder: the file stands in the folder of the kind itself. The same as a
+        # folder the list does not have -- «other» of the kind, when it has one.
+        name = sent[0]
+        if _names_nothing(transliterate(name)) or f"{kind.base}/{name}" in shown.folders:
+            # Nothing after the folder of the kind, or a folder of the list and no file in it.
+            notes.append(Note(NO_PLACE, index, dropped=True, was=path))
+            return None
+        if f"{kind.base}/{OTHER}" not in shown.folders:
+            notes.append(Note(NO_OTHER, index, dropped=True))
+            return None
+        notes.append(Note(FOLDER_TO_OTHER, index, now=OTHER))
+        sent = [OTHER, name]
     if len(sent) != len(kind.parts):
         notes.append(Note(PARTS_NOT_IN_FORM, index, dropped=True, no_rule=True, was=path))
         return None

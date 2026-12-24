@@ -818,15 +818,75 @@ def test_the_folder_of_a_kind_ends_where_its_name_ends():
     assert _rules(notes) == [mini.NO_PLACE]
 
 
-@pytest.mark.parametrize("tail", ["stoitsizm.md", "freedom/deep/stoitsizm.md"])
-def test_a_path_with_a_wrong_number_of_parts_has_no_rule_yet(tail):
-    # proba-all41, K8 person: «person/character/values/stoitsizm.md», no folder at all. Not decided;
-    # nor is a folder too many.
-    records, notes = normalize(_answer(_new("values", f"{VALUES}/{tail}")), _person())
+def test_a_file_put_into_the_folder_of_the_kind_itself_goes_to_other():
+    # proba-all41, K8 person, three records: «person/character/values/stoitsizm.md» -- the model
+    # took no folder of the list. The same as a folder the list does not have (Вит 24.12).
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/stoitsizm.md")), _person())
+
+    assert [(r.kind, r.address, r.exists) for r in records] == [
+        ("values", f"{VALUES}/other/stoitsizm.md", False)
+    ]
+    assert [(note.rule, note.dropped, note.no_rule, note.was, note.now) for note in notes] == [
+        (mini.FOLDER_TO_OTHER, False, False, "", "other")
+    ]
+
+
+def test_a_file_without_a_folder_goes_through_the_rules_of_names_too():
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/стоицизм.md")), _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/other/stoitsizm.md"]
+    assert _rules(notes) == [mini.FOLDER_TO_OTHER, mini.NAME_TRANSLITERATED]
+
+
+def test_a_file_without_a_folder_of_a_kind_without_other_is_thrown_away():
+    records, notes = normalize(_answer(_new("goals", f"{GOALS}/pokhudet.md")), _person())
 
     assert records == []
-    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
-        (mini.PARTS_NOT_IN_FORM, True, True)
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.NO_OTHER, True, False, "")
+    ]
+
+
+@pytest.mark.parametrize("other", [False, True])
+def test_a_file_without_a_folder_of_a_kind_with_new_folders_follows_the_same_rule(other):
+    # No folder is not a new folder: there is no name to make one of.
+    kinds = [Kind("project_notes", base=NOTES, parts=(FREE, NAME))]
+    folders = [f"{NOTES}/openclaw"] + ([f"{NOTES}/other"] if other else [])
+
+    records, notes = normalize(
+        _answer(_new("project_notes", f"{NOTES}/ochered.md")), _shown(kinds, folders=folders)
+    )
+
+    assert [record.address for record in records] == (
+        [f"{NOTES}/other/ochered.md"] if other else []
+    )
+    assert [(note.rule, note.dropped) for note in notes] == [
+        (mini.FOLDER_TO_OTHER, False) if other else (mini.NO_OTHER, True)
+    ]
+
+
+@pytest.mark.parametrize("tail", ["", ".", "..", ".md", "ъ.md", "freedom", "other"])
+def test_a_path_that_ends_in_the_folder_of_the_kind_or_in_a_folder_of_the_list_names_no_file(tail):
+    # Nothing after the folder of the kind, or a folder of the list and no file in it.
+    path = f"{VALUES}/{tail}"
+
+    records, notes = normalize(_answer(_new("values", path)), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.NO_PLACE, True, False, path)
+    ]
+
+
+def test_a_path_with_a_folder_too_many_has_no_rule_yet():
+    # Not met in the probes. Not decided.
+    path = f"{VALUES}/freedom/deep/stoitsizm.md"
+
+    records, notes = normalize(_answer(_new("values", path)), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.PARTS_NOT_IN_FORM, True, True, path)
     ]
 
 

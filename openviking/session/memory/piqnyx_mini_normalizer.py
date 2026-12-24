@@ -41,6 +41,8 @@ _ONE_FILE_ACTIONS = ("add", "correct", "remove_part")  # what a kind of one file
 # What a note tells of.
 ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON only
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
+AFTER_THE_ANSWER = "after_the_answer"  # text after the first whole value (no rule yet)
+DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no rule yet)
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
 FOREIGN_KEY = "foreign_key"  # a key the form does not have, of a record or beside (no rule yet)
@@ -63,6 +65,7 @@ FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
+_NOTED = 500  # how much of what was cut off the answer a note keeps
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
 _DATE = (YEAR, MONTH, DAY)
@@ -161,25 +164,62 @@ def normalize(answer: str, shown: Shown) -> Tuple[List[Record], List[Note]]:
 
 
 def _read(answer: str, notes: List[Note]) -> List[Any]:
-    """The list under `records`, read as JSON or, failing that, by the repair of JSON."""
+    """The list under `records`, read as JSON or, failing that, by the repair of JSON.
+
+    The first whole value of the text is the answer when it holds the records. What stands after
+    it has no rule yet (a second object, words of the model): it is kept in a note, so nothing
+    leaves without a word. Any other text goes to the repair and is read as the repair reads it:
+    of a key given twice there it tells nothing.
+    """
     text = _FENCE.sub("", answer.strip()) if isinstance(answer, str) else ""
     if not text:
         raise UnusableAnswer("the answer of the mini extraction is empty")
-    repaired = False
+    data, after = None, ""
     try:
-        data = json.loads(text)
-    except ValueError:
-        data = json_repair.loads(text)
-        repaired = True
-    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        data, end = json.JSONDecoder(object_pairs_hook=_object).raw_decode(text)
+        after = text[end:].strip()
+    except (ValueError, RecursionError):
+        pass
+    repaired = not _holds_records(data)
+    if repaired:  # not JSON, or its first value is not the answer: all of the text to the repair
+        after = ""
+        try:
+            data = json_repair.loads(text)
+        except Exception as error:  # whatever it is, the chain asks again on one error only
+            raise UnusableAnswer("the answer of the mini extraction cannot be read") from error
+    if not _holds_records(data):
         raise UnusableAnswer(
             "the answer of the mini extraction is not an object with a list of records"
         )
     if repaired:
         notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER))
+    if after:
+        notes.append(Note(AFTER_THE_ANSWER, _WHOLE_ANSWER, no_rule=True, was=after[:_NOTED]))
+    for key in getattr(data, "twice", ()):
+        notes.append(Note(DUPLICATE_KEY, _WHOLE_ANSWER, no_rule=True, was=key))
     for key in sorted(str(key) for key in data if key != "records"):
         notes.append(Note(FOREIGN_KEY, _WHOLE_ANSWER, no_rule=True, was=key))
     return data["records"]
+
+
+def _holds_records(data: Any) -> bool:
+    """Whether what was read is the answer: an object with a list under `records`."""
+    return isinstance(data, dict) and isinstance(data.get("records"), list)
+
+
+class _Object(dict):
+    """An object of the answer that remembers the keys it was given more than once."""
+
+    twice: Tuple[str, ...] = ()
+
+
+def _object(pairs: List[Tuple[str, Any]]) -> _Object:
+    """The object of the pairs, as JSON reads it (the last value of a key stands)."""
+    made = _Object(pairs)
+    if len(made) != len(pairs):
+        given = Counter(key for key, _ in pairs)
+        made.twice = tuple(sorted(key for key, times in given.items() if times > 1))
+    return made
 
 
 def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Record]:
@@ -187,6 +227,8 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     if not isinstance(sent, dict):
         notes.append(Note(NOT_A_RECORD, index, dropped=True))
         return None
+    for key in getattr(sent, "twice", ()):
+        notes.append(Note(DUPLICATE_KEY, index, no_rule=True, was=key))
     for key in sorted(str(key) for key in set(sent) - _KEYS):
         notes.append(Note(FOREIGN_KEY, index, no_rule=True, was=key))
     intent = sent.get("intent")

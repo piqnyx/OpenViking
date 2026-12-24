@@ -178,14 +178,43 @@ def test_a_doubt_that_names_a_kind_of_another_group_stays():
 
 
 def test_an_answer_only_the_repair_reads_is_read():
-    # proba-kd, F5 life: a whole object and one more quote after it.
-    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md")) + '\n"'
+    # proba-kd, K3 events: «{"kind": "kind": "events", …» in the middle of the list. The repair
+    # reads the kind as «kind": "events», and the path tells the kind.
+    path = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(_new("values", path)).replace('"kind": ', '"kind": "kind": ', 1)
 
     records, notes = normalize(answer, _person())
 
-    assert [record.address for record in records] == [f"{VALUES}/freedom/svoboda.md"]
-    assert _rules(notes) == [mini.ANSWER_REPAIRED]
-    assert notes[0].dropped is False
+    assert [(record.kind, record.address) for record in records] == [("values", path)]
+    assert [(note.rule, note.index, note.dropped, note.no_rule) for note in notes] == [
+        (mini.ANSWER_REPAIRED, -1, False, False),
+        (mini.KIND_BY_PATH, 0, False, False),
+    ]
+
+
+@pytest.mark.parametrize("before", ['"Ответ:" ', "123\n", "[] ", "null "])
+def test_a_value_that_is_no_answer_before_the_answer_is_left_to_the_repair(before):
+    # The first whole value of the text is the answer only when it holds the records.
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(before + _answer(_new("values", path)), _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, False, "")
+    ]
+
+
+def test_a_stray_sign_after_the_answer_is_noted_as_what_stands_after_it():
+    # proba-kd, F5 life: a whole object and one more quote after it.
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("values", path)) + '\n"', _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.AFTER_THE_ANSWER, False, True, '"')
+    ]
 
 
 def test_a_fence_of_markdown_around_the_answer_is_no_trouble():
@@ -203,6 +232,69 @@ def test_an_answer_that_is_not_the_form_cannot_be_used(answer):
     # The chain asks the group again (TZ-mini 6.4); the normalizer only tells it so.
     with pytest.raises(UnusableAnswer):
         normalize(answer, _person())
+
+
+def test_what_stands_after_the_answer_has_no_rule_yet_and_is_kept_in_the_note():
+    # A second object after the first: the repair of JSON kept the last one and said nothing of
+    # the first. Which of the two stands is not decided (TZ-mini 6.4); nothing goes without a word:
+    # the first whole value is read, what follows it is in the note, cut short.
+    first = _answer(_new("values", f"{VALUES}/freedom/svoboda.md"))
+    second = _answer(_new("values", f"{VALUES}/work/delo.md", content="Дело. " * 200))
+
+    records, notes = normalize(first + "\n" + second + "\n", _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/freedom/svoboda.md"]
+    assert [(note.rule, note.index, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.AFTER_THE_ANSWER, -1, False, True, second[:500])
+    ]
+
+
+def test_words_after_the_answer_are_noted_too():
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("values", path)) + "\n\nГотово.\n", _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.AFTER_THE_ANSWER, True, "Готово.")
+    ]
+
+
+@pytest.mark.parametrize("answer", ['{"records": ' + "[" * 100000, "[" * 100000])
+def test_an_answer_no_parse_can_stand_cannot_be_used(answer):
+    # Whatever the parse and the repair raise, the chain gets the one error it asks again on.
+    with pytest.raises(UnusableAnswer):
+        normalize(answer, _person())
+
+
+def test_a_key_of_a_record_given_twice_has_no_rule_yet_and_is_noted():
+    # TZ-mini 6.4 names the case; not decided. The last value stands, as JSON reads it; the key is
+    # noted, so nothing is lost without a word.
+    path = f"{VALUES}/freedom/svoboda.md"
+    answer = (
+        '{"records": [{"kind": "values", "intent": "new", "target": "new", "path": "'
+        + path
+        + '", "content": "первый", "content": "второй"}]}'
+    )
+
+    records, notes = normalize(answer, _person())
+
+    assert [(record.address, record.content) for record in records] == [(path, "второй")]
+    assert [(note.rule, note.index, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.DUPLICATE_KEY, 0, False, True, "content")
+    ]
+
+
+def test_the_list_of_records_given_twice_has_no_rule_yet_and_is_noted():
+    one = json.dumps([_new("values", f"{VALUES}/freedom/svoboda.md")], ensure_ascii=False)
+    two = json.dumps([_new("values", f"{VALUES}/work/delo.md")], ensure_ascii=False)
+
+    records, notes = normalize('{"records": ' + one + ', "records": ' + two + "}", _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/work/delo.md"]
+    assert [(note.rule, note.index, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.DUPLICATE_KEY, -1, False, True, "records")
+    ]
 
 
 def test_a_key_beside_the_records_has_no_rule_yet_and_the_records_go_on():

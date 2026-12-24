@@ -614,9 +614,17 @@ def test_cyrillic_letters_of_a_name_are_transliterated(sent, mended):
     ]
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", ".md", "...md", " .md"])
+NO_NAMES = ["", ".", "..", ".md", "...md", " .md"]
+# Not one sign to see: a tab, a line feed, a no-break blank, a blank of no width.
+UNSEEN = ["\t", "\t.md", "\n.md", "\xa0.md", "..\t", "\u200b.md", " \t .md"]
+# Letters the table of transliteration turns into nothing.
+NOTHING_IN_LATIN = ["ъ.md", "Ьъ.md", "ь"]
+
+
+@pytest.mark.parametrize("name", NO_NAMES + UNSEEN + NOTHING_IN_LATIN)
 def test_a_path_that_names_no_file_is_thrown_away(name):
-    # No name, or dots for a name: there is no file to write, and «..» would leave the folder.
+    # No name, dots for a name, a name nobody can see, a name of which nothing is left in Latin
+    # letters: there is no file to write, and «..» would leave the folder.
     records, notes = normalize(_answer(_new("values", f"{VALUES}/freedom/{name}")), _person())
 
     assert records == []
@@ -637,10 +645,13 @@ def test_the_table_of_transliteration_is_the_one_of_the_request():
     assert mini.transliterate("ь") == mini.transliterate("ъ") == ""
 
 
-@pytest.mark.parametrize("name", ["tsifrovoy_al truizm.md", "svoboda", "Svoboda.md", "svo-boda.md"])
+@pytest.mark.parametrize(
+    "name",
+    ["tsifrovoy_al truizm.md", "svoboda", "Svoboda.md", "svo-boda.md", "svo\x00boda.md", "a\tb.md"],
+)
 def test_a_name_no_rule_mends_goes_on_with_a_note(name):
     # proba-kf, K3 person: «tsifrovoy_al truizm.md» -- a blank inside. Not decided; nor are a name
-    # without «.md», a capital letter, a hyphen.
+    # without «.md», a capital letter, a hyphen, a sign nobody can see inside a name.
     sent = f"{VALUES}/work/{name}"
 
     records, notes = normalize(_answer(_new("values", sent)), _person())
@@ -691,7 +702,7 @@ def test_a_new_folder_where_the_kind_allows_one_stays():
     assert notes == []
 
 
-@pytest.mark.parametrize("folder", ["", ".", "..", " "])
+@pytest.mark.parametrize("folder", ["", ".", "..", " ", "\t", "..\t", "\xa0", "\u200b"])
 def test_a_new_folder_that_is_no_name_is_thrown_away(folder):
     path = f"{NOTES}/{folder}/ochered.md"
 
@@ -701,7 +712,7 @@ def test_a_new_folder_that_is_no_name_is_thrown_away(folder):
     assert [(note.rule, note.dropped, note.was) for note in notes] == [(mini.NO_PLACE, True, path)]
 
 
-@pytest.mark.parametrize("folder", ["Мой проект", "My_Project", "gemini-proxy"])
+@pytest.mark.parametrize("folder", ["Мой проект", "My_Project", "gemini-proxy", "ъ"])
 def test_a_new_folder_not_in_the_form_of_names_has_no_rule_yet(folder):
     # Not met in the probes (0 of 5700 records). Not decided: the record goes on, with a note.
     path = f"{NOTES}/{folder}/ochered.md"
@@ -1045,7 +1056,16 @@ def test_a_diary_page_needs_no_path_at_all():
 
 
 @pytest.mark.parametrize(
-    "path", ["events/2026/09/03/", "events/", "events/2026/09/03/..", "events/.md"]
+    "path",
+    [
+        "events/2026/09/03/",
+        "events/",
+        "events/2026/09/03/..",
+        "events/.md",
+        "events/2026/09/03/\t.md",
+        "events/2026/09/03/\xa0",
+        "events/2026/09/03/ъ.md",
+    ],
 )
 def test_an_event_whose_path_names_no_file_is_thrown_away(path):
     records, notes = normalize(_answer(_new("events", path, ranges="3")), _events(days=DAYS))

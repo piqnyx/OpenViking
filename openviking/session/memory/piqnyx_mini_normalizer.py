@@ -373,7 +373,9 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
                 return None
             notes.append(Note(FOLDER_TO_OTHER, index, was=piece, now=OTHER))
             piece = OTHER
-        elif _names_nothing(piece):  # no folder or no file to write, and «..» leaves the folder
+        elif _names_nothing(transliterate(piece) if part == NAME else piece):
+            # No folder or no file to write, and «..» leaves the folder. A name is judged as it
+            # would be written: of «ъ.md» nothing is left in Latin letters.
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
         elif part == FREE and not _NAME_IN_FORM.fullmatch(piece):
@@ -385,8 +387,9 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
 
 
 def _names_nothing(piece: str) -> bool:
-    """Whether a piece of a path is no name at all: empty, blanks or dots, «.md» or not."""
-    return not (piece[:-3] if piece.endswith(".md") else piece).strip(". ")
+    """Whether a piece of a path is no name at all: not one sign to see but dots, «.md» or not."""
+    stem = piece[:-3] if piece.endswith(".md") else piece
+    return not any(sign.isprintable() and not sign.isspace() and sign != "." for sign in stem)
 
 
 def _of_one_file(kind: Any, target: Any, shown: Shown) -> Optional[Kind]:
@@ -413,7 +416,7 @@ def _dated(
     name = ""
     if kind.parts[-1] == NAME:
         name = path.rpartition("/")[2]
-        if _names_nothing(name):
+        if _names_nothing(transliterate(name)):
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
         name = "/" + _named(name, index, notes)

@@ -40,7 +40,7 @@ ACTIONS = (NEW, ADD, "correct", "remove_part", REMOVE_FILE)
 _ONE_FILE_ACTIONS = (ADD, "correct", "remove_part")  # what a kind of one file has
 
 # What a note tells of.
-ANSWER_REPAIRED = "answer_repaired"  # read by the repair of JSON, or found after other text
+ANSWER_REPAIRED = "answer_repaired"  # read by the repair, or found after other text (see _read)
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
 AFTER_THE_ANSWER = "after_the_answer"  # text after the answer; no rule when it may hold records
 DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no rule yet)
@@ -183,10 +183,11 @@ def _read(answer: str, notes: List[Note]) -> List[Any]:
     """The list under `records`, read as JSON or, failing that, by the repair of JSON.
 
     The answer is the first whole object of the text that holds the records (`_the_answer`). What
-    stands before it is kept in a note; what stands after it has no rule yet (a second object,
-    words of the model) and is kept in a note too, so nothing leaves without a word. A text with
-    no such object goes to the repair and is read as the repair reads it: of a second object and
-    of a key given twice it tells nothing there.
+    stands before it and after it is not taken and is kept in notes, so nothing leaves without a
+    word. A record is an object: words around the answer hold none and are no loss, and what has a
+    brace may hold records -- of that nothing is decided (no rule). A text with no such object goes
+    to the repair and is read as the repair reads it: of a second object and of a key given twice
+    it tells nothing there.
     """
     text = _FENCE.sub("", answer.strip()) if isinstance(answer, str) else ""
     if not text:
@@ -207,10 +208,9 @@ def _read(answer: str, notes: List[Note]) -> List[Any]:
                 "the answer of the mini extraction is not an object with a list of records"
             )
     if repaired:
-        notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER, was=before[:_NOTED]))
+        first = "{" in before
+        notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER, no_rule=first, was=before[:_NOTED]))
     if after:
-        # A record is an object: what has no brace holds no record and is no loss. What has one
-        # may be a second answer, and of that nothing is decided.
         second = "{" in after
         notes.append(Note(AFTER_THE_ANSWER, _WHOLE_ANSWER, no_rule=second, was=after[:_NOTED]))
     for key in getattr(data, "twice", ()):

@@ -205,8 +205,34 @@ def test_what_stands_before_the_answer_is_passed_over_and_kept_in_the_note(befor
     records, notes = normalize(before + _answer(_new("values", path)), _person())
 
     assert [record.address for record in records] == [path]
+    # A record is an object: words hold none, and what has a brace may (no rule then, as after
+    # the answer).
     assert [(note.rule, note.index, note.no_rule, note.was) for note in notes] == [
-        (mini.ANSWER_REPAIRED, -1, False, before.strip())
+        (mini.ANSWER_REPAIRED, -1, "{" in before, before.strip())
+    ]
+
+
+def test_an_object_far_before_the_answer_is_seen_though_the_note_keeps_less():
+    # The brace is looked for in all that stands before the answer, not in what the note keeps.
+    before = "Думаю. " * 100 + '{"note": 1} '
+
+    _records, notes = normalize(before + _answer(_new("values", f"{VALUES}/a/b.md")), _person())
+
+    assert [(note.rule, note.no_rule, note.was) for note in notes if note.index == -1] == [
+        (mini.ANSWER_REPAIRED, True, before[:500])
+    ]
+
+
+def test_a_record_that_stands_before_the_answer_is_not_taken_and_has_no_rule_yet():
+    # A bare record, then an answer with no records: what stood before may have been meant, and
+    # nothing is decided of it.
+    bare = json.dumps(_new("values", f"{VALUES}/freedom/svoboda.md"), ensure_ascii=False)
+
+    records, notes = normalize(bare + "\n" + _answer(), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, False, True, bare[:500])
     ]
 
 

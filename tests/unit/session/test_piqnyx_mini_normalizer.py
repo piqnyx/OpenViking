@@ -406,3 +406,53 @@ def test_a_name_no_rule_mends_goes_on_with_a_note(name):
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
         (mini.NAME_NOT_IN_FORM, False, True)
     ]
+
+
+# --- the folder -----------------------------------------------------------------------------------
+
+
+def test_a_folder_the_list_does_not_have_becomes_other():
+    # proba-kd, F3 social: «neighbor» where the list has «neighbour». Nothing is guessed: other.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/fredom/svoboda.md")), _person())
+
+    assert records[0].address == f"{VALUES}/other/svoboda.md"
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.FOLDER_TO_OTHER, False, "fredom", "other")
+    ]
+
+
+def test_a_folder_of_another_kind_is_not_a_folder_of_this_one():
+    # «home» is a folder of worries; under values the list has no such folder.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/home/dom.md")), _person())
+
+    assert records[0].address == f"{VALUES}/other/dom.md"
+    assert _rules(notes) == [mini.FOLDER_TO_OTHER]
+
+
+def test_a_folder_the_list_does_not_have_of_a_kind_without_other_is_thrown_away():
+    # Vit, 14.12: «не у goals, а у тех, у кого нет other» -- the rule is of every kind without it.
+    records, notes = normalize(_answer(_new("goals", f"{GOALS}/weeks/pokhudet.md")), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.NO_OTHER, True, False)
+    ]
+
+
+def test_a_new_folder_where_the_kind_allows_one_stays():
+    records, notes = normalize(
+        _answer(_new("project_notes", f"{NOTES}/gemini_proxy/ochered.md")), _life()
+    )
+
+    assert records[0].address == f"{NOTES}/gemini_proxy/ochered.md"
+    assert notes == []
+
+
+def test_a_path_with_a_wrong_number_of_parts_has_no_rule_yet():
+    # proba-all41, K8 person: «person/character/values/stoitsizm.md», no folder at all. Not decided.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/stoitsizm.md")), _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.PARTS_NOT_IN_FORM, True, True)
+    ]

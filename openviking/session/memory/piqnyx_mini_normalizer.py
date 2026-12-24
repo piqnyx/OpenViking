@@ -32,6 +32,7 @@ NAME = "name"  # the name of the file
 YEAR, MONTH, DAY = "year", "month", "day"  # the date; the code alone writes it
 
 NEW = "new"
+OTHER = "other"  # the folder of a kind for what fits none of its other folders
 REMOVE_FILE = "remove_file"
 ACTIONS = (NEW, "add", "correct", "remove_part", REMOVE_FILE)
 
@@ -47,6 +48,11 @@ DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
 DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group (no rule yet)
 NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
+FOLDER_TO_OTHER = "folder_to_other"  # a folder the list does not have; the kind has «other»
+NO_OTHER = "no_other"  # a folder the list does not have, and the kind has no «other»
+PARTS_NOT_IN_FORM = (
+    "parts_not_in_form"  # more or fewer parts than the kind's path has (no rule yet)
+)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -194,7 +200,9 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             was = kind if isinstance(kind, str) else ""
             notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
             kind = owner.name
-        address = _named(address, index, notes)
+        address = _placed(address, owner, index, shown, notes)
+        if address is None:
+            return None
     else:
         address = sent.get("target")
     doubt = _doubt(sent.get("doubt"), index, shown, notes)
@@ -214,15 +222,35 @@ def transliterate(text: str) -> str:
     return "".join(_TRANSLIT.get(letter.lower(), letter) for letter in text)
 
 
-def _named(path: str, index: int, notes: List[Note]) -> str:
-    """The path with the name of its file put in form: Cyrillic letters transliterated."""
-    folder, _, sent = path.rpartition("/")
+def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) -> Optional[str]:
+    """The address of a new file of the kind, every part of its path checked; None: thrown away."""
+    sent = path[len(kind.base) + 1 :].split("/")
+    if len(sent) != len(kind.parts):
+        notes.append(Note(PARTS_NOT_IN_FORM, index, dropped=True, no_rule=True, was=path))
+        return None
+    address = kind.base
+    for part, piece in zip(kind.parts, sent, strict=True):
+        if part == LISTED and f"{address}/{piece}" not in shown.folders:
+            # Nothing is guessed by a likeness of names: what fits no folder of the list is «other».
+            if f"{address}/{OTHER}" not in shown.folders:
+                notes.append(Note(NO_OTHER, index, dropped=True, was=piece))
+                return None
+            notes.append(Note(FOLDER_TO_OTHER, index, was=piece, now=OTHER))
+            piece = OTHER
+        elif part == NAME:
+            piece = _named(piece, index, notes)
+        address = f"{address}/{piece}"
+    return address
+
+
+def _named(sent: str, index: int, notes: List[Note]) -> str:
+    """The name of a file put in form: Cyrillic letters transliterated."""
     name = transliterate(sent) if _CYRILLIC.search(sent) else sent
     if name != sent:
         notes.append(Note(NAME_TRANSLITERATED, index, was=sent, now=name))
     if not name.endswith(".md") or not _NAME_IN_FORM.fullmatch(name[:-3]):
         notes.append(Note(NAME_NOT_IN_FORM, index, no_rule=True, was=name))
-    return f"{folder}/{name}"
+    return name
 
 
 def _doubt(sent: Any, index: int, shown: Shown, notes: List[Note]) -> str:

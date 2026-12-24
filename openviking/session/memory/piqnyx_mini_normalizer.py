@@ -45,10 +45,21 @@ KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the
 NO_PLACE = "no_place"  # the path lies under no kind of the group
 DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
 DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group (no rule yet)
+NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
+NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
+_CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
+_NAME_IN_FORM = re.compile(r"[a-z0-9_]+")
+# The table the request gives the model for the names of files (TZ-mini 5.4.5).
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh", "з": "z",
+    "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r",
+    "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh",
+    "щ": "shch", "ы": "y", "э": "e", "ю": "yu", "я": "ya", "ь": "", "ъ": "",
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -183,6 +194,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             was = kind if isinstance(kind, str) else ""
             notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
             kind = owner.name
+        address = _named(address, index, notes)
     else:
         address = sent.get("target")
     doubt = _doubt(sent.get("doubt"), index, shown, notes)
@@ -195,6 +207,22 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         ranges=sent.get("ranges") or "",
         doubt=doubt,
     )
+
+
+def transliterate(text: str) -> str:
+    """The Cyrillic letters of the text by the table of the request; the rest as it is."""
+    return "".join(_TRANSLIT.get(letter.lower(), letter) for letter in text)
+
+
+def _named(path: str, index: int, notes: List[Note]) -> str:
+    """The path with the name of its file put in form: Cyrillic letters transliterated."""
+    folder, _, sent = path.rpartition("/")
+    name = transliterate(sent) if _CYRILLIC.search(sent) else sent
+    if name != sent:
+        notes.append(Note(NAME_TRANSLITERATED, index, was=sent, now=name))
+    if not name.endswith(".md") or not _NAME_IN_FORM.fullmatch(name[:-3]):
+        notes.append(Note(NAME_NOT_IN_FORM, index, no_rule=True, was=name))
+    return f"{folder}/{name}"
 
 
 def _doubt(sent: Any, index: int, shown: Shown, notes: List[Note]) -> str:

@@ -359,3 +359,50 @@ def test_a_doubt_that_names_a_kind_of_its_own_group_has_no_rule_yet():
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
         (mini.DOUBT_OF_OWN_GROUP, False, True)
     ]
+
+
+# --- the name of the file -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sent, mended",
+    [
+        ("otnoshenie_к_samorazvitiyu.md", "otnoshenie_k_samorazvitiyu.md"),  # proba-kd, K8 person
+        ("pryamolineynost_и_mat.md", "pryamolineynost_i_mat.md"),  # proba-kd, F9 person
+        ("plan_uborki_furgона.md", "plan_uborki_furgona.md"),  # TZ-mini 6.1
+        ("Щёлочь_объём.md", "shcheloch_obem.md"),  # every letter of the table, the signs dropped
+    ],
+)
+def test_cyrillic_letters_of_a_name_are_transliterated(sent, mended):
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/other/{sent}")), _person())
+
+    assert records[0].address == f"{VALUES}/other/{mended}"
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.NAME_TRANSLITERATED, False, sent, mended)
+    ]
+
+
+def test_the_table_of_transliteration_is_the_one_of_the_request():
+    # TZ-mini 5.4.5: the same table the request gives the model.
+    table = (
+        "а→a, б→b, в→v, г→g, д→d, е→e, ё→e, ж→zh, з→z, и→i, й→y, к→k, л→l, м→m, н→n, о→o, "
+        "п→p, р→r, с→s, т→t, у→u, ф→f, х→kh, ц→ts, ч→ch, ш→sh, щ→shch, ы→y, э→e, ю→yu, я→ya"
+    )
+    for pair in table.split(", "):
+        letter, latin = pair.split("→")
+        assert mini.transliterate(letter) == latin
+    assert mini.transliterate("ь") == mini.transliterate("ъ") == ""
+
+
+@pytest.mark.parametrize("name", ["tsifrovoy_al truizm.md", "svoboda", "Svoboda.md", "svo-boda.md"])
+def test_a_name_no_rule_mends_goes_on_with_a_note(name):
+    # proba-kf, K3 person: «tsifrovoy_al truizm.md» -- a blank inside. Not decided; nor are a name
+    # without «.md», a capital letter, a hyphen.
+    sent = f"{VALUES}/work/{name}"
+
+    records, notes = normalize(_answer(_new("values", sent)), _person())
+
+    assert records[0].address == sent
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.NAME_NOT_IN_FORM, False, True)
+    ]

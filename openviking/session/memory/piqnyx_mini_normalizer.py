@@ -20,7 +20,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 import json_repair
 
@@ -40,7 +40,7 @@ ACTIONS = (NEW, ADD, "correct", "remove_part", REMOVE_FILE)
 _ONE_FILE_ACTIONS = (ADD, "correct", "remove_part")  # what a kind of one file has
 
 # What a note tells of.
-ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON only
+ANSWER_REPAIRED = "answer_repaired"  # read by the repair of JSON, or found after other text
 NOT_A_RECORD = "not_a_record"  # an item of `records` that is not an object
 AFTER_THE_ANSWER = "after_the_answer"  # text after the first whole value (no rule yet)
 DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no rule yet)
@@ -67,7 +67,7 @@ FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # not as many parts as the kind's path has (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
-_NOTED = 500  # how much of what was cut off the answer a note keeps
+_NOTED = 500  # how much of what stands around the answer a note keeps
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
 _DATE = (YEAR, MONTH, DAY)
@@ -179,33 +179,32 @@ def normalize(answer: str, shown: Shown) -> Tuple[List[Record], List[Note]]:
 def _read(answer: str, notes: List[Note]) -> List[Any]:
     """The list under `records`, read as JSON or, failing that, by the repair of JSON.
 
-    The first whole value of the text is the answer when it holds the records. What stands after
-    it has no rule yet (a second object, words of the model): it is kept in a note, so nothing
-    leaves without a word. Any other text goes to the repair and is read as the repair reads it:
-    of a key given twice there it tells nothing.
+    The answer is the first whole object of the text that holds the records (`_the_answer`). What
+    stands before it is kept in a note; what stands after it has no rule yet (a second object,
+    words of the model) and is kept in a note too, so nothing leaves without a word. A text with
+    no such object goes to the repair and is read as the repair reads it: of a second object and
+    of a key given twice it tells nothing there.
     """
     text = _FENCE.sub("", answer.strip()) if isinstance(answer, str) else ""
     if not text:
         raise UnusableAnswer("the answer of the mini extraction is empty")
-    data, after = None, ""
-    try:
-        data, end = json.JSONDecoder(object_pairs_hook=_object).raw_decode(text)
-        after = text[end:].strip()
-    except (ValueError, RecursionError):
-        pass
-    repaired = not _holds_records(data)
-    if repaired:  # not JSON, or its first value is not the answer: all of the text to the repair
-        after = ""
+    found = _the_answer(text)
+    if found is not None:
+        data, start, end = found
+        before, after = text[:start].strip(), text[end:].strip()
+        repaired = bool(before)
+    else:
+        before, after, repaired = "", "", True
         try:
             data = json_repair.loads(text)
         except Exception as error:  # whatever it is, the chain asks again on one error only
             raise UnusableAnswer("the answer of the mini extraction cannot be read") from error
-    if not _holds_records(data):
-        raise UnusableAnswer(
-            "the answer of the mini extraction is not an object with a list of records"
-        )
+        if not _holds_records(data):
+            raise UnusableAnswer(
+                "the answer of the mini extraction is not an object with a list of records"
+            )
     if repaired:
-        notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER))
+        notes.append(Note(ANSWER_REPAIRED, _WHOLE_ANSWER, was=before[:_NOTED]))
     if after:
         notes.append(Note(AFTER_THE_ANSWER, _WHOLE_ANSWER, no_rule=True, was=after[:_NOTED]))
     for key in getattr(data, "twice", ()):
@@ -213,6 +212,26 @@ def _read(answer: str, notes: List[Note]) -> List[Any]:
     for key in sorted(str(key) for key in data if key != "records"):
         notes.append(Note(FOREIGN_KEY, _WHOLE_ANSWER, no_rule=True, was=key))
     return data["records"]
+
+
+def _the_answer(text: str) -> Optional[Tuple[Dict[str, Any], int, int]]:
+    """The first whole object of the text that holds the records, and where it stands.
+
+    Words and whole objects that are not the answer are passed over. None: there is no such object,
+    or a brace on the way opens no whole object -- then nothing is searched further (the braces
+    inside a broken object are not tried one by one), and the repair reads all of the text.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_object)
+    start = text.find("{")
+    while start >= 0:
+        try:
+            data, end = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            return None
+        if _holds_records(data):
+            return data, start, end
+        start = text.find("{", end)
+    return None
 
 
 def _holds_records(data: Any) -> bool:

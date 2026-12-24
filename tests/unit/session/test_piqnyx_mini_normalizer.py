@@ -194,17 +194,87 @@ def test_an_answer_only_the_repair_reads_is_read():
     ]
 
 
-@pytest.mark.parametrize("before", ['"Ответ:" ', "123\n", "[] ", "null "])
-def test_a_value_that_is_no_answer_before_the_answer_is_left_to_the_repair(before):
-    # The first whole value of the text is the answer only when it holds the records.
+@pytest.mark.parametrize(
+    "before", ['"Ответ:" ', "123\n", "[] ", "null ", "Вот ответ: ", '{} {"note": 1}\n']
+)
+def test_what_stands_before_the_answer_is_passed_over_and_kept_in_the_note(before):
+    # Words and whole values that are not the answer: the answer is the first whole object that
+    # holds the records.
     path = f"{VALUES}/freedom/svoboda.md"
 
     records, notes = normalize(before + _answer(_new("values", path)), _person())
 
     assert [record.address for record in records] == [path]
-    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
-        (mini.ANSWER_REPAIRED, False, "")
+    assert [(note.rule, note.index, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, -1, False, before.strip())
     ]
+
+
+def test_what_stands_before_the_answer_is_cut_short_in_the_note():
+    before = "Думаю. " * 200
+
+    _records, notes = normalize(before + _answer(_new("values", f"{VALUES}/a/b.md")), _person())
+
+    assert [(note.rule, note.was) for note in notes if note.index == -1] == [
+        (mini.ANSWER_REPAIRED, before[:500])
+    ]
+
+
+def test_the_first_answer_stands_when_words_come_before_two_answers():
+    # The repair of JSON kept the last object and said nothing of the first.
+    first = _answer(_new("values", f"{VALUES}/freedom/svoboda.md"))
+    second = _answer(_new("values", f"{VALUES}/work/delo.md"))
+
+    records, notes = normalize("Ответ: " + first + "\n" + second, _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/freedom/svoboda.md"]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, False, "Ответ:"),
+        (mini.AFTER_THE_ANSWER, True, second),
+    ]
+
+
+def test_an_answer_put_into_a_list_is_read_and_both_ends_are_noted():
+    first = _answer(_new("values", f"{VALUES}/freedom/svoboda.md"))
+    second = _answer(_new("values", f"{VALUES}/work/delo.md"))
+
+    records, notes = normalize("[" + first + ", " + second + "]", _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/freedom/svoboda.md"]
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, False, "["),
+        (mini.AFTER_THE_ANSWER, True, ", " + second + "]"),
+    ]
+
+
+def test_a_key_given_twice_is_seen_in_an_answer_that_stands_after_words():
+    path = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(_new("values", path)).replace('"kind": ', '"kind": "worries", "kind": ', 1)
+
+    records, notes = normalize("Ответ:\n" + answer, _person())
+
+    assert [(record.kind, record.address) for record in records] == [("values", path)]
+    assert [(note.rule, note.index, note.was) for note in notes] == [
+        (mini.ANSWER_REPAIRED, -1, "Ответ:"),
+        (mini.DUPLICATE_KEY, 0, "kind"),
+    ]
+
+
+def test_a_brace_in_the_words_before_the_answer_leaves_the_text_to_the_repair():
+    # A brace that opens no whole object: nothing is searched further, the repair reads the text.
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize("Думаю {так}. " + _answer(_new("values", path)), _person())
+
+    assert [record.address for record in records] == [path]
+    assert [(note.rule, note.was) for note in notes] == [(mini.ANSWER_REPAIRED, "")]
+
+
+def test_records_inside_another_object_are_not_the_answer():
+    inner = _answer(_new("values", f"{VALUES}/freedom/svoboda.md"))
+
+    with pytest.raises(UnusableAnswer):
+        normalize('{"result": ' + inner + "}", _person())
 
 
 def test_a_stray_sign_after_the_answer_is_noted_as_what_stands_after_it():

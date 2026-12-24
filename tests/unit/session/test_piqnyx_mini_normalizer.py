@@ -466,8 +466,8 @@ def test_two_actions_under_the_names_of_kinds_are_not_guessed_between():
 
     assert records == []
     assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
-        (mini.FOREIGN_KEY, False, True, "values"),
-        (mini.FOREIGN_KEY, False, True, "worries"),
+        (mini.FOREIGN_KEY, False, False, "values"),
+        (mini.FOREIGN_KEY, False, False, "worries"),
         (mini.NO_ACTION, True, True, ""),
     ]
 
@@ -516,7 +516,7 @@ def test_no_other_key_makes_a_record_without_an_action_a_case_without_a_rule(mor
 
     assert records == []
     assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
-        (mini.FOREIGN_KEY, False, True, key),
+        (mini.FOREIGN_KEY, False, False, key),
         (mini.NO_ACTION, True, False, more.get("intent") or ""),
     ]
 
@@ -562,17 +562,21 @@ def test_a_delete_of_a_file_goes_on_with_its_reason():
     assert notes == []
 
 
-def test_a_key_the_form_does_not_have_has_no_rule_yet_and_the_record_goes_on():
-    # proba-kd, F5 life: «why_here». Not decided: the record goes on without it, with a note.
+def test_a_key_of_a_record_that_the_form_does_not_have_is_not_taken():
+    # proba-kd, F5 life: «why_here» -- the model's own reason why the record lies where it lies.
+    # The record goes on without it: such a key is not memory, and nothing of it is written into
+    # the text of the record (Вит 24.12).
     answer = _answer(
         _new("values", f"{VALUES}/freedom/svoboda.md", why_here="Количественный факт.")
     )
 
     records, notes = normalize(answer, _person())
 
-    assert len(records) == 1
-    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
-        (mini.FOREIGN_KEY, False, True, "why_here")
+    assert [(r.address, r.content) for r in records] == [
+        (f"{VALUES}/freedom/svoboda.md", "Вит считает свободу самым ценным.")
+    ]
+    assert [(note.rule, note.index, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.FOREIGN_KEY, 0, False, False, "why_here")
     ]
 
 

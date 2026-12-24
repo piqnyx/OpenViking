@@ -46,7 +46,7 @@ AFTER_THE_ANSWER = "after_the_answer"  # text after the first whole value (no ru
 DUPLICATE_KEY = "duplicate_key"  # a key given twice: the last value stands (no rule yet)
 NO_ACTION = "no_action"  # `intent` is not one of the five actions
 NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
-FOREIGN_KEY = "foreign_key"  # a key the form does not have, of a record or beside (no rule yet)
+FOREIGN_KEY = "foreign_key"  # a key the form has not: of a record -- not taken; beside -- no rule
 KEYS_SHIFTED = "keys_shifted"  # the action stood under the name of a kind, not under `intent`
 KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
 NO_PLACE = "no_place"  # the path lies under no kind of the group
@@ -277,7 +277,8 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     for key in getattr(sent, "twice", ()):
         notes.append(Note(DUPLICATE_KEY, index, no_rule=True, was=key))
     for key in sorted(str(key) for key in set(sent) - _KEYS - {taken}):
-        notes.append(Note(FOREIGN_KEY, index, no_rule=True, was=key))
+        # A key of a record that the form has not is not taken, and the record goes on.
+        notes.append(Note(FOREIGN_KEY, index, was=key))
     if not isinstance(intent, str) or intent not in ACTIONS:
         was = "" if intent is None else str(intent)
         notes.append(Note(NO_ACTION, index, dropped=True, no_rule=len(shifted) > 1, was=was))

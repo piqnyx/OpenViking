@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, FrozenSet, List, Mapping, Optional, Tuple
 
@@ -64,7 +65,8 @@ _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a r
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
 _DATE = (YEAR, MONTH, DAY)
-_RANGE = re.compile(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?")  # «12-15» or «7», blanks allowed
+_RANGE = re.compile(r"\s*(\d{1,9})\s*(?:-\s*(\d{1,9})\s*)?")  # «12-15» or «7», blanks allowed
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
 _NAME_IN_FORM = re.compile(r"[a-z0-9_]+")
 # The table the request gives the model for the names of files (TZ-mini 5.4.5).
@@ -97,7 +99,7 @@ class Shown:
 
     `folders` and `files` are paths under the root of memory, as the list in the request gives them;
     `all_kinds` the names of every kind of memory; `days[n]` the day («YYYY-MM-DD») of the message
-    numbered n in the talk, `first_day` the day the talk began.
+    numbered n in the talk («» when the message has no time), `first_day` the day the talk began.
     """
 
     kinds: Mapping[str, Kind]
@@ -304,7 +306,7 @@ def _dated(
 ) -> Optional[str]:
     """The address of a file of a kind with a date in its path; None: thrown away.
 
-    The date is the code's alone: the day of the first message the ranges name, whatever date the
+    The date is the code's alone: the day the messages of the ranges fall on, whatever date the
     model wrote. Of the model's path only the name of the file is read, where the kind has one.
     """
     name = ""
@@ -315,22 +317,32 @@ def _dated(
             return None
         name = "/" + _named(name, index, notes)
     day = _day_of(ranges, index, shown, notes)
+    if not _DAY.fullmatch(day):  # no message of the talk has a time: there is no date to write
+        notes.append(Note(NO_PLACE, index, dropped=True, was=path))
+        return None
     date = {YEAR: day[:4], MONTH: day[5:7], DAY: day[8:10]}
     folder = "/".join(date[part] for part in kind.parts if part in date)
     return f"{kind.base}/{folder}{name or '.md'}"
 
 
 def _day_of(ranges: Any, index: int, shown: Shown, notes: List[Note]) -> str:
-    """The day of the first message the ranges name; the day the talk began when they name none."""
-    starts = []
+    """The day most of the messages the ranges name fall on, the earlier one of two alike.
+
+    The model now and then takes the edge of the next day into a record: its first message would
+    put the record a day off. Ranges that name no message of the talk give the day the talk began.
+    """
+    named = set()
     if isinstance(ranges, str):
         for part in ranges.split(","):
             found = _RANGE.fullmatch(part)
             if found:
-                starts.append(int(found.group(1)))
-    for start in sorted(starts):
-        if start < len(shown.days):
-            return shown.days[start]
+                first = int(found.group(1))
+                last = min(int(found.group(2) or first), len(shown.days) - 1)
+                named.update(range(first, last + 1))  # written backwards, a range names nothing
+    days = Counter(shown.days[number] for number in named if shown.days[number])
+    if days:
+        most = max(days.values())
+        return min(day for day, messages in days.items() if messages == most)
     was = ranges if isinstance(ranges, str) else ""
     notes.append(Note(DATE_OF_THE_START, index, was=was, now=shown.first_day))
     return shown.first_day

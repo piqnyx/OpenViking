@@ -621,18 +621,43 @@ def test_a_folder_name_for_the_kind_of_an_add_is_taken_by_the_target():
 DAYS = ["2026-09-02"] * 3 + ["2026-09-03"] * 2 + ["2026-09-17"] * 4
 
 
-def test_the_date_of_an_event_is_the_day_of_the_first_message_of_its_ranges():
+def test_the_date_of_an_event_is_the_day_of_its_ranges_not_the_one_in_its_path():
     # The date the model wrote in the path is never read (TZ-mini 6.1); the name is.
-    answer = _answer(_new("events", "events/2026/09/02/pogoda_v_grigoleti.md", ranges="5-6,3"))
+    answer = _answer(_new("events", "events/2026/09/02/pogoda_v_grigoleti.md", ranges="3-4"))
 
     records, notes = normalize(answer, _events(days=DAYS))
 
     assert records[0].address == "events/2026/09/03/pogoda_v_grigoleti.md"
-    assert records[0].ranges == "5-6,3"
+    assert records[0].ranges == "3-4"
     assert notes == []
 
 
-def test_the_date_of_a_diary_page_is_the_day_of_the_first_message_of_its_ranges():
+@pytest.mark.parametrize(
+    "ranges, day",
+    [
+        ("2-4", "03"),  # one message of the 2nd, two of the 3rd
+        ("1-4", "02"),  # two and two: the earlier day
+        ("5-6,3", "17"),  # the order of the ranges is nothing
+        ("4, 0-1", "02"),
+        ("2-8", "17"),  # one, two and four
+        ("8, 3-400", "17"),  # numbers past the end of the talk are not there
+        ("3-4,4,4,4-8", "17"),  # a message named twice is one message
+        ("8-3, 4", "03"),  # a range written backwards names nothing
+    ],
+)
+def test_the_day_of_a_record_is_the_day_most_messages_of_its_ranges_fall_on(ranges, day):
+    # Vit, 24.12. The model sometimes takes the edge of the next day into a record (proba-kd, K5:
+    # the page of the 19th with ranges 56-193, the day turning at 121): by the first message the
+    # page went to the 18th.
+    answer = _answer(_new("events", "events/2026/09/02/pogoda_v_grigoleti.md", ranges=ranges))
+
+    records, notes = normalize(answer, _events(days=DAYS))
+
+    assert records[0].address == f"events/2026/09/{day}/pogoda_v_grigoleti.md"
+    assert notes == []
+
+
+def test_the_date_of_a_diary_page_is_the_day_of_its_ranges():
     answer = _answer(_new("diary", f"{DIARY}/2026/09/02.md", ranges="6 - 8"))
 
     records, notes = normalize(answer, _life(days=DAYS))
@@ -653,7 +678,9 @@ def test_a_diary_page_of_a_day_that_has_a_file_is_paired_with_it():
     assert _rules(notes) == [mini.NEW_ON_LIVE]
 
 
-@pytest.mark.parametrize("ranges", [None, "", "вчера", "400-450", "-3", [5, 6]])
+@pytest.mark.parametrize(
+    "ranges", [None, "", "вчера", "400-450", "-3", [5, 6], "9", "3?", "9" * 5000, "8-9000000000"]
+)
 def test_ranges_that_point_at_no_message_give_the_day_the_talk_began(ranges):
     # Vit, 14.12. proba-all41: 7 diary records came without ranges at all.
     record = _new("events", "events/2026/09/17/pogoda_v_grigoleti.md")
@@ -664,7 +691,37 @@ def test_ranges_that_point_at_no_message_give_the_day_the_talk_began(ranges):
 
     assert records[0].address == "events/2026/09/02/pogoda_v_grigoleti.md"
     assert records[0].ranges == (ranges if isinstance(ranges, str) else "")
-    assert [(note.rule, note.dropped) for note in notes] == [(mini.DATE_OF_THE_START, False)]
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.DATE_OF_THE_START, False, ranges if isinstance(ranges, str) else "", "2026-09-02")
+    ]
+
+
+def test_a_message_without_a_day_is_not_counted():
+    # A message may come without its time; its number names no day.
+    answer = _answer(_new("events", "events/2026/09/02/pogoda.md", ranges="0-3"))
+
+    records, notes = normalize(answer, _events(days=["", "", "2026-09-03", ""]))
+
+    assert records[0].address == "events/2026/09/03/pogoda.md"
+    assert notes == []
+
+
+@pytest.mark.parametrize("first_day", ["", "вчера", "2026-9-2"])
+def test_a_file_with_a_date_in_its_path_has_no_place_when_no_day_is_known(first_day):
+    shown = _shown(
+        [Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))],
+        days=["", ""],
+        first_day=first_day,
+    )
+    answer = _answer(_new("events", "events/2026/09/02/pogoda.md", ranges="0-1"))
+
+    records, notes = normalize(answer, shown)
+
+    assert records == []
+    assert [(note.rule, note.dropped) for note in notes] == [
+        (mini.DATE_OF_THE_START, False),
+        (mini.NO_PLACE, True),
+    ]
 
 
 def test_a_diary_add_to_a_page_nobody_showed_goes_to_the_page_of_its_ranges():

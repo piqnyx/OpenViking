@@ -1,10 +1,12 @@
 openviking/models/vlm/backends/openai_vlm.py
 openviking/server/routers/sessions.py
 openviking/session/compressor_v3.py
+openviking/session/memory/dataclass.py
 openviking/session/memory/extract_loop.py
 openviking/session/memory/memory_updater.py
 openviking/session/memory/piqnyx_answer_shape.py
 openviking/session/memory/piqnyx_batch_ranges.py
+openviking/session/memory/piqnyx_mini_normalizer.py
 openviking/session/memory/piqnyx_page_fields.py
 openviking/session/memory/piqnyx_patch_ranges.py
 openviking/session/memory/piqnyx_template_head.py

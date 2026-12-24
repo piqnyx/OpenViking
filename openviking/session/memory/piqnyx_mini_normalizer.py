@@ -35,6 +35,7 @@ NEW = "new"
 OTHER = "other"  # the folder of a kind for what fits none of its other folders
 REMOVE_FILE = "remove_file"
 ACTIONS = (NEW, "add", "correct", "remove_part", REMOVE_FILE)
+_ONE_FILE_ACTIONS = ("add", "correct", "remove_part")  # what a kind of one file has
 
 # What a note tells of.
 ANSWER_REPAIRED = "answer_repaired"  # the answer was read by the repair of JSON only
@@ -56,6 +57,7 @@ TARGET_UNKNOWN = "target_unknown"  # no file of the list for the target and no p
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
+ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: not its action or target
 PARTS_NOT_IN_FORM = (
     "parts_not_in_form"  # more or fewer parts than the kind's path has (no rule yet)
 )
@@ -199,7 +201,14 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     kind, target, path = sent.get("kind"), sent.get("target"), sent.get("path")
     path = path if isinstance(path, str) else ""
     owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
-    if owner is not None:
+    one = _of_one_file(kind, target, shown)
+    if one is not None:
+        # A kind of one file has three actions and one target; nothing else is decided (no rule).
+        if intent not in _ONE_FILE_ACTIONS or target != one.file:
+            notes.append(Note(ONE_FILE_NOT_IN_FORM, index, dropped=True, no_rule=True, was=intent))
+            return None
+        owner, address = one, one.file
+    elif owner is not None:
         # A file of the list for the target is where the record goes, whatever its path says.
         address = target
         if path and path != target:
@@ -275,6 +284,14 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
             piece = _named(piece, index, notes)
         address = f"{address}/{piece}"
     return address
+
+
+def _of_one_file(kind: Any, target: Any, shown: Shown) -> Optional[Kind]:
+    """The kind of one file the record is for: named by the record or aimed at by its target."""
+    named = shown.kinds.get(kind) if isinstance(kind, str) else None
+    if named is not None and named.file:
+        return named
+    return next((one for one in shown.kinds.values() if one.file and one.file == target), None)
 
 
 def _is_a_date(kind: Optional[Kind]) -> bool:

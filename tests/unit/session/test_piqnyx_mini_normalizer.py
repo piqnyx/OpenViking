@@ -749,3 +749,103 @@ def test_an_add_to_a_diary_page_of_the_list_keeps_the_page():
 
     assert (records[0].address, records[0].exists) == (live, True)
     assert notes == []
+
+
+# --- a kind of one file ---------------------------------------------------------------------------
+
+
+def test_an_add_to_the_file_of_a_kind_of_one_file_that_is_not_there_yet_creates_it():
+    # identity and soul on the first spill (TZ-mini 6.1): 76 such records in proba-kd.
+    answer = _answer(
+        {"kind": "identity", "intent": "add", "target": "identity.md", "content": "Имя — Эва."}
+    )
+
+    records, notes = normalize(answer, _identity())
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        "add",
+        "identity.md",
+        False,
+    )
+    assert notes == []
+
+
+def test_an_add_to_the_file_of_a_kind_of_one_file_that_is_there():
+    answer = _answer(
+        {
+            "kind": "identity",
+            "intent": "correct",
+            "target": "identity.md",
+            "content": "Не Ева, а Эва.",
+        }
+    )
+
+    records, notes = normalize(answer, _identity(files=["identity.md"]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        "correct",
+        "identity.md",
+        True,
+    )
+    assert notes == []
+
+
+def test_a_part_of_the_file_of_a_kind_of_one_file_can_be_removed():
+    answer = _answer(
+        {
+            "kind": "identity",
+            "intent": "remove_part",
+            "target": "identity.md",
+            "content": "Про фургон.",
+        }
+    )
+
+    records, notes = normalize(answer, _identity(files=["identity.md"]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        "remove_part",
+        "identity.md",
+        True,
+    )
+    assert notes == []
+
+
+def test_a_kind_of_one_file_is_known_by_its_file_whatever_the_model_called_it():
+    answer = _answer(
+        {"kind": "persona", "intent": "add", "target": "identity.md", "content": "Имя — Эва."}
+    )
+
+    records, notes = normalize(answer, _identity())
+
+    assert (records[0].kind, records[0].address) == ("identity", "identity.md")
+    assert _rules(notes) == [mini.KIND_BY_PATH]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {
+            "kind": "identity",
+            "intent": "new",
+            "target": "new",
+            "path": "identity.md",
+            "content": "Имя — Эва.",
+        },
+        {
+            "kind": "identity",
+            "intent": "remove_file",
+            "target": "identity.md",
+            "content": "Просит забыть.",
+        },
+        {"kind": "identity", "intent": "add", "target": "soul.md", "content": "Имя — Эва."},
+    ],
+)
+def test_what_a_kind_of_one_file_does_not_have_has_no_rule_yet(record):
+    # A kind of one file has add, correct and remove_part, and one target. Nothing else was met or
+    # decided.
+    records, notes = normalize(_answer(record), _identity(files=["identity.md"]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.ONE_FILE_NOT_IN_FORM, True, True)
+    ]

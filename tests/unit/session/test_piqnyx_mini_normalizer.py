@@ -725,6 +725,20 @@ def test_a_new_folder_not_in_the_form_of_names_has_no_rule_yet(folder):
     ]
 
 
+@pytest.mark.parametrize("folder", ["Мой проект", "gemini-proxy"])
+def test_a_folder_of_the_list_is_no_new_folder_whatever_its_name(folder):
+    # The folder is there already: its name is not the model's, and there is nothing to note.
+    kinds = [Kind("project_notes", base=NOTES, parts=(FREE, NAME))]
+    path = f"{NOTES}/{folder}/ochered.md"
+
+    records, notes = normalize(
+        _answer(_new("project_notes", path)), _shown(kinds, folders=[f"{NOTES}/{folder}"])
+    )
+
+    assert [record.address for record in records] == [path]
+    assert notes == []
+
+
 def test_the_folder_of_a_kind_ends_where_its_name_ends():
     # «…/valuesX/…» is not under «…/values».
     records, notes = normalize(_answer(_new("values", f"{VALUES}X/freedom/svoboda.md")), _person())

@@ -378,7 +378,11 @@ def _placed(path: str, kind: Kind, index: int, shown: Shown, notes: List[Note]) 
             # would be written: of «ъ.md» nothing is left in Latin letters.
             notes.append(Note(NO_PLACE, index, dropped=True, was=path))
             return None
-        elif part == FREE and not _NAME_IN_FORM.fullmatch(piece):
+        elif (
+            part == FREE
+            and f"{address}/{piece}" not in shown.folders  # a folder of the list is not new
+            and not _NAME_IN_FORM.fullmatch(piece)
+        ):
             notes.append(Note(FOLDER_NOT_IN_FORM, index, no_rule=True, was=piece))
         elif part == NAME:
             piece = _named(piece, index, notes)

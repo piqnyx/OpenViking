@@ -1198,3 +1198,46 @@ def test_the_notes_tell_the_number_of_the_record_in_the_answer():
         (1, mini.NO_PLACE),
         (2, mini.DOUBT_DROPPED),
     ]
+
+
+# --- the form of a kind ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [(LISTED, NAME), (FREE, NAME), (YEAR, MONTH, DAY), (YEAR, MONTH, DAY, NAME)],
+)
+def test_a_kind_in_a_folder_has_one_of_the_four_forms_of_the_templates(parts):
+    assert Kind("some", base="some/where", parts=parts).parts == parts
+
+
+def test_a_kind_of_one_file_has_its_file_and_nothing_else():
+    assert Kind("identity", file="identity.md").file == "identity.md"
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {},
+        {"base": "some/where"},
+        {"parts": (LISTED, NAME)},
+        {"base": "some/where", "parts": (NAME,)},
+        {"base": "some/where", "parts": (LISTED,)},
+        {"base": "some/where", "parts": (NAME, LISTED)},
+        {"base": "some/where", "parts": (LISTED, LISTED, NAME)},
+        {"base": "some/where", "parts": (LISTED, FREE, NAME)},
+        {"base": "some/where", "parts": (YEAR, NAME)},
+        {"base": "some/where", "parts": (YEAR, MONTH, NAME)},
+        {"base": "some/where", "parts": (DAY, MONTH, YEAR)},
+        {"base": "some/where", "parts": (YEAR, MONTH, DAY, NAME, NAME)},
+        {"base": "some/where", "parts": ("folder", "name.md")},
+        {"base": "some/where", "parts": [LISTED, NAME]},
+        {"file": "identity.md", "base": "some/where"},
+        {"file": "identity.md", "parts": (LISTED, NAME)},
+        {"file": "identity.md", "base": "some/where", "parts": (LISTED, NAME)},
+    ],
+)
+def test_a_kind_of_any_other_form_cannot_be_made(form):
+    # A form the rules do not know would give a wrong address without a word.
+    with pytest.raises(ValueError, match="'some'"):
+        Kind("some", **form)

@@ -69,6 +69,7 @@ _NOTED = 500  # how much of what was cut off the answer a note keeps
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 _KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
 _DATE = (YEAR, MONTH, DAY)
+_FORMS = ((LISTED, NAME), (FREE, NAME), _DATE, (*_DATE, NAME))  # what follows the folder of a kind
 _RANGE = re.compile(r"\s*(\d{1,9})\s*(?:-\s*(\d{1,9})\s*)?")  # «12-15» or «7», blanks allowed
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NAME_IN_FORM = re.compile(r"[a-z0-9_]+")
@@ -87,13 +88,23 @@ class Kind:
 
     `base` is the kind's folder under the root of memory and `parts` what follows it, the file last
     («person/character/values» + (LISTED, NAME)). A kind of one file (profile, identity, soul) has
-    neither: `file` is its one file in the root.
+    neither: `file` is its one file in the root. The templates have four forms of `parts`: a folder
+    of the list and a name, a folder of the list or a new one and a name, a date, a date and a name.
     """
 
     name: str
     base: str = ""
     parts: Tuple[str, ...] = ()
     file: str = ""
+
+    def __post_init__(self) -> None:
+        """A form the rules do not know would give a wrong address without a word."""
+        of_one_file = bool(self.file) and not self.base and not self.parts
+        in_a_folder = bool(self.base) and not self.file and self.parts in _FORMS
+        if not (of_one_file or in_a_folder):
+            raise ValueError(
+                f"the kind {self.name!r} has none of the forms of a path the templates have"
+            )
 
 
 @dataclass(frozen=True)

@@ -97,8 +97,10 @@ def _life(files=(), days=()):
     )
 
 
-def _events(days=()):
-    return _shown([Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))], days=days)
+def _events(days=(), files=()):
+    return _shown(
+        [Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))], files=files, days=days
+    )
 
 
 def _identity(files=()):
@@ -712,12 +714,14 @@ def test_a_new_record_is_noted_as_new_on_a_live_file_whatever_way_it_came_to_the
     assert [(note.rule, note.was) for note in notes] == [(mini.NEW_ON_LIVE, live)]
 
 
-def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_its_path():
-    # A cut target («person/ded_anton.md») or one out of the list: the path of the record decides.
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file"])
+def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_its_path(intent):
+    # A cut target («person/ded_anton.md») or one out of the list: the path of the record decides,
+    # whatever the action (a kind without a date in its path: the path names the file whole).
     answer = _answer(
         {
             "kind": "values",
-            "intent": "add",
+            "intent": intent,
             "target": "values/svoboda.md",
             "path": f"{VALUES}/freedom/svoboda.md",
             "content": "Свобода — отсутствие цензоров.",
@@ -727,7 +731,7 @@ def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_i
     records, notes = normalize(answer, _person())
 
     assert (records[0].intent, records[0].address, records[0].exists) == (
-        "add",
+        intent,
         f"{VALUES}/freedom/svoboda.md",
         False,
     )
@@ -1041,6 +1045,93 @@ def test_an_add_to_a_diary_page_of_the_list_keeps_the_page():
     records, notes = normalize(answer, _life([live], DAYS))
 
     assert (records[0].address, records[0].exists) == (live, True)
+    assert notes == []
+
+
+@pytest.mark.parametrize("intent", ["correct", "remove_part", "remove_file"])
+@pytest.mark.parametrize("target", [f"{DIARY}/2026/08/29.md", "diary/2026/09/17.md", "", None])
+def test_a_change_of_a_diary_page_the_list_has_not_is_thrown_away(intent, target):
+    # «Forget the page of the 29th of August», said today: the ranges are today's, and the page of
+    # today is not the page the model named. Only an add goes to the page of its day (Вит 24.12).
+    today = f"{DIARY}/2026/09/17.md"
+    record = {"kind": "diary", "intent": intent, "ranges": "6-8", "content": "Забыть."}
+    if target is not None:
+        record["target"] = target
+
+    records, notes = normalize(_answer(record), _life([today], DAYS))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_NOT_THERE, True, False, target or "")
+    ]
+
+
+@pytest.mark.parametrize("intent", ["correct", "remove_part", "remove_file"])
+def test_a_change_of_an_event_the_list_has_not_is_thrown_away(intent):
+    # The path names the event, but its date is the code's: the file of another day is another file.
+    path = "events/2026/08/29/priezd.md"
+    record = {"kind": "events", "intent": intent, "target": path, "path": path, "ranges": "6"}
+    record["content"] = "Не так."
+
+    records, notes = normalize(_answer(record), _events(DAYS, ["events/2026/09/17/priezd.md"]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_NOT_THERE, True, False, path)
+    ]
+
+
+def test_an_add_to_an_event_the_list_has_not_goes_to_the_day_of_its_ranges():
+    path = "events/2026/08/29/priezd.md"
+    record = {"kind": "events", "intent": "add", "target": path, "path": path, "ranges": "6"}
+    record["content"] = "Ещё."
+
+    records, notes = normalize(_answer(record), _events(DAYS))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [
+        ("add", "events/2026/09/17/priezd.md", False)
+    ]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, path, path)
+    ]
+
+
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file"])
+def test_a_path_that_is_a_dated_file_of_the_list_is_that_file(intent):
+    # The target is cut, the path names the file whole: the record is for it, as with any kind.
+    # The date is not read out of the path -- the path is a file of the list or it is not.
+    live = "events/2026/09/02/priezd.md"
+    record = {"kind": "events", "intent": intent, "target": "2026/09/02/priezd.md", "path": live}
+    record.update(ranges="6", content="Не так.")
+
+    records, notes = normalize(_answer(record), _events(DAYS, [live]))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [(intent, live, True)]
+    assert [(note.rule, note.dropped, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, False, "2026/09/02/priezd.md", live)
+    ]
+
+
+def test_a_path_that_is_a_diary_page_of_the_list_is_that_page():
+    live = f"{DIARY}/2026/09/02.md"
+    record = {"kind": "diary", "intent": "remove_part", "target": "diary/2026/09/02.md"}
+    record.update(path=live, ranges="6-8", content="Убрать.")
+
+    records, notes = normalize(_answer(record), _life([live], DAYS))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [("remove_part", live, True)]
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN]
+
+
+def test_a_new_event_with_the_path_of_a_file_of_the_list_still_gets_the_day_of_its_ranges():
+    # The date of a new file is the code's alone, whatever file the model's path names.
+    live = "events/2026/09/02/priezd.md"
+
+    records, notes = normalize(_answer(_new("events", live, ranges="6")), _events(DAYS, [live]))
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [
+        ("new", "events/2026/09/17/priezd.md", False)
+    ]
     assert notes == []
 
 

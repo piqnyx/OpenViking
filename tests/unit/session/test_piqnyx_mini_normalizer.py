@@ -331,3 +331,31 @@ def test_a_new_record_without_a_path_is_thrown_away():
 
     assert records == []
     assert _rules(notes) == [mini.NO_PLACE]
+
+
+# --- the mark of doubt ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mark", ["hygiene", "project", "psychology"])
+def test_a_doubt_that_is_not_a_kind_is_dropped_and_the_record_stays(mark):
+    # proba-kd: «hygiene» (F3 life), «project» (K1 mind) -- names of folders.
+    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md", doubt=mark))
+
+    records, notes = normalize(answer, _person())
+
+    assert records[0].doubt == ""
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.DOUBT_DROPPED, False, mark)
+    ]
+
+
+def test_a_doubt_that_names_a_kind_of_its_own_group_has_no_rule_yet():
+    # 12 of 2247 records of proba-kd. Not decided: the record and its mark go on as sent, noted.
+    answer = _answer(_new("values", f"{VALUES}/freedom/svoboda.md", doubt="worries"))
+
+    records, notes = normalize(answer, _person())
+
+    assert records[0].doubt == "worries"
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.DOUBT_OF_OWN_GROUP, False, True)
+    ]

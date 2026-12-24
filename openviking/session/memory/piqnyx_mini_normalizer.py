@@ -43,6 +43,8 @@ NOTHING_TO_WRITE = "nothing_to_write"  # no text where the action needs one
 FOREIGN_KEY = "foreign_key"  # a key the form of a record does not have (no rule yet)
 KIND_BY_PATH = "kind_by_path"  # the kind the model named is not the kind of the path
 NO_PLACE = "no_place"  # the path lies under no kind of the group
+DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
+DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -183,6 +185,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             kind = owner.name
     else:
         address = sent.get("target")
+    doubt = _doubt(sent.get("doubt"), index, shown, notes)
     return Record(
         kind=kind,
         intent=intent,
@@ -190,8 +193,20 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         exists=address in shown.files,
         content=content,
         ranges=sent.get("ranges") or "",
-        doubt=sent.get("doubt") or "",
+        doubt=doubt,
     )
+
+
+def _doubt(sent: Any, index: int, shown: Shown, notes: List[Note]) -> str:
+    """The mark of doubt that stands: the name of a kind of memory, or nothing."""
+    if sent is None or sent == "":
+        return ""
+    if not isinstance(sent, str) or sent not in shown.all_kinds:
+        notes.append(Note(DOUBT_DROPPED, index, was=str(sent)))
+        return ""
+    if sent in shown.kinds:
+        notes.append(Note(DOUBT_OF_OWN_GROUP, index, no_rule=True, was=sent))
+    return sent
 
 
 def _kind_of(path: Any, shown: Shown) -> Optional[Kind]:

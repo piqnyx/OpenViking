@@ -63,7 +63,7 @@ TARGET_NOT_THERE = "target_not_there"  # a change of a dated file that the list 
 TARGET_AS_PATH = "target_as_path"  # no path: a target that lies under a kind is read as the path
 TARGET_UNKNOWN = "target_unknown"  # no path, and the target names no file and lies under no kind
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
-KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, and a target of another kind
+KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, and a live file of another
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
@@ -308,10 +308,6 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         address = target
         if path and path != target:
             notes.append(Note(TARGET_WINS, index, was=path, now=target))
-        if isinstance(kind, str) and kind in shown.kinds and kind != owner.name:
-            # Which of the two the model got wrong is not known, and the file is not to be spoiled.
-            notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, was=kind))
-            return None
     else:
         owner = _kind_of(path, shown)
         was = target if isinstance(target, str) else ""
@@ -354,6 +350,17 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             address = _placed(path, owner, index, shown, notes)
         if address is None:
             return None
+    if (
+        address in shown.files
+        and isinstance(kind, str)
+        and kind in shown.kinds
+        and kind != owner.name
+    ):
+        # A record of one kind of the group and a file, which is there, of another -- named by the
+        # target or by the path. Which of the two the model got wrong is not known, and the file is
+        # not to be spoiled.
+        notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, was=kind))
+        return None
     if intent == NEW and address in shown.files:  # the merge gets the old file too
         notes.append(Note(NEW_ON_LIVE, index, was=address))
     if kind != owner.name:  # the path tells the kind, whatever the model called it

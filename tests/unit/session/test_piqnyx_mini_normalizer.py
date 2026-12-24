@@ -1185,6 +1185,65 @@ def test_a_kind_that_is_no_string_at_all_breaks_nothing(sent):
     ]
 
 
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file"])
+def test_a_record_of_one_kind_aimed_by_its_path_at_a_file_of_another_is_thrown_away(intent):
+    # The same record, the same file -- named in the path, the target cut: the field the model
+    # put the file into changes nothing (Вит 24.12).
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = {"kind": "worries", "intent": intent, "target": "svoboda.md", "path": live}
+    record["content"] = "Тревога о свободе."
+
+    records, notes = normalize(_answer(record), _person(files=[live]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, False, False, "svoboda.md"),
+        (mini.KIND_AGAINST_TARGET, True, False, "worries"),
+    ]
+
+
+def test_a_new_record_of_one_kind_on_a_live_file_of_another_is_thrown_away():
+    live = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("worries", live)), _person(files=[live]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.KIND_AGAINST_TARGET, True, "worries")
+    ]
+
+
+def test_a_record_of_one_kind_aimed_by_its_path_at_a_dated_file_of_another_is_thrown_away():
+    live = f"{DIARY}/2026/09/02.md"
+    record = {"kind": "project_notes", "intent": "correct", "target": "02.md", "path": live}
+    record.update(ranges="6-8", content="Не так.")
+
+    records, notes = normalize(_answer(record), _life([live], DAYS))
+
+    assert records == []
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN, mini.KIND_AGAINST_TARGET]
+
+
+@pytest.mark.parametrize("kind", ["character", "media", None])
+@pytest.mark.parametrize("by", ["target", "path"])
+def test_a_name_that_is_no_kind_of_the_group_is_taken_by_the_file_however_the_file_is_named(
+    kind, by
+):
+    # A folder for a kind, a kind of another group, no kind at all: nothing says the record is of
+    # another kind of this group, and the kind is the kind of the file.
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = {"intent": "add", "content": "Ещё."}
+    record.update(target=live) if by == "target" else record.update(target="svoboda.md", path=live)
+    if kind is not None:
+        record["kind"] = kind
+
+    records, notes = normalize(_answer(record), _person(files=[live]))
+
+    assert [(r.kind, r.address, r.exists) for r in records] == [("values", live, True)]
+    assert notes[-1].rule == mini.KIND_BY_PATH
+    assert not any(note.dropped for note in notes)
+
+
 def test_a_folder_name_for_the_kind_of_an_add_is_taken_by_the_target():
     live = f"{VALUES}/freedom/svoboda.md"
     answer = _answer({"kind": "character", "intent": "add", "target": live, "content": "Ещё."})

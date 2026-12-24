@@ -50,6 +50,11 @@ NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of t
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
 FOLDER_TO_OTHER = "folder_to_other"  # a folder the list does not have; the kind has «other»
 NO_OTHER = "no_other"  # a folder the list does not have, and the kind has no «other»
+TARGET_WINS = "target_wins"  # the target is a file of the list and the path is another one
+TARGET_NOT_SHOWN = "target_not_shown"  # the target is no file of the list: the path decides
+TARGET_UNKNOWN = "target_unknown"  # no file of the list for the target and no path (no rule yet)
+NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
+KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, a file of another (no rule yet)
 PARTS_NOT_IN_FORM = (
     "parts_not_in_form"  # more or fewer parts than the kind's path has (no rule yet)
 )
@@ -188,23 +193,38 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
             notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
             return None
         content = ""
-    kind = sent.get("kind")
-    if intent == NEW:
-        address = sent.get("path")
-        owner = _kind_of(address, shown)
-        if owner is None:
-            was = address if isinstance(address, str) else ""
-            notes.append(Note(NO_PLACE, index, dropped=True, was=was))
-            return None
-        if kind != owner.name:  # the path tells the kind, whatever the model called it
-            was = kind if isinstance(kind, str) else ""
-            notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
-            kind = owner.name
-        address = _placed(address, owner, index, shown, notes)
-        if address is None:
+    kind, target, path = sent.get("kind"), sent.get("target"), sent.get("path")
+    path = path if isinstance(path, str) else ""
+    owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
+    if owner is not None:
+        # A file of the list for the target is where the record goes, whatever its path says.
+        address = target
+        if path and path != target:
+            notes.append(Note(TARGET_WINS, index, was=path, now=target))
+        if isinstance(kind, str) and kind in shown.kinds and kind != owner.name:
+            notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, no_rule=True, was=kind))
             return None
     else:
-        address = sent.get("target")
+        if intent != NEW:
+            # A target that is no file of the list does not count: the record goes by its path.
+            was = target if isinstance(target, str) else ""
+            if not path:
+                notes.append(Note(TARGET_UNKNOWN, index, dropped=True, no_rule=True, was=was))
+                return None
+            notes.append(Note(TARGET_NOT_SHOWN, index, was=was, now=path))
+        owner = _kind_of(path, shown)
+        if owner is None:
+            notes.append(Note(NO_PLACE, index, dropped=True, was=path))
+            return None
+        address = _placed(path, owner, index, shown, notes)
+        if address is None:
+            return None
+        if intent == NEW and address in shown.files:
+            notes.append(Note(NEW_ON_LIVE, index, was=address))
+    if kind != owner.name:  # the path tells the kind, whatever the model called it
+        was = kind if isinstance(kind, str) else ""
+        notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
+        kind = owner.name
     doubt = _doubt(sent.get("doubt"), index, shown, notes)
     return Record(
         kind=kind,

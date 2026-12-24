@@ -456,3 +456,148 @@ def test_a_path_with_a_wrong_number_of_parts_has_no_rule_yet():
     assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
         (mini.PARTS_NOT_IN_FORM, True, True)
     ]
+
+
+# --- the target -----------------------------------------------------------------------------------
+
+
+def test_a_live_target_wins_over_a_path():
+    # TZ-mini 6.1, «куда главнее».
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(
+        {
+            "kind": "values",
+            "intent": "add",
+            "target": live,
+            "path": f"{VALUES}/other/volya.md",
+            "content": "Ещё.",
+        }
+    )
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert (records[0].address, records[0].exists) == (live, True)
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.TARGET_WINS, False)]
+
+
+def test_a_new_record_with_a_live_file_for_its_target_goes_to_that_file():
+    # The same rule whatever the action: the model named a file of the list, the record is for it.
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = _new("values", f"{VALUES}/other/volya.md")
+    record["target"] = live
+
+    records, notes = normalize(_answer(record), _person(files=[live]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == ("new", live, True)
+    assert _rules(notes) == [mini.TARGET_WINS]
+
+
+def test_a_target_the_list_does_not_have_does_not_count_and_the_record_goes_by_its_path():
+    # A cut target («person/ded_anton.md») or one out of the list: the path of the record decides.
+    answer = _answer(
+        {
+            "kind": "values",
+            "intent": "add",
+            "target": "values/svoboda.md",
+            "path": f"{VALUES}/freedom/svoboda.md",
+            "content": "Свобода — отсутствие цензоров.",
+        }
+    )
+
+    records, notes = normalize(answer, _person())
+
+    assert (records[0].intent, records[0].address, records[0].exists) == (
+        "add",
+        f"{VALUES}/freedom/svoboda.md",
+        False,
+    )
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.TARGET_NOT_SHOWN, False)]
+
+
+def test_a_cut_target_with_the_path_of_a_live_file_reaches_that_file():
+    # The target is cut short, the path is whole and its file is there: an add to that file.
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(
+        {"kind": "values", "intent": "add", "target": "svoboda.md", "path": live, "content": "Ещё."}
+    )
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == ("add", live, True)
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN]
+
+
+def test_a_target_the_list_does_not_have_and_no_path_has_no_rule_yet():
+    # proba-kf, K2 assistant: add to «…/bot_lines/self_irony/eva_u_servera.md», a file not shown.
+    answer = _answer(
+        {
+            "kind": "values",
+            "intent": "add",
+            "target": f"{VALUES}/freedom/volya.md",
+            "content": "Воля.",
+        }
+    )
+
+    records, notes = normalize(answer, _person())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.TARGET_UNKNOWN, True, True)
+    ]
+
+
+def test_a_new_record_whose_address_is_a_live_file_is_paired_with_it():
+    # proba-kf, K1 world: new «…/places/city/poti.md», the file is there. The merge gets the old
+    # file too.
+    live = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("values", live)), _person(files=[live]))
+
+    assert (records[0].intent, records[0].address, records[0].exists) == ("new", live, True)
+    assert [(note.rule, note.dropped) for note in notes] == [(mini.NEW_ON_LIVE, False)]
+
+
+def test_a_record_of_one_kind_aimed_at_a_file_of_another_has_no_rule_yet():
+    # proba-kd, K9 assistant: an interaction_feedback record with a directives file for the target.
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer(
+        {"kind": "worries", "intent": "add", "target": live, "content": "Тревога о свободе."}
+    )
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.KIND_AGAINST_TARGET, True, True)
+    ]
+
+
+@pytest.mark.parametrize("sent", [None, 7, ["values"], {"name": "values"}])
+def test_a_kind_that_is_no_string_at_all_breaks_nothing(sent):
+    # Whatever stands for the kind, the place of the record tells it -- a path or a live target.
+    live = f"{VALUES}/freedom/svoboda.md"
+    by_path = _new("values", f"{VALUES}/work/delo.md")
+    by_target = {"kind": "values", "intent": "add", "target": live, "content": "Ещё."}
+    for record in (by_path, by_target):
+        if sent is None:
+            del record["kind"]
+        else:
+            record["kind"] = sent
+
+    records, notes = normalize(_answer(by_path, by_target), _person(files=[live]))
+
+    assert [record.kind for record in records] == ["values", "values"]
+    assert [(note.rule, note.index, note.was) for note in notes] == [
+        (mini.KIND_BY_PATH, 0, ""),
+        (mini.KIND_BY_PATH, 1, ""),
+    ]
+
+
+def test_a_folder_name_for_the_kind_of_an_add_is_taken_by_the_target():
+    live = f"{VALUES}/freedom/svoboda.md"
+    answer = _answer({"kind": "character", "intent": "add", "target": live, "content": "Ещё."})
+
+    records, notes = normalize(answer, _person(files=[live]))
+
+    assert (records[0].kind, records[0].address) == ("values", live)
+    assert _rules(notes) == [mini.KIND_BY_PATH]

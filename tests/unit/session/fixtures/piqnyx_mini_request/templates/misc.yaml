@@ -1,0 +1,16 @@
+memory_type: misc
+description: 'Разное, что не подошло никуда.
+
+  '
+directory: viking://user/{{ user_space }}/memories/notes/misc
+filename_template: '{{ category }}/{{ item }}.md'
+fields:
+- name: category
+  type: string
+  description: 'Категория. Выбери РОВНО ОДНО значение из списка: work, home, other.'
+  merge_op: immutable
+- name: item
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.'
+  merge_op: immutable
+neighbours: none

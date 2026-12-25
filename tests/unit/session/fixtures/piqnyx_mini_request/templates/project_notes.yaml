@@ -1,0 +1,22 @@
+memory_type: project_notes
+description: 'Заметки по проектам человека.
+
+
+  # Общие правила
+
+  Хвост.
+
+  '
+directory: viking://user/{{ user_space }}/memories/life/work/project_notes
+filename_template: '{{ project }}/{{ note }}.md'
+fields:
+- name: project
+  type: string
+  description: 'Проект: папка из списка или новая.'
+  merge_op: immutable
+- name: note
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.
+    О чём заметка.'
+  merge_op: immutable
+extract_notes: 'Проверка: это рабочая заметка, а не решение?'

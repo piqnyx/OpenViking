@@ -10,6 +10,9 @@ write its own answers. A text is compared whole, to the letter.
 
 A kind with a request of its own in its template (profile, identity, soul) gets that text with
 its one file put in, the rule of what to write, the form of the answer and the other kinds.
+Every other group gets the common request: who speaks in the talk, the kinds of the group with
+the shape of their paths, the rule of the mark of doubt, the folders and the files that are there,
+how to answer, and the other kinds.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import pytest
 from openviking import AsyncOpenViking  # noqa: F401
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
-from openviking.session.memory.piqnyx_mini_request import own_request
+from openviking.session.memory.piqnyx_mini_request import Held, own_request, request
 
 SAMPLES = Path(__file__).parent / "fixtures" / "piqnyx_mini_request"
 OWN = sorted(
@@ -36,7 +39,7 @@ OWN = sorted(
 def _kinds() -> Dict[str, MemoryTypeSchema]:
     """The small templates, as Viking's loader gives them."""
     registry = MemoryTypeRegistry(load_schemas=False)
-    assert registry.load_from_directory(str(SAMPLES / "templates")) == 7
+    assert registry.load_from_directory(str(SAMPLES / "templates")) == 12
     return {schema.memory_type: schema for schema in registry.list_all(include_disabled=True)}
 
 
@@ -89,7 +92,8 @@ def _others(asked: str):
 def test_the_other_kinds_are_those_the_template_names():
     # All: every kind of the other groups, by name. A list: those of it that are kinds of other
     # groups, once each, in its order. None: the request ends with the form of the answer.
-    every_other = ["- diary", "- events", "- goals", "- identity", "- soul", "- values"]
+    every_other = ["activities", "diary", "events", "goals", "health", "identity", "misc", "motto"]
+    every_other = [f"- {name}" for name in every_other + ["project_notes", "soul", "values"]]
     assert _others(_asked("profile")) == every_other
     assert _others(_asked("identity")) == ["- values", "- diary", "- soul"]
     assert _others(_asked("soul")) is None
@@ -102,10 +106,15 @@ def test_a_line_of_another_kind_is_the_first_sentence_of_what_its_template_says(
     lines = _asked("profile").split("\nДругие виды памяти:\n")[1].splitlines()
 
     assert lines == [
+        "- activities — Чем человек занят.",
         "- diary — Дневник дня без точки в конце",
         "- events — Событие с датой.",
         "- goals — Цели человека (не мечты): к чему он идёт?",
+        "- health — Здоровье человека.",
         "- identity — Образ ассистента: кто он и как выглядит.",
+        "- misc — Разное, что не подошло никуда.",
+        "- motto — Девиз человека.",
+        "- project_notes — Заметки по проектам человека.",
         "- soul — Характер ассистента.",
         "- values — Что человек ценит и чем дорожит!",
     ]
@@ -148,3 +157,187 @@ def test_each_half_of_that_is_needed():
         own_request(many_files, [*kinds.values()], None)
     with pytest.raises(ValueError, match="the kind 'soul'"):
         own_request(no_text, [*kinds.values()], None)
+
+
+# What the memory of the samples (`memory/full`) holds for every group, in the words a request
+# shows: the notes of the folders, the titles of the files, the text of a kind's one file. Written
+# out, not read from the disk: reading memory is not what is tested here.
+HELD = {
+    "person": Held(
+        note="всё о самом человеке.",
+        folders={
+            "person/body/health/other": "Прочее о здоровье",
+            "person/character/values/home": "",
+            "person/character/values/other": "",
+            "person/character/values/work": "ценности в работе.",
+        },
+        files={
+            "person/body/health/other/spina.md": "Спина",
+            "person/character/values/zametka.md": "Прямо в папке вида",
+            "person/character/values/home/uyut.md": "",
+            "person/character/values/work/chestnost.md": "Честность в делах",
+            "person/character/values/work/svoboda.md": "Свобода выбора",
+        },
+    ),
+    "life": Held(
+        folders={
+            "life/days/diary/2026": "",
+            "life/days/diary/2026/09": "",
+            "life/work/project_notes/viking": "Заметки по Викингу",
+        },
+        files={
+            "life/days/diary/2026/09/20.md": "20 сентября",
+            "life/work/project_notes/viking/razliv.md": "Разлив",
+        },
+    ),
+    # The note of the folder says what the kind's description says: the request does not repeat it.
+    "events": Held(
+        note="Событие (diary, goals) с датой.",
+        folders={"events/2026": "", "events/2026/09": "", "events/2026/09/20": ""},
+        files={"events/2026/09/20/vstrecha.md": "Встреча у моря"},
+    ),
+    # A group of one file in the root has no folder of its own: a note has nowhere to come from.
+    "motto": Held(note="Нет такой папки.", whole={"motto": "Делай хорошо."}),
+    "notes": Held(
+        note="Всякая всячина.",
+        folders={"notes/misc/other": ""},
+        files={"notes/misc/other/klyuchi.md": "Ключи"},
+    ),
+}
+COMMON = sorted(
+    path.stem for path in (SAMPLES / "expected").glob("*.txt") if path.stem.split("__")[0] in HELD
+)
+
+
+def _common(sample: str, held: Optional[Held] = None, every=None) -> str:
+    """The request of the group a measured text is named after, asked for as the name says."""
+    group, memory, mode, sides = sample.split("__")
+    named = sides == "names"
+    return request(
+        group,
+        _kinds().values() if every is None else every,
+        held or (HELD[group] if memory == "full" else Held()),
+        user="Вит" if named else "",
+        assistant="Эва" if named else "",
+        ranges=mode == "ranges",
+    )
+
+
+def _measured(sample: str) -> str:
+    return (SAMPLES / "expected" / f"{sample}.txt").read_text(encoding="utf-8")
+
+
+def test_the_measured_texts_of_the_common_request_are_all_there():
+    assert len(COMMON) == 10
+
+
+@pytest.mark.parametrize("sample", COMMON)
+def test_the_request_of_a_group_reads_as_the_measured_one_to_the_letter(sample):
+    assert _common(sample) == _measured(sample)
+
+
+@pytest.mark.parametrize("sample", OWN)
+def test_a_group_of_one_kind_with_a_request_of_its_own_gets_that_request(sample):
+    kind, memory, mode = sample.split("__")
+    file = _file(memory, kind)
+    held = Held(note="Не для этого запроса.", whole={} if file is None else {kind: file})
+
+    asked = request(kind, _kinds().values(), held, user="Вит", ranges=mode == "ranges")
+
+    assert asked == _measured(sample)
+
+
+@pytest.mark.parametrize("sample", ["person__full__plain__names", "life__full__ranges__names"])
+def test_the_text_of_a_group_does_not_follow_the_order_it_was_given_things_in(sample):
+    # Neither the order the loader gives the kinds in, nor the order the storage lists memory in.
+    group = sample.split("__")[0]
+    held = HELD[group]
+    backwards = Held(
+        note=held.note,
+        folders=dict(reversed(held.folders.items())),
+        files=dict(reversed(held.files.items())),
+    )
+    by_name = sorted(_kinds().values(), key=lambda schema: schema.memory_type)
+
+    assert _common(sample, backwards, reversed(by_name)) == _measured(sample)
+
+
+def test_each_side_without_a_name_is_called_by_its_role():
+    asked = request("notes", _kinds().values(), Held(), user="  ", assistant="Эва")
+
+    assert "в записях называй «человек», того, кто пишет с ролью assistant, — «Эва»." in asked
+    assert "**Что о том, кого ты называешь «человек», говорит не он сам" in asked
+
+
+def test_a_file_is_listed_though_nobody_listed_its_folder():
+    # Whoever lists memory gives every folder; should one be missing, its file is not lost.
+    held = Held(files={"notes/misc/other/klyuchi.md": "Ключи"})
+
+    asked = request("notes", _kinds().values(), held)
+
+    assert "уже есть:\nnotes/misc/other/\nnotes/misc/other/klyuchi.md — Ключи\n\nКак" in asked
+
+
+def test_what_lies_under_another_kind_is_not_listed():
+    # Neither what lies in another group, nor a folder whose name only begins like the kind's.
+    alien = {"notes/miscellany/chuzhoe.md": "Чужое", **HELD["person"].files}
+    held = Held(
+        files={**HELD["notes"].files, **alien},
+        folders={"notes/miscellany": "", **HELD["person"].folders},
+    )
+
+    asked = request("notes", _kinds().values(), held)
+
+    listed = asked.split("уже есть:\n")[1].split("\n\nКак ответить.")[0]
+    assert listed == "notes/misc/other/\nnotes/misc/other/klyuchi.md — Ключи"
+
+
+def test_an_empty_file_of_a_kind_of_one_file_is_shown_as_it_is():
+    asked = request("motto", _kinds().values(), Held(whole={"motto": ""}))
+
+    assert "уже есть:\nmotto.md — файл целиком:\n\n\nКак ответить." in asked
+
+
+def test_a_request_of_its_own_is_only_for_a_kind_alone_in_its_group():
+    kinds = _kinds()
+    kinds["goals"] = kinds["goals"].model_copy(update={"piqnyx_extract_prompt": "Свой: {file}"})
+
+    asked = _common("person__full__plain__names", every=kinds.values())
+
+    assert asked == _measured("person__full__plain__names")
+
+
+def test_the_note_of_the_group_is_left_out_when_its_first_sixty_letters_repeat_a_kind():
+    # A folder of a group with one kind is noted with the words of that kind's description.
+    said = "Разное, что не подошло никуда, и ещё много слов, чтобы описание вышло длиннее."
+    kinds = _kinds()
+    kinds["misc"] = kinds["misc"].model_copy(update={"description": said})
+    repeats = said[:60] + " А дальше подпись говорит совсем другое."
+    differs = said[:59] + "! А дальше подпись говорит совсем другое."
+
+    assert len(said) > 60 and not said[59].isspace()
+    assert "за группу notes. В группе" in request("notes", kinds.values(), Held(note=repeats))
+    assert f"за группу notes — {differs.rstrip('.')}. В группе" in request(
+        "notes", kinds.values(), Held(note=differs)
+    )
+
+
+def test_the_sample_with_a_date_is_of_the_first_dated_kind_by_name():
+    kinds = _kinds()
+    place = kinds["diary"].directory.replace("days/diary", "days/weeks")
+    weeks = kinds["diary"].model_copy(update={"memory_type": "weeks", "directory": place})
+
+    asked = request("life", [weeks, *kinds.values()], Held())
+
+    samples = asked.split('{"records": [\n')[1].split("\n]}")[0].splitlines()
+    assert [line.split('"kind": "')[1].split('"')[0] for line in samples] == [
+        "activities",
+        "activities",
+        "activities",
+        "diary",
+    ]
+
+
+def test_a_group_nobody_has_a_kind_of_is_refused():
+    with pytest.raises(ValueError, match="no_such_group"):
+        request("no_such_group", _kinds().values(), Held())

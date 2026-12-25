@@ -4,8 +4,10 @@
 
 A mini extraction asks the model about one group of kinds of memory. What the request says is made
 of the templates of the kinds and of what memory holds -- nothing of it is written for one talk or
-one person. Every line here was measured on probes with a builder outside Viking; the tests hold
-this code to that builder's text to the letter, so a word is changed here only with a measurement.
+one person. Every line here comes from the builder outside Viking that the probes were measured
+with; the tests hold this code to that builder's text to the letter, so a word is changed here only
+with a measurement. Some turns of the text no template of ours has taken yet (TZ-mini 5.5 names
+them): they are kept as that builder has them.
 
 Pure functions: the kinds are what Viking's loader gives, and what memory holds is handed in by the
 caller. No storage and no model.
@@ -14,10 +16,20 @@ caller. No storage and no model.
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional, Sequence
+from dataclasses import dataclass, field
+from typing import Iterable, List, Mapping, Optional, Sequence
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
-from openviking.session.memory.piqnyx_mini_groups import group_of, place_of
+from openviking.session.memory.piqnyx_mini_groups import group_of, place_of, variables_of
+from openviking.session.memory.piqnyx_mini_normalizer import (
+    DAY,
+    FREE,
+    LISTED,
+    MONTH,
+    NAME,
+    YEAR,
+    Kind,
+)
 
 # What a record holds: one rule for every kind.
 CONTENT_RULE = (
@@ -38,6 +50,59 @@ _COMMON_RULES = "# Общие правила"
 _LANGUAGE_LINE = "Содержимое записи пиши по-русски"
 _KINDS_IN_BRACKETS = re.compile(r"\s*\((?:[a-z_]+(?:,\s*)?)+\)")
 _FIRST_SENTENCE = re.compile(r"(.+?[.!?])(\s|$)")
+# The parts of the path of a kind's file, in the words of the request.
+_PART = {
+    LISTED: "<папка из списка>",
+    FREE: "<папка из списка или новая>",
+    NAME: "<имя файла>",
+    YEAR: "<год>",
+    MONTH: "<месяц>",
+    DAY: "<день>",
+}
+# The rule of the names of files that every template repeats: the request says it once for all.
+_RULE_OF_NAMES = re.compile(r"Имя файла — только латиница[\s\S]*?не придумывай новое\.")
+
+
+@dataclass(frozen=True)
+class Held:
+    """What memory holds for a group, in the words a request shows.
+
+    `note` is what the folder of the group says of itself. `folders` and `files` are paths under
+    the root of memory, each with the note of the folder or the title of the file («» when it has
+    none); every folder is there, an empty one too. `whole` is what is seen of the one file of a
+    kind, by the name of the kind: no entry -- no file.
+    """
+
+    note: str = ""
+    folders: Mapping[str, str] = field(default_factory=dict)
+    files: Mapping[str, str] = field(default_factory=dict)
+    whole: Mapping[str, str] = field(default_factory=dict)
+
+
+def request(
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    held: Held,
+    user: str = "",
+    assistant: str = "",
+    ranges: bool = False,
+) -> str:
+    """The request of a group: what the model is asked about the talk for the kinds of the group.
+
+    `every` are all the kinds of the extraction; `held` is what memory holds for the group; `user`
+    and `assistant` are the names of the two sides of the talk («» -- the side is called by its
+    role); `ranges` asks for the numbers of the messages with every record.
+
+    A group of one kind whose template has a request of its own gets that request. Raises
+    `ValueError` for a group no kind stands in.
+    """
+    every = sorted(every, key=lambda schema: schema.memory_type)
+    own = [schema for schema in every if group_of(place_of(schema)) == group]
+    if not own:
+        raise ValueError(f"no kind of memory stands in the group {group!r}")
+    if len(own) == 1 and own[0].piqnyx_extract_prompt:
+        return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges)
+    return _common_request(group, own, every, held, user, assistant, ranges)
 
 
 def own_request(
@@ -117,3 +182,216 @@ def _first_sentence(text: str) -> str:
     shown = " ".join(_description(text).split())
     found = _FIRST_SENTENCE.match(shown)
     return found.group(1) if found else shown
+
+
+def _common_request(
+    group: str,
+    own: Sequence[MemoryTypeSchema],
+    every: Sequence[MemoryTypeSchema],
+    held: Held,
+    user: str,
+    assistant: str,
+    ranges: bool,
+) -> str:
+    """The request of a group whose kinds have no request of their own."""
+    kinds = [place_of(schema) for schema in own]
+    dated = [kind for kind in kinds if YEAR in kind.parts]
+    others = _others(own, every)
+    marking = [kind for schema, kind in zip(own, kinds, strict=True) if schema.piqnyx_doubt]
+    marked = bool(others and marking)
+    # The note of the group's folder, unless it only repeats the description of a kind.
+    note = held.note if any(kind.base for kind in kinds) else ""
+    if note and any(_one_line(note)[:60] in _one_line(schema.description) for schema in own):
+        note = ""
+    lines = [
+        "Тебе дана переписка человека с его ассистентом — она в следующем сообщении.",
+        "Твоя задача — разобрать её для долговременной памяти.",
+        "",
+        "Память хранится в файлах. Переписка может:",
+        "- принести новое, для чего файла ещё нет;",
+        "- дополнить файл, который уже есть;",
+        "- поправить в файле неверное;",
+        "- попросить удалить из файла часть или весь файл.",
+        "Найди всё это в переписке и скажи, что сделать с каждым.",
+        "",
+        "В переписке две стороны: человек (роль user) и ассистент (роль assistant). Каждое "
+        "сообщение начинается с [номер][роль][роль]:. Не приписывай одному сказанное другим. "
+        + _sides(user, assistant),
+        "",
+        "Файлы памяти лежат в дереве папок, дерево поделено на группы. Ты отвечаешь только за "
+        f"группу {group}" + (f" — {note.rstrip('.')}" if note else "") + ". В группе могут быть "
+        "вложенные папки; файлы лежат только в самых нижних папках.",
+        "",
+        "Что относится к твоей группе:",
+    ]
+    for schema, kind in zip(own, kinds, strict=True):
+        lines += ["", f"### {kind.name}", _description(schema.description)]
+        lines.append(f"Путь файла: {_path(kind)}")
+        name_note = _name_note(schema, kind)
+        if name_note:
+            lines.append(f"Имя файла: {name_note}")
+        if schema.piqnyx_extract_notes:
+            lines.append(f"Особенности: {schema.piqnyx_extract_notes}")
+    if marked:
+        lines += [
+            "",
+            "Подходит ТОЛЬКО под виды твоей группы — записывай; если подходит под несколько из "
+            "них, выбери самый точный. Подходит и под какой-то из других видов памяти (список в "
+            "конце) — тоже записывай, но отдельной записью, не смешивая с остальным, и добавь "
+            '"doubt": "<имя того вида>". Такие записи потом сверят с той группой: если она '
+            "записала то же — дубль уберут, если нет — запись останется.",
+        ]
+        quiet = [kind.name for kind in kinds if kind not in marking]
+        if quiet:
+            lines.append("Для " + ", ".join(quiet) + " пометку doubt не ставь.")
+    else:
+        lines += [
+            "",
+            "Подходит под виды твоей группы — записывай; если подходит под несколько из них, "
+            "выбери самый точный.",
+        ]
+    lines += [
+        "",
+        "Всё, что не подходит под эти описания, пропускай — это разбирают другие группы. Часто "
+        "для твоей группы в переписке ничего нет — это нормально: ответь "
+        '{"records": []} и ничего не придумывай.',
+        "",
+        "Папки и файлы твоей группы, которые уже есть:",
+    ]
+    lines += _listing(kinds, held) or ["(пока ничего нет)"]
+    lines += [
+        "",
+        "Как ответить. Одна запись — одно действие с одним файлом; всё, что переписка принесла "
+        "про один файл, собери в одну запись. add, correct, remove_part и remove_file — только "
+        "если находка про тот же предмет, что и файл (смотри по его названию в списке); иначе — "
+        "new. kind — имя вида из заголовков «### …» твоей группы"
+        + ("; doubt — имя вида из списка других видов в конце" if marked else "")
+        + "; не части пути.",
+        "- add — дополнить файл: target — его путь из списка;",
+        "- correct — поправить неверное (человек поправил, передумал или отменил): target — путь, "
+        "content — что было неверно и как верно;",
+        "- remove_part — удалить часть файла: target — путь, content — что и почему;",
+        "- remove_file — удалить файл целиком: target — путь, content — почему;",
+        '- new — новое, для чего файла нет: target = "new", path — путь по образцу «Путь файла»: '
+        "папки — из списка"
+        + (" или новые, где образец это разрешает" if any(FREE in k.parts for k in kinds) else "")
+        + "; папку из списка копируй буква в букву, без перевода и исправлений — это ОЧЕНЬ ВАЖНО. "
+        "Имя файла — латиницей, в нижнем регистре, через подчёркивание, до трёх слов. "
+        "Нарицательные слова — русским транслитом (kofe_po_utram, а не morning_coffee). Имена "
+        "собственные — родным латинским написанием, если оно есть, даже когда в переписке их "
+        "зовут по-русски или по-свойски (мерс → mercedes, телега → telegram); если латинского "
+        "нет — транслитом (Барсик → barsik). Транслит: а→a, б→b, в→v, г→g, д→d, е→e, ё→e, ж→zh, "
+        "з→z, и→i, й→y, к→k, л→l, м→m, н→n, о→o, п→p, р→r, с→s, т→t, у→u, ф→f, х→kh, ц→ts, ч→ch, "
+        "ш→sh, щ→shch, ы→y, э→e, ю→yu, я→ya, ь и ъ — пропускать.",
+    ]
+    if ranges:
+        lines.append(("Дату в путь подставит код по ranges; " if dated else "") + _RANGES_RULE)
+    elif dated:
+        lines.append(
+            "Дату в путь подставит код по ranges; ranges — номера сообщений, откуда взято, "
+            "например 12-15 или 3,7."
+        )
+    lines += [
+        CONTENT_RULE,
+        "",
+        "Ответ — только JSON, без текста до и после, только с полями из образца; что описание "
+        "вида просит хранить в отдельном поле, пиши в content:",
+    ]
+
+    def new(kind: Kind, more: str = "") -> str:
+        # The code learns the date from the ranges alone: a kind with a date always shows them.
+        numbers = _RANGES_IN_THE_SAMPLE if ranges or kind in dated else ""
+        return (
+            f' {{"kind": "{kind.name}", "intent": "new", "target": "new", '
+            f'"path": "{_path(kind)}"{numbers}, "content": "…"{more}}}'
+        )
+
+    first = kinds[0]
+    samples = [
+        f' {{"kind": "{first.name}", "intent": "add", "target": "<путь файла из списка>"'
+        f'{_RANGES_IN_THE_SAMPLE if ranges else ""}, "content": "…"}}',
+        new(first),
+    ]
+    shown = [first]
+    if marked:  # a sample with the mark only where the request has the rule of the mark
+        samples.append(
+            new(marking[0], ', "doubt": "<имя другого вида, если находка подходит и под него>"')
+        )
+        shown.append(marking[0])
+    if dated and not any(kind in dated for kind in shown):
+        samples.append(new(dated[0]))
+    lines += ['{"records": [', ",\n".join(samples), "]}"]
+    if others:
+        lines += ["", "Другие виды памяти — их разбирают другие группы, сюда их не клади:"]
+        lines += [
+            f"- {other.memory_type} — {_first_sentence(other.description)}" for other in others
+        ]
+    return "\n".join(lines)
+
+
+def _sides(user: str, assistant: str) -> str:
+    """How to call the two sides of the talk: by their names, or by their roles without them."""
+    user = user.strip() or "человек"
+    assistant = assistant.strip() or "ассистент"
+    return (
+        f"Того, кто пишет с ролью user, в записях называй «{user}», того, кто пишет с ролью "
+        f"assistant, — «{assistant}». В переписке их могут звать иначе — это всё равно они. Любое "
+        "другое имя собственное — людей, фирм, продуктов, мест, животных, чего угодно — пиши так, "
+        "как оно названо в переписке, и не заменяй нарицательным словом. **Кто что сделал и "
+        "сказал — пиши только так, как в переписке:** «мы» в словах одной стороны не значит «обе "
+        "стороны переписки»; не ясно, кто делал, — пиши без исполнителя. **Что о том, кого ты "
+        f"называешь «{user}», говорит не он сам и сам он этого не подтверждал, — пиши, что это не "
+        "его слова,** и кто сказал, если это видно из переписки."
+    )
+
+
+def _path(kind: Kind) -> str:
+    """The path of a kind's file as the request shows it: its folder and the words for the parts."""
+    if kind.file:
+        return kind.file
+    return f"{kind.base}/" + "/".join(_PART[part] for part in kind.parts) + ".md"
+
+
+def _name_note(schema: MemoryTypeSchema, kind: Kind) -> str:
+    """What the template says of the name of the file, without the common rule of such names."""
+    if NAME not in kind.parts:
+        return ""
+    name = variables_of(schema.filename_template)[-1]
+    note = ""
+    for described in schema.fields:
+        if described.name == name:
+            note = _RULE_OF_NAMES.sub("", described.description.strip()).strip()
+    return note
+
+
+def _listing(kinds: Sequence[Kind], held: Held) -> List[str]:
+    """The folders and the files of the group that are there: kind after kind, folder after folder.
+
+    A folder stands before its files, with its note; a kind of one file gives the file whole. The
+    order is that of the paths, whatever order memory was listed in.
+    """
+    lines: List[str] = []
+    for kind in kinds:
+        if kind.file:
+            whole = held.whole.get(kind.name)
+            if whole is not None:
+                lines += [f"{kind.file} — файл целиком:", whole]
+            continue
+        under = f"{kind.base}/"
+        files = {path: title for path, title in held.files.items() if path.startswith(under)}
+        folders = {path for path in held.folders if path.startswith(under)}
+        folders |= {path.rsplit("/", 1)[0] for path in files}
+        for folder in sorted(folders | {kind.base}):
+            if folder != kind.base:
+                note = held.folders.get(folder, "")
+                lines.append(f"{folder}/" + (f" — {note}" if note else ""))
+            lines += [
+                f"{path} — {title}"
+                for path, title in sorted(files.items())
+                if path.rsplit("/", 1)[0] == folder
+            ]
+    return lines
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())

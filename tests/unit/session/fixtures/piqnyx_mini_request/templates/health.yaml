@@ -1,0 +1,20 @@
+memory_type: health
+description: 'Здоровье человека. Что болит и чем лечится.
+
+  '
+directory: viking://user/{{ user_space }}/memories/person/body/health
+filename_template: '{{ area }}/{{ issue }}.md'
+fields:
+- name: area
+  type: string
+  description: 'Категория. Выбери РОВНО ОДНО значение из списка: work, home, other.'
+  merge_op: immutable
+- name: issue
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.'
+  merge_op: immutable
+- name: detail
+  type: string
+  description: Подробности.
+  merge_op: patch
+doubt: false

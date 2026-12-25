@@ -19,7 +19,7 @@ extraction at all (enabled, of the user's stage, allowed to the session) is the 
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable
+from typing import Dict, Iterable, List
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_normalizer import (
@@ -61,7 +61,7 @@ def place_of(schema: MemoryTypeSchema) -> Kind:
     if not _PARTS.fullmatch(template):
         raise ValueError(f"the kind {name!r} has a path the rules do not know: {template!r}")
     listed = {field.name for field in schema.fields if ONE_OF_THE_LIST in field.description}
-    variables = _VARIABLE.findall(template)
+    variables = variables_of(template)
     parts = []
     for number, variable in enumerate(variables):
         of_the_date = _OF_THE_DATE.fullmatch(variable)
@@ -72,6 +72,11 @@ def place_of(schema: MemoryTypeSchema) -> Kind:
         else:
             parts.append(LISTED if variable in listed else FREE)
     return Kind(name, base=base, parts=tuple(parts))
+
+
+def variables_of(template: str) -> List[str]:
+    """The variables of the template of a file's name, in their order, each without its braces."""
+    return _VARIABLE.findall(template)
 
 
 def group_of(kind: Kind) -> str:

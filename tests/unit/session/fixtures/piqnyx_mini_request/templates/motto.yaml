@@ -1,0 +1,11 @@
+memory_type: motto
+description: 'Девиз человека. Одна строка.
+
+  '
+directory: viking://user/{{ user_space }}/memories
+filename_template: motto.md
+fields:
+- name: content
+  type: string
+  description: Текст девиза.
+  merge_op: patch

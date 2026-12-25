@@ -1,0 +1,15 @@
+memory_type: activities
+description: 'Чем человек занят.
+
+  '
+directory: viking://user/{{ user_space }}/memories/life/doing/activities
+filename_template: '{{ category }}/{{ activity }}.md'
+fields:
+- name: category
+  type: string
+  description: 'Категория. Выбери РОВНО ОДНО значение из списка: work, home, other.'
+  merge_op: immutable
+- name: activity
+  type: string
+  description: Занятие двумя словами.
+  merge_op: immutable

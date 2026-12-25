@@ -15,3 +15,7 @@ fields:
   type: string
   description: Что было за день.
   merge_op: patch
+- name: ranges
+  type: string
+  description: 'Номера сообщений записи: "0-3", "7" или "0-3,7".'
+  merge_op: immutable

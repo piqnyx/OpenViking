@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, List, Mapping, Optional, Sequence
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_groups import group_of, place_of, variables_of
@@ -44,6 +44,22 @@ _RANGES_RULE = (
 _RANGES_IN_THE_SAMPLE = ', "ranges": "12-15"'
 # What a group that keeps one file a day is told beside the days of the talk.
 _ONE_DAY_RULE = "Запись с датой в пути делай из сообщений одного дня."
+# A new record holds the fields of its kind, and the code makes the file of them with no request to
+# a model (TZ-mini 5.3.2). The second line and the third were added when records came fewer with
+# the fields than without: what the templates say of a field is written for a file that grows.
+_FIELDS_OF_A_NEW_RECORD = "Поля новой записи (fields): "
+_FIELDS_RULES = (
+    "У new вместо content — fields: каждое поле из «Поля новой записи» своего вида, по его "
+    "описанию, по-русски; поле, о котором в переписке ничего нет, — пустая строка.",
+    "Сначала найди находки: одна находка — одна запись; потом заполняй поля. Запись заводи и "
+    "тогда, когда известно мало: заполни поля тем, что есть в переписке, остальные оставь пустыми. "
+    "Из-за пустых полей запись не пропускай, разные предметы в одну запись не собирай.",
+    "Слова «накапливается», «обновляй», «при обновлении» в описаниях полей — про будущие "
+    "дополнения файла; сейчас пиши только то, что принесла эта переписка.",
+)
+# The numbers of the messages are a key of a record, not a field to fill, though the templates of
+# the kinds with a date have such a field.
+_NOT_A_FIELD_TO_FILL = "ranges"
 
 # What of a kind's description the request does not show: the block of rules common to all kinds
 # (the request has lines of its own instead), the line about the language, and the names of kinds
@@ -97,8 +113,9 @@ def request(
     role); `ranges` asks for the numbers of the messages with every record; `days` is the table
     of the days of the talk (`Talk.table`), shown to a group that keeps one file a day.
 
-    A group of one kind whose template has a request of its own gets that request. Raises
-    `ValueError` for a group no kind stands in.
+    A group of one kind whose template has a request of its own gets that request. In the common
+    request a new record is asked for with the fields of its kind in place of a text: the code
+    makes the file of them (TZ-mini 5.3.2). Raises `ValueError` for a group no kind stands in.
     """
     every = sorted(every, key=lambda schema: schema.memory_type)
     own = [schema for schema in every if group_of(place_of(schema)) == group]
@@ -237,6 +254,10 @@ def _common_request(
             lines.append(f"Имя файла: {name_note}")
         if schema.piqnyx_extract_notes:
             lines.append(f"Особенности: {schema.piqnyx_extract_notes}")
+        fields = _fields(schema)
+        if fields:
+            said = "; ".join(f"{name} — {described}" for name, described in fields)
+            lines.append(_FIELDS_OF_A_NEW_RECORD + said)
     if marked:
         lines += [
             "",
@@ -289,6 +310,7 @@ def _common_request(
         "з→z, и→i, й→y, к→k, л→l, м→m, н→n, о→o, п→p, р→r, с→s, т→t, у→u, ф→f, х→kh, ц→ts, ч→ch, "
         "ш→sh, щ→shch, ы→y, э→e, ю→yu, я→ya, ь и ъ — пропускать.",
     ]
+    lines += _FIELDS_RULES
     if ranges:
         lines.append(("Дату в путь подставит код по ranges; " if dated else "") + _RANGES_RULE)
     elif dated:
@@ -303,16 +325,19 @@ def _common_request(
     lines += [
         CONTENT_RULE,
         "",
-        "Ответ — только JSON, без текста до и после, только с полями из образца; что описание "
-        "вида просит хранить в отдельном поле, пиши в content:",
+        "Ответ — только JSON, без текста до и после, только с полями из образца; content и "
+        "значения fields — по этому же правилу:",
     ]
+    fields_of = {kind.name: _fields(schema) for schema, kind in zip(own, kinds, strict=True)}
 
     def new(kind: Kind, more: str = "") -> str:
         # The code learns the date from the ranges alone: a kind with a date always shows them.
         numbers = _RANGES_IN_THE_SAMPLE if ranges or kind in dated else ""
+        fields = ", ".join(f'"{name}": "…"' for name, _ in fields_of[kind.name])
+        holds = f'"fields": {{{fields}}}' if fields else '"content": "…"'
         return (
             f' {{"kind": "{kind.name}", "intent": "new", "target": "new", '
-            f'"path": "{_path(kind)}"{numbers}, "content": "…"{more}}}'
+            f'"path": "{_path(kind)}"{numbers}, {holds}{more}}}'
         )
 
     first = kinds[0]
@@ -371,6 +396,20 @@ def _name_note(schema: MemoryTypeSchema, kind: Kind) -> str:
         if described.name == name:
             note = _RULE_OF_NAMES.sub("", described.description.strip()).strip()
     return note
+
+
+def _fields(schema: MemoryTypeSchema) -> List[Tuple[str, str]]:
+    """The fields a new record of a kind is to fill, each with what its template says, in one line.
+
+    Not the fields the path of the file is made of -- those the model gives in `path` -- and not
+    the numbers of the messages.
+    """
+    of_the_path = set(variables_of(schema.filename_template))
+    return [
+        (described.name, _one_line(described.description))
+        for described in schema.fields
+        if described.name not in of_the_path and described.name != _NOT_A_FIELD_TO_FILL
+    ]
 
 
 def _listing(kinds: Sequence[Kind], held: Held) -> List[str]:

@@ -292,6 +292,102 @@ def test_a_group_nobody_has_a_kind_of_is_refused():
         request("no_such_group", templates().values(), Held())
 
 
+# A new record holds the fields of its kind, not a text: the code makes the file of them with no
+# request to a model (TZ-mini 5.3.2, 5.5; measured on the probes of 25.12).
+THE_FIELDS = "Поля новой записи (fields): "
+
+
+def _said_of(asked: str, kind: str) -> list:
+    """The lines a request says of a kind of its group, from the line after its heading on."""
+    return asked.split(f"\n### {kind}\n")[1].split("\n\n")[0].splitlines()
+
+
+def test_a_kind_shows_the_fields_of_a_new_record_after_all_else_it_says_of_itself():
+    # Each with what its template says of it, in one line; the fields in the template's order.
+    asked = request("person", templates().values(), Held())
+
+    assert _said_of(asked, "values")[-2:] == [
+        "Особенности: Проверка: это о нём самом?",
+        f"{THE_FIELDS}detail — Что именно ценит.",
+    ]
+    assert _said_of(asked, "health")[-2:] == [
+        "Путь файла: person/body/health/<папка из списка>/<имя файла>.md",
+        f"{THE_FIELDS}detail — Подробности.; status — active или resolved.",
+    ]
+    assert not any(line.startswith(THE_FIELDS) for line in _said_of(asked, "goals"))
+
+
+def test_what_the_path_is_made_of_and_the_numbers_of_the_messages_are_not_fields_to_fill():
+    # The parts of the path the model gives in `path`; the numbers are a key of the record.
+    templates_ = templates()
+    assert [f.name for f in templates_["events"].fields] == ["event_name", "summary", "ranges"]
+
+    events = request("events", templates_.values(), Held())
+    life = request("life", templates_.values(), Held())
+
+    assert _said_of(events, "events")[-1] == f"{THE_FIELDS}summary — Что случилось."
+    assert _said_of(life, "diary")[-1] == f"{THE_FIELDS}content — Что было за день."
+
+
+def test_a_kind_with_nothing_but_its_path_shows_no_fields_and_its_new_record_keeps_the_text():
+    asked = request("notes", templates().values(), Held())
+
+    assert THE_FIELDS not in asked
+    assert '"path": "notes/misc/<папка из списка>/<имя файла>.md", "content": "…"}' in asked
+    assert '"fields"' not in asked
+
+
+def test_the_rules_of_the_fields_stand_right_after_the_rule_of_a_new_record():
+    lines = request("events", templates().values(), Held(), ranges=True).splitlines()
+    (at,) = [n for n, line in enumerate(lines) if line.startswith("- new — новое, для чего")]
+
+    assert lines[at + 1] == (
+        "У new вместо content — fields: каждое поле из «Поля новой записи» своего вида, по его "
+        "описанию, по-русски; поле, о котором в переписке ничего нет, — пустая строка."
+    )
+    assert lines[at + 2] == (
+        "Сначала найди находки: одна находка — одна запись; потом заполняй поля. Запись заводи и "
+        "тогда, когда известно мало: заполни поля тем, что есть в переписке, остальные оставь "
+        "пустыми. Из-за пустых полей запись не пропускай, разные предметы в одну запись не собирай."
+    )
+    assert lines[at + 3] == (
+        "Слова «накапливается», «обновляй», «при обновлении» в описаниях полей — про будущие "
+        "дополнения файла; сейчас пиши только то, что принесла эта переписка."
+    )
+    assert lines[at + 4].startswith("Дату в путь подставит код по ranges; ranges — номера")
+
+
+def test_the_answer_is_asked_for_with_the_fields_in_mind():
+    asked = request("person", templates().values(), Held())
+
+    assert (
+        "\nОтвет — только JSON, без текста до и после, только с полями из образца; content и "
+        'значения fields — по этому же правилу:\n{"records": [\n' in asked
+    )
+
+
+def test_a_new_record_is_shown_with_every_field_of_its_kind_and_the_others_as_they_were():
+    # Without goals the first kind of the group is one with two fields.
+    every = [schema for schema in templates().values() if schema.memory_type != "goals"]
+
+    asked = request("person", every, Held(), ranges=True)
+
+    samples = asked.split('{"records": [\n')[1].split("\n]}")[0].splitlines()
+    path = '"path": "person/body/health/<папка из списка>/<имя файла>.md", "ranges": "12-15"'
+    assert samples[0] == (
+        ' {"kind": "health", "intent": "add", "target": "<путь файла из списка>", '
+        '"ranges": "12-15", "content": "…"},'
+    )
+    assert samples[1] == (
+        ' {"kind": "health", "intent": "new", "target": "new", '
+        + path
+        + ', "fields": {"detail": "…", "status": "…"}},'
+    )
+    assert samples[2].endswith(
+        '"fields": {"detail": "…"}, "doubt": "<имя другого вида, если находка подходит и под него>"}'
+    )
+
+
 # The table of the days of a talk, as `talk_of` gives it (TZ-mini 5.5).
 DAYS = (
     "Дни переписки: 2026-11-18, среда — сообщения 0–120; 2026-11-19, четверг — сообщения 121–255."

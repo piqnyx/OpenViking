@@ -17,4 +17,8 @@ fields:
   type: string
   description: Подробности.
   merge_op: patch
+- name: status
+  type: string
+  description: active или resolved.
+  merge_op: replace
 doubt: false

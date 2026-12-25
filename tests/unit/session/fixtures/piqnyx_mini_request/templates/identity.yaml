@@ -1,0 +1,27 @@
+memory_type: identity
+description: 'Образ ассистента: кто он и как выглядит. Не характер.
+
+  '
+directory: viking://user/{{ user_space }}/memories
+filename_template: identity.md
+fields:
+- name: content
+  type: string
+  description: Текст образа.
+  merge_op: patch
+extract_prompt: 'Образ ассистента.
+
+
+  Файл сейчас:
+
+  {file}
+
+  '
+neighbours:
+- values
+- diary
+- no_such_kind
+- identity
+- values
+- soul
+doubt: false

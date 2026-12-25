@@ -1,0 +1,15 @@
+memory_type: goals
+description: 'Цели человека (не мечты): к чему он идёт? Остальное — в другие виды.
+
+  '
+directory: viking://user/{{ user_space }}/memories/person/drive/goals
+filename_template: '{{ horizon }}/{{ goal }}.md'
+fields:
+- name: horizon
+  type: string
+  description: 'Категория. Выбери РОВНО ОДНО значение из списка: work, home, other.'
+  merge_op: immutable
+- name: goal
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.'
+  merge_op: immutable

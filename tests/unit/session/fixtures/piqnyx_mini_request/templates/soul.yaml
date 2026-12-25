@@ -1,0 +1,16 @@
+memory_type: soul
+description: 'Характер ассистента.
+
+  '
+directory: viking://user/{{ user_space }}/memories
+filename_template: soul.md
+fields:
+- name: content
+  type: string
+  description: Текст характера.
+  merge_op: patch
+extract_prompt: 'Характер ассистента: {file} — и ещё раз: {file}
+
+  '
+neighbours: none
+doubt: false

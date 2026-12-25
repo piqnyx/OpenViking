@@ -1,0 +1,17 @@
+memory_type: diary
+description: 'Дневник дня без точки в конце
+
+
+  # Общие правила
+
+  Общий хвост с точкой.
+
+  '
+directory: viking://user/{{ user_space }}/memories/life/days/diary
+filename_template: '{{ extract_context.get_year(ranges) }}/{{ extract_context.get_month(ranges) }}/{{
+  extract_context.get_day(ranges) }}.md'
+fields:
+- name: content
+  type: string
+  description: Что было за день.
+  merge_op: patch

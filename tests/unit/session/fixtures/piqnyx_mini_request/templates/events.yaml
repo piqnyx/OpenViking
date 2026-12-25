@@ -1,0 +1,20 @@
+memory_type: events
+description: 'Событие (diary, goals) с датой. Второе предложение.
+
+  '
+directory: viking://user/{{ user_space }}/memories/events
+filename_template: '{{ extract_context.get_year(ranges) }}/{{ extract_context.get_month(ranges) }}/{{
+  extract_context.get_day(ranges) }}/{{ event_name }}.md'
+fields:
+- name: event_name
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.'
+  merge_op: immutable
+- name: summary
+  type: string
+  description: Что случилось.
+  merge_op: patch
+neighbours:
+- diary
+- goals
+doubt: false

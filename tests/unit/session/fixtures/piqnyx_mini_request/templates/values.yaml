@@ -1,0 +1,32 @@
+memory_type: values
+description: 'Содержимое записи пиши по-русски, имя файла — латиницей.
+
+  Что человек ценит
+
+  и чем дорожит! Не путай с целями (goals, diary).
+
+
+  # Общие правила
+
+  Общий хвост.
+
+  '
+directory: viking://user/{{ user_space }}/memories/person/character/values
+filename_template: '{{ category }}/{{ value }}.md'
+fields:
+- name: category
+  type: string
+  description: 'Категория. Выбери РОВНО ОДНО значение из списка: work, home, other.'
+  merge_op: immutable
+- name: value
+  type: string
+  description: 'Имя файла — только латиница, через подчёркивание. Одно имя навсегда: не придумывай новое.
+    Ценность одним-двумя словами.'
+  merge_op: immutable
+- name: detail
+  type: string
+  description: 'Что именно
+
+    ценит.'
+  merge_op: patch
+extract_notes: 'Проверка: это о нём самом?'

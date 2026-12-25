@@ -9,6 +9,7 @@ openviking/session/memory/piqnyx_answer_shape.py
 openviking/session/memory/piqnyx_batch_ranges.py
 openviking/session/memory/piqnyx_mini_groups.py
 openviking/session/memory/piqnyx_mini_normalizer.py
+openviking/session/memory/piqnyx_mini_request.py
 openviking/session/memory/piqnyx_page_fields.py
 openviking/session/memory/piqnyx_patch_ranges.py
 openviking/session/memory/piqnyx_template_head.py

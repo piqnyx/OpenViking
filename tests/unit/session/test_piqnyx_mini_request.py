@@ -290,3 +290,64 @@ def test_the_sample_with_a_date_is_of_the_first_dated_kind_by_name():
 def test_a_group_nobody_has_a_kind_of_is_refused():
     with pytest.raises(ValueError, match="no_such_group"):
         request("no_such_group", templates().values(), Held())
+
+
+# The table of the days of a talk, as `talk_of` gives it (TZ-mini 5.5).
+DAYS = (
+    "Дни переписки: 2026-11-18, среда — сообщения 0–120; 2026-11-19, четверг — сообщения 121–255."
+)
+ONE_DAY = "Запись с датой в пути делай из сообщений одного дня."
+OF_ONE_DAY = [sample for sample in COMMON if sample.startswith("life__")]
+
+
+def _with_the_days(sample: str, days: str = DAYS) -> str:
+    """The request of the group a measured text is named after, the days of the talk handed in."""
+    group, memory, mode, sides = sample.split("__")
+    named = sides == "names"
+    return request(
+        group,
+        templates().values(),
+        ASKED[group] if memory == "full" else Held(),
+        user="Вит" if named else "",
+        assistant="Эва" if named else "",
+        ranges=mode == "ranges",
+        days=days,
+    )
+
+
+def test_the_samples_of_a_group_that_keeps_a_file_a_day_are_there():
+    assert len(OF_ONE_DAY) == 2
+
+
+@pytest.mark.parametrize("sample", OF_ONE_DAY)
+def test_a_group_that_keeps_a_file_a_day_is_told_the_days_of_the_talk(sample):
+    # Right after the line about the date in the path: the days with the numbers of their
+    # messages, and the rule. The model cut the days by the sense of the talk before -- an evening
+    # digest about «morning coffee» began the next day for it -- and a day lost its page.
+    measured = _measured(sample).split("\n")
+    (at,) = [n for n, line in enumerate(measured) if line.startswith("Дату в путь подставит")]
+    told = measured[: at + 1] + [f"{DAYS} {ONE_DAY}"] + measured[at + 1 :]
+
+    assert _with_the_days(sample) == "\n".join(told)
+
+
+@pytest.mark.parametrize("sample", OF_ONE_DAY)
+def test_a_talk_with_no_days_to_tell_of_leaves_the_request_as_it_was(sample):
+    assert _with_the_days(sample, days="") == _measured(sample)
+
+
+@pytest.mark.parametrize("sample", [sample for sample in COMMON if sample not in OF_ONE_DAY])
+def test_no_other_group_is_told_the_days(sample):
+    # Events too: their file has a date and a name, not a day -- their days were right without it.
+    assert _with_the_days(sample) == _measured(sample)
+
+
+@pytest.mark.parametrize("sample", OWN)
+def test_a_request_of_a_kinds_own_is_not_told_the_days(sample):
+    kind, memory, mode = sample.split("__")
+    file = _file(memory, kind)
+    held = Held(whole={} if file is None else {kind: file})
+
+    asked = request(kind, templates().values(), held, ranges=mode == "ranges", days=DAYS)
+
+    assert asked == _measured(sample)

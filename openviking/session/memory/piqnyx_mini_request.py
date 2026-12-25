@@ -42,6 +42,8 @@ _RANGES_RULE = (
     "ranges — номера сообщений, откуда взято, например 12-15 или 3,7; ставь их у каждой записи."
 )
 _RANGES_IN_THE_SAMPLE = ', "ranges": "12-15"'
+# What a group that keeps one file a day is told beside the days of the talk.
+_ONE_DAY_RULE = "Запись с датой в пути делай из сообщений одного дня."
 
 # What of a kind's description the request does not show: the block of rules common to all kinds
 # (the request has lines of its own instead), the line about the language, and the names of kinds
@@ -86,12 +88,14 @@ def request(
     user: str = "",
     assistant: str = "",
     ranges: bool = False,
+    days: str = "",
 ) -> str:
     """The request of a group: what the model is asked about the talk for the kinds of the group.
 
     `every` are all the kinds of the extraction; `held` is what memory holds for the group; `user`
     and `assistant` are the names of the two sides of the talk («» -- the side is called by its
-    role); `ranges` asks for the numbers of the messages with every record.
+    role); `ranges` asks for the numbers of the messages with every record; `days` is the table
+    of the days of the talk (`Talk.table`), shown to a group that keeps one file a day.
 
     A group of one kind whose template has a request of its own gets that request. Raises
     `ValueError` for a group no kind stands in.
@@ -102,7 +106,7 @@ def request(
         raise ValueError(f"no kind of memory stands in the group {group!r}")
     if len(own) == 1 and own[0].piqnyx_extract_prompt:
         return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges)
-    return _common_request(group, own, every, held, user, assistant, ranges)
+    return _common_request(group, own, every, held, user, assistant, ranges, days)
 
 
 def own_request(
@@ -192,6 +196,7 @@ def _common_request(
     user: str,
     assistant: str,
     ranges: bool,
+    days: str,
 ) -> str:
     """The request of a group whose kinds have no request of their own."""
     kinds = [place_of(schema) for schema in own]
@@ -291,6 +296,10 @@ def _common_request(
             "Дату в путь подставит код по ranges; ranges — номера сообщений, откуда взято, "
             "например 12-15 или 3,7."
         )
+    if days and any(kind.parts == (YEAR, MONTH, DAY) for kind in kinds):
+        # A file of such a kind is a day: the model is told where every day begins and ends, or it
+        # cuts the days by the sense of the talk and a day loses its page.
+        lines.append(f"{days} {_ONE_DAY_RULE}")
     lines += [
         CONTENT_RULE,
         "",

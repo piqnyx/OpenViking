@@ -24,7 +24,7 @@ import yaml
 from openviking import AsyncOpenViking  # noqa: F401
 from openviking.prompts.manager import PromptManager
 from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
-from openviking.session.memory.piqnyx_mini_groups import group_of, groups_of, place_of
+from openviking.session.memory.piqnyx_mini_groups import fields_of, group_of, groups_of, place_of
 from openviking.session.memory.piqnyx_mini_normalizer import (
     DAY,
     FREE,
@@ -212,13 +212,18 @@ def test_the_templates_that_come_with_viking_as_they_are():
     registry = MemoryTypeRegistry(load_schemas=False)
     registry.load_from_directory(str(folder))
     schemas = {s.memory_type: s for s in registry.list_all(include_disabled=True)}
+    dated = (YEAR, MONTH, DAY, NAME)
+    of_identity = ("creature", "name", "vibe", "emoji", "avatar", "introduction")
+    of_soul = ("core_truths", "boundaries", "vibe", "continuity")
     known = {
-        "entities": Kind("entities", base="entities", parts=(FREE, NAME)),
-        "events": Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME)),
-        "identity": Kind("identity", file="identity.md"),
-        "preferences": Kind("preferences", base="preferences", parts=(FREE, NAME)),
-        "profile": Kind("profile", file="profile.md"),
-        "soul": Kind("soul", file="soul.md"),
+        "entities": Kind("entities", base="entities", parts=(FREE, NAME), fields=("content",)),
+        "events": Kind("events", base="events", parts=dated, fields=("goal", "summary")),
+        "identity": Kind("identity", file="identity.md", fields=of_identity),
+        "preferences": Kind(
+            "preferences", base="preferences", parts=(FREE, NAME), fields=("content",)
+        ),
+        "profile": Kind("profile", file="profile.md", fields=("content",)),
+        "soul": Kind("soul", file="soul.md", fields=of_soul),
     }
     unknown = {"cases", "experiences", "skills", "tools", "trajectories"}
 
@@ -227,3 +232,40 @@ def test_the_templates_that_come_with_viking_as_they_are():
     for name in sorted(unknown):
         with pytest.raises(ValueError, match=f"the kind '{name}'"):
             place_of(schemas[name])
+
+
+# A new record of a kind holds the fields of the kind, and the code makes the file of them
+# (TZ-mini 5.3.2): the request shows those fields and the normalizer takes them by this list.
+def test_a_kind_knows_the_fields_a_new_record_of_it_fills(tmp_path):
+    # Not what the path is made of -- the model gives that in `path` -- and not the numbers of the
+    # messages, which are a key of the record. In the order of the template.
+    thing = _template(
+        "thing",
+        f"{ROOT}/person/character/values",
+        "{{ category }}/{{ value }}.md",
+        category=ONE_OF_THE_LIST,
+        value="The name of the file.",
+        title="The title.",
+        ranges="The numbers of the messages.",
+        detail="What\n  is said.",
+    )
+    (schema,) = _loaded(tmp_path, thing)
+
+    assert place_of(schema).fields == ("title", "detail")
+    assert fields_of(schema) == [("title", "The title."), ("detail", "What is said.")]
+
+
+def test_a_kind_with_nothing_but_its_path_has_no_fields_to_fill(tmp_path):
+    (schema,) = _loaded(tmp_path, VALUES)
+
+    assert place_of(schema).fields == ()
+    assert fields_of(schema) == []
+
+
+def test_a_kind_with_a_date_and_a_kind_of_one_file_have_their_fields_too(tmp_path):
+    diary = _template("diary", f"{ROOT}/life/days/diary", DATE + ".md", content="The day.")
+    profile = _template("profile", ROOT, "profile.md", title="The name.", content="The text.")
+    schemas = {schema.memory_type: schema for schema in _loaded(tmp_path, diary, profile)}
+
+    assert place_of(schemas["diary"]).fields == ("content",)
+    assert place_of(schemas["profile"]).fields == ("title", "content")

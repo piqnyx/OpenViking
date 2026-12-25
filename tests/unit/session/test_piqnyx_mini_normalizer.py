@@ -1926,3 +1926,328 @@ def test_a_kind_of_any_other_form_cannot_be_made(form):
     # A form the rules do not know would give a wrong address without a word.
     with pytest.raises(ValueError, match="'some'"):
         Kind("some", **form)
+
+
+# --- a new record with the fields of its kind -----------------------------------------------------
+# TZ-mini 5.3.2: a new record holds the fields of its kind in place of a text, and the code makes
+# the file of them. What comes was counted on eight probes (6060 new records): the fields are
+# always an object; a key of the template is missing only where the field is rightly empty; a
+# number comes for a counter; beside the fields of the template the model now and then puts a key
+# of the record (`doubt`, `ranges`) or a key the template has not.
+
+WITH_FIELDS = "person/character/values"
+
+
+def _fielded(files=(), days=()):
+    return _shown(
+        [
+            Kind("values", base=VALUES, parts=(LISTED, NAME), fields=("title", "detail")),
+            Kind(
+                "worries",
+                base=WORRIES,
+                parts=(LISTED, NAME),
+                fields=("title", "status", "resolution"),
+            ),
+            Kind("goals", base=GOALS, parts=(LISTED, NAME)),
+            Kind("diary", base=DIARY, parts=(YEAR, MONTH, DAY), fields=("content",)),
+        ],
+        folders=[
+            f"{VALUES}/freedom",
+            f"{VALUES}/other",
+            f"{WORRIES}/home",
+            f"{WORRIES}/other",
+            f"{GOALS}/now",
+        ],
+        files=files,
+        days=days,
+    )
+
+
+def _filled(kind, path, fields, **more):
+    return {"kind": kind, "intent": "new", "target": "new", "path": path, "fields": fields, **more}
+
+
+def _told(notes):
+    return [(note.rule, note.dropped, note.no_rule, note.was) for note in notes]
+
+
+FREEDOM = {"title": "Свобода", "detail": "Вит считает свободу самым ценным."}
+
+
+def test_a_new_record_with_the_fields_of_its_kind_goes_on_with_them():
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_filled("values", path, FREEDOM)), _fielded())
+
+    assert notes == []
+    (record,) = records
+    assert (record.kind, record.intent, record.address) == ("values", "new", path)
+    assert record.fields == FREEDOM
+    assert record.content == ""
+
+
+def test_a_record_with_a_text_has_no_fields():
+    records, _notes = normalize(_answer(_new("goals", f"{GOALS}/now/dom.md")), _fielded())
+
+    assert records[0].fields == {}
+    assert records[0].content == "Вит считает свободу самым ценным."
+
+
+@pytest.mark.parametrize("sent", [{"title": "Свет"}, {"title": "Свет", "resolution": None}])
+def test_a_field_of_the_template_the_model_left_out_is_an_empty_one(sent):
+    # proba-2512g: 9 worries without the key `resolution` -- the field that is empty while the
+    # worry is open. Every field of the template stands in the record, in the template's order.
+    answer = _answer(_filled("worries", f"{WORRIES}/home/svet.md", {**sent, "status": "open"}))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert notes == []
+    assert records[0].fields == {"title": "Свет", "status": "open", "resolution": ""}
+    assert list(records[0].fields) == ["title", "status", "resolution"]
+
+
+def test_a_number_stays_a_number():
+    # proba-2512l: `occurrences` of mistakes and fabrications comes as a number -- it is a counter.
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", {**FREEDOM, "detail": 3}))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert notes == []
+    assert records[0].fields == {"title": "Свобода", "detail": 3}
+
+
+@pytest.mark.parametrize("value", [["один", "два"], {"a": "b"}, True])
+def test_a_value_that_is_neither_a_text_nor_a_number_is_not_taken(value):
+    # Nobody met it in a field of the template and nobody decided it: the field is empty, the
+    # note is counted.
+    answer = _answer(
+        _filled("values", f"{VALUES}/freedom/svoboda.md", {**FREEDOM, "detail": value})
+    )
+
+    records, notes = normalize(answer, _fielded())
+
+    assert _told(notes) == [(mini.FIELD_NOT_IN_FORM, False, True, "detail")]
+    assert records[0].fields == {"title": "Свобода", "detail": ""}
+
+
+@pytest.mark.parametrize("empty", ["", "  ", None, [], {}])
+def test_an_empty_key_the_template_has_not_is_left_out(empty):
+    # proba-2512l: «status»: "" at kinds that have no such field, «role»: "" at entities.
+    answer = _answer(
+        _filled("values", f"{VALUES}/freedom/svoboda.md", {**FREEDOM, "status": empty})
+    )
+
+    records, notes = normalize(answer, _fielded())
+
+    assert [(note.rule, note.dropped, note.no_rule) for note in notes] == [
+        (mini.FOREIGN_FIELD, False, False)
+    ]
+    assert notes[0].was.startswith("status")
+    assert records[0].fields == FREEDOM
+
+
+def test_a_key_the_template_has_not_is_left_out_and_what_it_held_is_kept_in_the_note():
+    # proba-2512e, K9 entities: the parts of a card as keys of their own -- the text of them is
+    # outside the fields of the template. The record goes on; what was lost is told and counted.
+    sent = {**FREEDOM, "status": "active", "Связи": ["Игорь", "Стас"]}
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert _told(notes) == [
+        (mini.FOREIGN_FIELD, False, True, "status: active"),
+        (mini.FOREIGN_FIELD, False, True, 'Связи: ["Игорь", "Стас"]'),
+    ]
+    assert records[0].fields == FREEDOM
+
+
+def test_the_mark_of_doubt_put_among_the_fields_is_the_mark_of_the_record():
+    # proba-2512l, K4 voice: «doubt» inside `fields`, none beside them.
+    sent = {**FREEDOM, "doubt": "tech_setup"}
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert _told(notes) == [(mini.FROM_FIELDS, False, False, "doubt")]
+    assert records[0].doubt == "tech_setup"
+    assert records[0].fields == FREEDOM
+
+
+def test_a_mark_taken_from_the_fields_stands_the_rules_of_a_mark():
+    sent = {**FREEDOM, "doubt": "sensory"}
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert [note.rule for note in notes] == [mini.FROM_FIELDS, mini.DOUBT_DROPPED]
+    assert records[0].doubt == ""
+
+
+def test_the_numbers_of_the_messages_put_among_the_fields_date_the_record():
+    # proba-2512d: 7 pages of the diary with the ranges inside `fields` only -- the code knows the
+    # day of a page by them alone.
+    days = ["2026-09-02"] * 3 + ["2026-09-03"] * 3
+    sent = {"content": "Вит чинил насос.", "ranges": "3-5"}
+    answer = _answer(_filled("diary", f"{DIARY}/2026/09/02.md", sent))
+
+    records, notes = normalize(answer, _fielded(days=days))
+
+    assert _told(notes) == [(mini.FROM_FIELDS, False, False, "ranges")]
+    (record,) = records
+    assert record.address == f"{DIARY}/2026/09/03.md"
+    assert record.ranges == "3-5"
+    assert record.fields == {"content": "Вит чинил насос."}
+
+
+def test_a_key_of_the_record_given_twice_stands_where_the_form_has_it():
+    # Beside the fields and among them: the one beside them is the record's.
+    sent = {**FREEDOM, "doubt": "media", "ranges": "7"}
+    record = _filled("values", f"{VALUES}/freedom/svoboda.md", sent, doubt="tech_setup", ranges="3")
+
+    records, notes = normalize(_answer(record), _fielded())
+
+    assert _told(notes) == [
+        (mini.FOREIGN_FIELD, False, True, "doubt: media"),
+        (mini.FOREIGN_FIELD, False, True, "ranges: 7"),
+    ]
+    assert (records[0].doubt, records[0].ranges) == ("tech_setup", "3")
+
+
+@pytest.mark.parametrize(
+    "sent", [{}, {"title": "", "detail": "  "}, {"title": None}, {"status": "active"}]
+)
+def test_a_new_record_with_every_field_empty_and_no_text_is_thrown_away(sent):
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert records == []
+    assert _told(notes)[-1] == (mini.NOTHING_TO_WRITE, True, False, "")
+
+
+def test_a_new_record_with_a_text_where_the_kind_has_fields_goes_on_by_the_text():
+    # The model fell back to the form without the fields: the file is then made by the merge.
+    # Nobody met it on the probes -- counted.
+    path = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_new("values", path)), _fielded())
+
+    assert _told(notes) == [(mini.NEW_WITHOUT_FIELDS, False, True, "")]
+    assert (records[0].content, records[0].fields) == ("Вит считает свободу самым ценным.", {})
+
+
+def test_the_fields_stand_and_a_text_beside_them_is_not_taken():
+    record = _filled("values", f"{VALUES}/freedom/svoboda.md", FREEDOM, content="И ещё текст.")
+
+    records, notes = normalize(_answer(record), _fielded())
+
+    assert _told(notes) == [(mini.CONTENT_NOT_TAKEN, False, True, "И ещё текст.")]
+    assert (records[0].content, records[0].fields) == ("", FREEDOM)
+
+
+def test_empty_fields_beside_a_text_leave_the_record_to_the_text():
+    record = _filled("values", f"{VALUES}/freedom/svoboda.md", {"title": ""}, content="Текст.")
+
+    records, notes = normalize(_answer(record), _fielded())
+
+    assert _told(notes) == [(mini.NEW_WITHOUT_FIELDS, False, True, "")]
+    assert (records[0].content, records[0].fields) == ("Текст.", {})
+
+
+@pytest.mark.parametrize("sent", ["Свобода", ["Свобода"], 7])
+def test_fields_that_are_not_an_object_are_not_taken(sent):
+    path = f"{VALUES}/freedom/svoboda.md"
+    with_text = _filled("values", path, sent, content="Текст.")
+    without = _filled("values", path, sent)
+
+    records, notes = normalize(_answer(with_text), _fielded())
+    nothing, why = normalize(_answer(without), _fielded())
+
+    assert [(note.rule, note.no_rule) for note in notes] == [
+        (mini.FIELDS_NOT_TAKEN, True),
+        (mini.NEW_WITHOUT_FIELDS, True),
+    ]
+    assert (records[0].content, records[0].fields) == ("Текст.", {})
+    assert nothing == [] and _rules(why) == [mini.NOTHING_TO_WRITE]
+
+
+def test_a_kind_without_fields_takes_none():
+    path = f"{GOALS}/now/dom.md"
+    with_text = _filled("goals", path, {"title": "Дом"}, content="Вит строит дом.")
+    without = _filled("goals", path, {"title": "Дом"})
+
+    records, notes = normalize(_answer(with_text), _fielded())
+    nothing, why = normalize(_answer(without), _fielded())
+
+    assert [(note.rule, note.no_rule) for note in notes] == [(mini.FIELDS_NOT_TAKEN, True)]
+    assert (records[0].content, records[0].fields) == ("Вит строит дом.", {})
+    assert nothing == []
+    assert _rules(why) == [mini.FIELDS_NOT_TAKEN, mini.NOTHING_TO_WRITE]
+
+
+def test_only_a_new_record_takes_fields():
+    live = f"{VALUES}/freedom/svoboda.md"
+    add = {"kind": "values", "intent": "add", "target": live, "fields": FREEDOM}
+
+    records, notes = normalize(_answer({**add, "content": "Ещё о свободе."}), _fielded([live]))
+    nothing, why = normalize(_answer(add), _fielded([live]))
+
+    assert [(note.rule, note.no_rule) for note in notes] == [(mini.FIELDS_NOT_TAKEN, True)]
+    assert (records[0].intent, records[0].content, records[0].fields) == (
+        "add",
+        "Ещё о свободе.",
+        {},
+    )
+    assert nothing == [] and _rules(why) == [mini.NOTHING_TO_WRITE]
+
+
+def test_the_fields_are_those_of_the_kind_the_path_tells():
+    # proba-2512l, F8 mind: a folder's name for the kind. The path tells the kind, and the fields
+    # are that kind's.
+    sent = {"title": "Свет", "status": "open", "detail": "Не поле этого вида."}
+    answer = _answer(_filled("psychology", f"{WORRIES}/home/svet.md", sent))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert [note.rule for note in notes] == [mini.KIND_BY_PATH, mini.FOREIGN_FIELD]
+    assert records[0].kind == "worries"
+    assert records[0].fields == {"title": "Свет", "status": "open", "resolution": ""}
+
+
+def test_a_record_with_shifted_keys_keeps_its_fields():
+    # proba-2512l, F7 mind: «"kind": "attention", "interests": "new"» and the fields beside.
+    record = _filled("values", f"{VALUES}/freedom/svoboda.md", FREEDOM)
+    del record["intent"]
+    record["worries"] = "new"
+
+    records, notes = normalize(_answer(record), _fielded())
+
+    assert [note.rule for note in notes] == [mini.KEYS_SHIFTED]
+    assert (records[0].intent, records[0].fields) == ("new", FREEDOM)
+
+
+def test_a_new_record_with_fields_on_a_file_that_is_there_is_told_as_any_new_one():
+    live = f"{VALUES}/freedom/svoboda.md"
+
+    records, notes = normalize(_answer(_filled("values", live, FREEDOM)), _fielded([live]))
+
+    assert [note.rule for note in notes] == [mini.NEW_ON_LIVE]
+    assert (records[0].exists, records[0].fields) == (True, FREEDOM)
+
+
+def test_a_record_with_nothing_to_write_is_thrown_away_before_its_path_is_read():
+    # As before the fields: neither a text nor fields -- nothing else of the record is judged.
+    record = _new("values", "media/films/dune.md", content="  ")
+
+    assert _told(normalize(_answer(record), _fielded())[1]) == [
+        (mini.NOTHING_TO_WRITE, True, False, "")
+    ]
+
+
+def test_what_a_key_the_template_has_not_held_is_kept_no_longer_than_a_note_is():
+    sent = {**FREEDOM, "Описание": "о" * 600}
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
+
+    _records, notes = normalize(answer, _fielded())
+
+    assert notes[0].was == ("Описание: " + "о" * 600)[:500]

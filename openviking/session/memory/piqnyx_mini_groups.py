@@ -19,7 +19,7 @@ extraction at all (enabled, of the user's stage, allowed to the session) is the 
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_normalizer import (
@@ -42,6 +42,9 @@ _VARIABLE = re.compile(r"\{\{\s*([^{}]*?)\s*\}\}")
 _PARTS = re.compile(r"\{\{[^{}]*\}\}(?:/\{\{[^{}]*\}\})*\.md")
 _OF_THE_DATE = re.compile(r"extract_context\.get_(year|month|day)\(ranges\)")
 _DATE = {"year": YEAR, "month": MONTH, "day": DAY}
+# The numbers of the messages are a key of a record, not a field to fill, though the templates of
+# the kinds with a date have such a field.
+_NOT_A_FIELD_TO_FILL = "ranges"
 
 
 def place_of(schema: MemoryTypeSchema) -> Kind:
@@ -56,8 +59,9 @@ def place_of(schema: MemoryTypeSchema) -> Kind:
         raise ValueError(f"the kind {name!r} lies outside a user's memory: {schema.directory!r}")
     base = schema.directory[root.end() :].strip("/")
     template = schema.filename_template
+    fields = tuple(field for field, _ in fields_of(schema))
     if not base and not _VARIABLE.search(template):
-        return Kind(name, file=template)
+        return Kind(name, file=template, fields=fields)
     if not _PARTS.fullmatch(template):
         raise ValueError(f"the kind {name!r} has a path the rules do not know: {template!r}")
     listed = {field.name for field in schema.fields if ONE_OF_THE_LIST in field.description}
@@ -71,7 +75,21 @@ def place_of(schema: MemoryTypeSchema) -> Kind:
             parts.append(NAME)
         else:
             parts.append(LISTED if variable in listed else FREE)
-    return Kind(name, base=base, parts=tuple(parts))
+    return Kind(name, base=base, parts=tuple(parts), fields=fields)
+
+
+def fields_of(schema: MemoryTypeSchema) -> List[Tuple[str, str]]:
+    """The fields a new record of a kind is to fill, each with what its template says, in one line.
+
+    Not the fields the path of the file is made of -- those the model gives in `path` -- and not
+    the numbers of the messages. In the order of the template.
+    """
+    of_the_path = set(variables_of(schema.filename_template))
+    return [
+        (field.name, " ".join(field.description.split()))
+        for field in schema.fields
+        if field.name not in of_the_path and field.name != _NOT_A_FIELD_TO_FILL
+    ]
 
 
 def variables_of(template: str) -> List[str]:

@@ -3,8 +3,9 @@
 """The answer of a mini extraction, checked and mended by code.
 
 A mini extraction is one request for one group of kinds of memory; it answers with
-`{"records": [{kind, intent, target, path, ranges, content, doubt}]}`: what the talk brought for
-which file of the group. The model errs in the form of it, and the same few ways every time.
+`{"records": [{kind, intent, target, path, ranges, content or fields, doubt}]}`: what the talk
+brought for which file of the group -- a text for a file that is there, the fields of its kind for
+a new one. The model errs in the form of it, and the same few ways every time.
 `normalize` reads the answer and passes every record through the rules: what a rule mends goes on
 to the merge, what no rule can mend is thrown away, and every such step leaves a note for the
 caller's log. Nothing is guessed: a record is never moved by a likeness of names.
@@ -19,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 import json_repair
@@ -68,11 +69,17 @@ DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day t
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # more parts than the kind's path has (no rule yet)
+FROM_FIELDS = "from_fields"  # a key of the record (`doubt`, `ranges`) stood among its fields
+FOREIGN_FIELD = "foreign_field"  # a key the kind's template has not (no rule if it held text)
+FIELD_NOT_IN_FORM = "field_not_in_form"  # a field that is neither a text nor a number (no rule yet)
+FIELDS_NOT_TAKEN = "fields_not_taken"  # fields where none are due, or not an object (no rule yet)
+NEW_WITHOUT_FIELDS = "new_without_fields"  # a new record by its text, its kind has fields (no rule)
+CONTENT_NOT_TAKEN = "content_not_taken"  # a text beside the fields of a new record (no rule yet)
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _NOTED = 500  # how much of what stands around the answer a note keeps
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
-_KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "doubt"})
+_KEYS = frozenset({"kind", "intent", "target", "path", "ranges", "content", "fields", "doubt"})
 _DATE = (YEAR, MONTH, DAY)
 _FORMS = ((LISTED, NAME), (FREE, NAME), _DATE, (*_DATE, NAME))  # what follows the folder of a kind
 _RANGE = re.compile(r"\s*(\d{1,9})\s*(?:-\s*(\d{1,9})\s*)?")  # «12-15» or «7», blanks allowed
@@ -95,12 +102,15 @@ class Kind:
     («person/character/values» + (LISTED, NAME)). A kind of one file (profile, identity, soul) has
     neither: `file` is its one file in the root. The templates have four forms of `parts`: a folder
     of the list and a name, a folder of the list or a new one and a name, a date, a date and a name.
+    `fields` are the fields a new record of the kind fills, in the order of its template; a kind
+    that has none is written by a text.
     """
 
     name: str
     base: str = ""
     parts: Tuple[str, ...] = ()
     file: str = ""
+    fields: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """A form the rules do not know would give a wrong address without a word."""
@@ -135,7 +145,8 @@ class Record:
 
     `exists` tells whether the file is there already -- the merge then reads it. `ranges` goes on
     as the model sent it when it is a string, read or not («» otherwise); `doubt` -- when it stood
-    the rules.
+    the rules. A new record of a kind with fields holds them in `fields`, every field of the
+    template, and no `content`: the code makes the file of them. Any other record holds a text.
     """
 
     kind: str
@@ -145,6 +156,7 @@ class Record:
     content: str
     ranges: str = ""
     doubt: str = ""
+    fields: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -287,9 +299,26 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         notes.append(Note(NO_ACTION, index, dropped=True, no_rule=len(shifted) > 1, was=was))
         return None
     content = sent.get("content")
-    if not isinstance(content, str) or not content.strip():
+    text = content if isinstance(content, str) and content.strip() else ""
+    # Only a new record may hold fields, and only as an object; whether its kind has any is known
+    # when the path has told the kind.
+    among = sent.get("fields") if intent == NEW and isinstance(sent.get("fields"), dict) else None
+    if not text and among is None:
         notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
         return None
+    # A key of the record the model put among the fields is the record's, when the record has none
+    # of its own: the numbers of the messages date the file, so they are needed before the address.
+    ranges, doubt = sent.get("ranges"), sent.get("doubt")
+    moved = set()
+    if among is not None:
+        if _blank(ranges) and not _blank(among.get("ranges")):
+            ranges = among["ranges"]
+            moved.add("ranges")
+        if _blank(doubt) and not _blank(among.get("doubt")):
+            doubt = among["doubt"]
+            moved.add("doubt")
+        for key in sorted(moved):
+            notes.append(Note(FROM_FIELDS, index, was=key))
     kind, target, path = sent.get("kind"), sent.get("target"), sent.get("path")
     path = path if isinstance(path, str) else ""
     owner = _kind_of(target, shown) if isinstance(target, str) and target in shown.files else None
@@ -345,7 +374,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         if listed:
             address = path
         elif dated:
-            address = _dated(path, owner, sent.get("ranges"), index, shown, notes)
+            address = _dated(path, owner, ranges, index, shown, notes)
         else:
             address = _placed(path, owner, index, shown, notes)
         if address is None:
@@ -367,17 +396,70 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         was = kind if isinstance(kind, str) else ""
         notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
         kind = owner.name
-    doubt = _doubt(sent.get("doubt"), index, shown, notes)
-    ranges = sent.get("ranges")
+    fields: Dict[str, Any] = {}
+    if "fields" in sent:
+        if among is not None and owner.fields:
+            fields = _filled(among, owner, moved, index, notes)
+        else:  # not a new record, not an object, or a kind that is written by a text
+            notes.append(Note(FIELDS_NOT_TAKEN, index, no_rule=True))
+    if fields:
+        if text:
+            notes.append(Note(CONTENT_NOT_TAKEN, index, no_rule=True, was=text[:_NOTED]))
+        text = ""
+    elif not text:
+        notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
+        return None
+    elif intent == NEW and owner.fields:
+        # The form without the fields: the file is then made by the merge, as before the fields.
+        notes.append(Note(NEW_WITHOUT_FIELDS, index, no_rule=True))
     return Record(
         kind=kind,
         intent=intent,
         address=address,
         exists=address in shown.files,
-        content=content,
+        content=text,
         ranges=ranges if isinstance(ranges, str) else "",
-        doubt=doubt,
+        doubt=_doubt(doubt, index, shown, notes),
+        fields=fields,
     )
+
+
+def _blank(value: Any) -> bool:
+    """Whether a value says nothing: none, or a text of blanks."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _filled(
+    sent: Mapping[Any, Any], kind: Kind, moved: Any, index: int, notes: List[Note]
+) -> Dict[str, Any]:
+    """The fields of the kind's template as a new record filled them; nothing when all are empty.
+
+    Every field of the template stands in what is returned, in the template's order: a field the
+    model left out is an empty one (it does so where the field is rightly empty). A text and a
+    number go on as they are; of any other value nothing is decided. A key the template has not
+    is left out and the record goes on: what it held is kept in the note, so that the text lost
+    this way is counted. The keys in `moved` were taken as keys of the record already.
+    """
+    taken: Dict[str, Any] = {}
+    for name in kind.fields:
+        value = sent.get(name)
+        if value is None:
+            value = ""
+        elif isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            notes.append(Note(FIELD_NOT_IN_FORM, index, no_rule=True, was=name))
+            value = ""
+        taken[name] = value
+    for key, value in sent.items():
+        if key in kind.fields or key in moved:
+            continue
+        if _blank(value) or value in ([], {}):
+            notes.append(Note(FOREIGN_FIELD, index, was=str(key)))
+            continue
+        held = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        notes.append(Note(FOREIGN_FIELD, index, no_rule=True, was=f"{key}: {held}"[:_NOTED]))
+    if all(isinstance(value, str) and not value.strip() for value in taken.values()):
+        return {}
+    return taken
 
 
 def transliterate(text: str) -> str:

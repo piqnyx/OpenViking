@@ -105,13 +105,16 @@ def request(
     assistant: str = "",
     ranges: bool = False,
     days: str = "",
+    unnamed: bool = False,
 ) -> str:
     """The request of a group: what the model is asked about the talk for the kinds of the group.
 
     `every` are all the kinds of the extraction; `held` is what memory holds for the group; `user`
     and `assistant` are the names of the two sides of the talk («» -- the side is called by its
     role); `ranges` asks for the numbers of the messages with every record; `days` is the table
-    of the days of the talk (`Talk.table`), shown to a group that keeps one file a day.
+    of the days of the talk (`Talk.table`), shown to a group that keeps one file a day; `unnamed`
+    says that the one file of the group holds no name yet -- a request of the kind's own then asks
+    for the name, if its template has the words for that.
 
     A group of one kind whose template has a request of its own gets that request. In the common
     request a new record is asked for with the fields of its kind in place of a text: the code
@@ -122,7 +125,7 @@ def request(
     if not own:
         raise ValueError(f"no kind of memory stands in the group {group!r}")
     if len(own) == 1 and own[0].piqnyx_extract_prompt:
-        return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges)
+        return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges, unnamed)
     return _common_request(group, own, every, held, user, assistant, ranges, days)
 
 
@@ -131,13 +134,16 @@ def own_request(
     every: Iterable[MemoryTypeSchema],
     whole: Optional[str],
     ranges: bool = False,
+    unnamed: bool = False,
 ) -> str:
     """The request of a kind of one file whose template has a text of its own (`extract_prompt`).
 
     The template's text stands in place of the common request, with the kind's file put in where
     the text says `{file}`: `whole` is what is seen of that file, None when there is no file yet.
     `every` are all the kinds of the extraction, this one among them. `ranges` asks for the numbers
-    of the messages with every record.
+    of the messages with every record. `unnamed` says that the file holds no name yet (no file --
+    no name either): the template's hint about the name (`name_hint`) then stands right after the
+    file, an empty line between; a template without the hint is asked as ever.
 
     Raises `ValueError` for a kind that has no such text or is not of one file: nothing else was
     measured with a request of its own.
@@ -148,6 +154,8 @@ def own_request(
             f"the kind {kind.name!r} is not a kind of one file with a request of its own"
         )
     file = NO_FILE_YET if whole is None else whole
+    if unnamed and schema.piqnyx_name_hint:
+        file += "\n\n" + schema.piqnyx_name_hint
     lines = [schema.piqnyx_extract_prompt.replace("{file}", file), ""]
     if ranges:
         lines.append(_RANGES_RULE)

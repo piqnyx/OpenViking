@@ -292,6 +292,96 @@ def test_a_group_nobody_has_a_kind_of_is_refused():
         request("no_such_group", templates().values(), Held())
 
 
+# While the file of a kind holds no name, its request asks for the name (TZ-mini 3.3): the words are
+# the template's own (`name_hint`), and whether the name is there the caller knows.
+UNNAMED = sorted(path.stem for path in (SAMPLES / "expected" / "unnamed").glob("*.txt"))
+
+
+def _unnamed(sample: str) -> str:
+    return (SAMPLES / "expected" / "unnamed" / f"{sample}.txt").read_text(encoding="utf-8")
+
+
+def test_the_measured_texts_of_a_request_for_a_file_without_a_name_are_all_there():
+    assert len(UNNAMED) == 11
+
+
+@pytest.mark.parametrize("sample", UNNAMED)
+def test_a_request_for_a_file_without_a_name_reads_as_the_measured_one_to_the_letter(sample):
+    kind, memory, mode = sample.split("__")
+
+    asked = _asked(kind, memory, ranges=mode == "ranges", unnamed=True)
+
+    assert asked == _unnamed(sample)
+
+
+@pytest.mark.parametrize("sample", UNNAMED)
+def test_a_group_with_a_request_of_its_own_passes_on_that_the_name_is_not_there(sample):
+    kind, memory, mode = sample.split("__")
+    file = _file(memory, kind)
+    held = Held(whole={} if file is None else {kind: file})
+
+    asked = request(kind, templates().values(), held, ranges=mode == "ranges", unnamed=True)
+
+    assert asked == _unnamed(sample)
+
+
+def test_the_hint_stands_right_after_the_file_with_an_empty_line_between():
+    hint = templates()["identity"].piqnyx_name_hint
+
+    assert hint == (
+        "Имени ассистента в карточке ещё нет: если он назвался сам или человек его назвал, "
+        "запиши имя."
+    )
+    assert f"Файл сейчас:\n# Эва\n\nРыжая, с веснушками.\n\n{hint}\n" in _asked(
+        "identity", unnamed=True
+    )
+    assert f"Файл сейчас:\n(файла пока нет)\n\n{hint}\n" in _asked("identity", "none", unnamed=True)
+
+
+def test_a_kind_whose_template_has_no_hint_is_asked_as_ever():
+    assert templates()["soul"].piqnyx_name_hint == ""
+    assert _asked("soul", unnamed=True) == _asked("soul")
+
+
+def test_the_hint_goes_wherever_the_file_goes():
+    # The file is put in wherever the template says `{file}`, and the hint is said of the file.
+    kinds = templates()
+    soul = kinds["soul"].model_copy(update={"piqnyx_name_hint": "Имени нет."})
+
+    asked = own_request(soul, kinds.values(), "Спокойная.", unnamed=True)
+
+    assert asked.splitlines()[:3] == [
+        "Характер ассистента: Спокойная.",
+        "",
+        "Имени нет. — и ещё раз: Спокойная.",
+    ]
+
+
+@pytest.mark.parametrize("sample", OWN)
+def test_a_request_is_not_given_the_hint_unless_told_that_the_name_is_not_there(sample):
+    kind, memory, mode = sample.split("__")
+
+    assert _asked(kind, memory, ranges=mode == "ranges", unnamed=False) == _measured(sample)
+
+
+@pytest.mark.parametrize("sample", COMMON)
+def test_the_common_request_has_no_hint_to_give(sample):
+    group, memory, mode, sides = sample.split("__")
+    named = sides == "names"
+
+    asked = request(
+        group,
+        templates().values(),
+        ASKED[group] if memory == "full" else Held(),
+        user="Вит" if named else "",
+        assistant="Эва" if named else "",
+        ranges=mode == "ranges",
+        unnamed=True,
+    )
+
+    assert asked == _measured(sample)
+
+
 # A new record holds the fields of its kind, not a text: the code makes the file of them with no
 # request to a model (TZ-mini 5.3.2, 5.5; measured on the probes of 25.12).
 THE_FIELDS = "Поля новой записи (fields): "

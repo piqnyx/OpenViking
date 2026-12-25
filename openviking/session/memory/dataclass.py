@@ -213,8 +213,8 @@ class MemoryTypeSchema(BaseModel):
         None, description="Overview template for auto-generating .overview.md files"
     )
     # piqnyx (TZ-mini 5.5): what the request of a mini extraction takes of the template beside
-    # the upstream keys. The keys of the YAML are `extract_notes`, `neighbours`, `doubt` and
-    # `extract_prompt`; the defaults are what the request was measured with.
+    # the upstream keys. The keys of the YAML are `extract_notes`, `neighbours`, `doubt`,
+    # `extract_prompt` and `name_hint`; the defaults are what the request was measured with.
     piqnyx_extract_notes: str = Field(
         "", description="What is special about the kind: a line of the request of its group"
     )
@@ -226,6 +226,9 @@ class MemoryTypeSchema(BaseModel):
     )
     piqnyx_extract_prompt: str = Field(
         "", description="A request of the kind's own in place of the common one; {file} is its file"
+    )
+    piqnyx_name_hint: str = Field(
+        "", description="What that request adds after the file while the file holds no name yet"
     )
 
     def filename_has_variables(self):

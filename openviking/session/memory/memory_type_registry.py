@@ -223,6 +223,7 @@ class MemoryTypeRegistry:
             piqnyx_neighbours=data.get("neighbours", "all"),
             piqnyx_doubt=data.get("doubt", True) is not False,
             piqnyx_extract_prompt=(data.get("extract_prompt") or "").strip(),
+            piqnyx_name_hint=(data.get("name_hint") or "").strip(),
         )
 
     async def initialize_memory_files(

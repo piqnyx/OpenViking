@@ -1,10 +1,11 @@
 # piqnyx: what a mini extraction takes of a memory template is read by Viking's own loader
 # (TZ-mini 5.5, 14.3).
 # SPDX-License-Identifier: AGPL-3.0
-"""A template of a kind of memory carries four keys of ours beside the upstream ones:
+"""A template of a kind of memory carries five keys of ours beside the upstream ones:
 `extract_notes` (what is special about the kind, a line of the request), `neighbours` (which
 kinds of other groups the request lists at its end), `doubt` (whether the request asks for the
-mark of doubt) and `extract_prompt` (a request of the kind's own in place of the common one).
+mark of doubt), `extract_prompt` (a request of the kind's own in place of the common one) and
+`name_hint` (what that request adds while the file of the kind holds no name yet).
 The upstream loader read none of them and said nothing. They are read where every other key of
 the template is read -- one loader, one truth of a template -- and stand in the schema of the
 kind under names of ours.
@@ -31,7 +32,10 @@ OURS = (
     "piqnyx_neighbours",
     "piqnyx_doubt",
     "piqnyx_extract_prompt",
+    "piqnyx_name_hint",
 )
+# What a template without the keys has: what the request was measured with.
+DEFAULTS = ["", "all", True, "", ""]
 
 VALUES = {
     "memory_type": "values",
@@ -68,13 +72,14 @@ def _load(folder: Path, **more):
     return registry.get("values"), loaded
 
 
-def test_the_four_keys_of_a_mini_extraction_are_read_from_the_template(tmp_path):
+def test_the_five_keys_of_a_mini_extraction_are_read_from_the_template(tmp_path):
     kind, loaded = _load(
         tmp_path,
         extract_notes="  Проверка: это о нём самом?\n",
         neighbours=["diary", "schedule"],
         doubt=False,
         extract_prompt="\nТебе дана переписка.\n\nВот файл сейчас:\n{file}\n",
+        name_hint="\n  Имени в файле ещё нет: запиши имя.\n",
     )
 
     assert loaded == 1
@@ -82,6 +87,7 @@ def test_the_four_keys_of_a_mini_extraction_are_read_from_the_template(tmp_path)
     assert kind.piqnyx_neighbours == ["diary", "schedule"]
     assert kind.piqnyx_doubt is False
     assert kind.piqnyx_extract_prompt == "Тебе дана переписка.\n\nВот файл сейчас:\n{file}"
+    assert kind.piqnyx_name_hint == "Имени в файле ещё нет: запиши имя."
 
 
 def test_a_template_without_the_keys_has_what_the_request_takes_for_granted(tmp_path):
@@ -90,7 +96,7 @@ def test_a_template_without_the_keys_has_what_the_request_takes_for_granted(tmp_
     kind, loaded = _load(tmp_path)
 
     assert loaded == 1
-    assert [getattr(kind, name) for name in OURS] == ["", "all", True, ""]
+    assert [getattr(kind, name) for name in OURS] == DEFAULTS
 
 
 @pytest.mark.parametrize("neighbours", ["all", "none", ["diary"], []])
@@ -122,16 +128,22 @@ def test_only_a_plain_false_turns_the_mark_of_doubt_off(tmp_path, written, read)
 
 
 @pytest.mark.parametrize("empty", [None, "", "  \n"])
-def test_an_empty_text_of_notes_or_of_the_request_is_no_text(tmp_path, empty):
-    kind, _loaded = _load(tmp_path, extract_notes=empty, extract_prompt=empty)
+def test_an_empty_text_of_notes_of_the_request_or_of_the_hint_is_no_text(tmp_path, empty):
+    kind, _loaded = _load(tmp_path, extract_notes=empty, extract_prompt=empty, name_hint=empty)
 
-    assert (kind.piqnyx_extract_notes, kind.piqnyx_extract_prompt) == ("", "")
+    texts = (kind.piqnyx_extract_notes, kind.piqnyx_extract_prompt, kind.piqnyx_name_hint)
+    assert texts == ("", "", "")
 
 
 def test_the_keys_of_ours_change_nothing_of_what_upstream_reads(tmp_path):
     plain, _one = _load(tmp_path)
     with_ours, _two = _load(
-        tmp_path, extract_notes="Проверка.", neighbours="none", doubt=False, extract_prompt="Свой."
+        tmp_path,
+        extract_notes="Проверка.",
+        neighbours="none",
+        doubt=False,
+        extract_prompt="Свой.",
+        name_hint="Имени нет.",
     )
 
     assert plain.model_dump(exclude=set(OURS)) == with_ours.model_dump(exclude=set(OURS))
@@ -145,7 +157,7 @@ def test_a_kind_made_without_the_loader_has_the_same_defaults():
     # keys says.
     kind = MemoryTypeSchema(memory_type="values")
 
-    assert [getattr(kind, name) for name in OURS] == ["", "all", True, ""]
+    assert [getattr(kind, name) for name in OURS] == DEFAULTS
 
 
 def test_the_templates_that_come_with_viking_load_as_before_and_have_the_defaults():
@@ -155,4 +167,4 @@ def test_the_templates_that_come_with_viking_load_as_before_and_have_the_default
 
     assert registry.load_from_directory(str(folder)) == len(files) > 0
     for kind in registry.list_all(include_disabled=True):
-        assert [getattr(kind, name) for name in OURS] == ["", "all", True, ""], kind.memory_type
+        assert [getattr(kind, name) for name in OURS] == DEFAULTS, kind.memory_type

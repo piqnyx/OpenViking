@@ -25,6 +25,13 @@ cannot be used either, its error goes up as it is: whoever stands over the chain
 answer with no records is a good answer and is not asked for again; nor is a cut one, nor
 anything the door refuses.
 
+`asked_about` is the question of a group made of the messages of a session -- what a part of a
+session is asked about: the talk as Viking cuts and numbers it (`ExtractContext`, `talk_of`),
+the request of the group as it was accepted (the numbers of the messages with every record, the
+days of the talk, the names of the sides) and what that request showed, for the normalizer
+(`shown_of`). What memory holds for the group, the kinds and the names of the sides are handed in
+by the caller: nothing is read from the storage here.
+
 The words of an error raised here are ours alone, with no name of a group and no figure: the
 step tells a storm from a refusal by the words of an error. The group is named in the journal.
 """
@@ -33,9 +40,21 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, List
+from typing import Any, Iterable, List, Mapping, Sequence
 
-from openviking.session.memory.piqnyx_mini_normalizer import Note, Record, Shown, normalize
+from openviking.message import Message
+from openviking.session.memory.dataclass import MemoryTypeSchema
+from openviking.session.memory.memory_updater import ExtractContext
+from openviking.session.memory.piqnyx_mini_groups import groups_of
+from openviking.session.memory.piqnyx_mini_normalizer import (
+    Kind,
+    Note,
+    Record,
+    Shown,
+    normalize,
+)
+from openviking.session.memory.piqnyx_mini_request import Held, request
+from openviking.session.memory.piqnyx_mini_talk import Talk, talk_of
 from openviking.session.memory.streaming_memory_updater import _the_steps_quick_repeats
 from openviking.telemetry import bind_telemetry_stage
 from openviking.utils.model_retry import retry_async
@@ -137,3 +156,59 @@ def _to_be_asked_again(error: BaseException) -> bool:
     """An answer that cannot be used, but not one the door cut at the output limit: the same
     request runs into the same limit."""
     return isinstance(error, UnusableAnswer) and not isinstance(error, AnswerCutAtTheLimit)
+
+
+def shown_of(kinds: Mapping[str, Kind], held: Held, all_kinds: Iterable[str], talk: Talk) -> Shown:
+    """What the request of a group showed the model, as the normalizer needs it.
+
+    The folders and the files are those the request lists (`piqnyx_mini_request._listing`): under
+    the folder of a kind of the group -- the folders memory holds and the folder of every file,
+    never the folder of the kind itself; the one file of a kind when it is there. The days are
+    those of the talk the request went with.
+    """
+    under = tuple(f"{kind.base}/" for kind in kinds.values() if kind.base)
+    files = {path for path in held.files if path.startswith(under)}
+    folders = {path for path in held.folders if path.startswith(under)}
+    folders |= {path.rsplit("/", 1)[0] for path in files}
+    folders -= {kind.base for kind in kinds.values()}
+    files |= {kind.file for kind in kinds.values() if kind.file and kind.name in held.whole}
+    return Shown(
+        kinds=dict(kinds),
+        folders=frozenset(folders),
+        files=frozenset(files),
+        all_kinds=frozenset(all_kinds),
+        days=talk.days,
+        first_day=talk.first_day,
+    )
+
+
+async def asked_about(
+    vlm: Any,
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    held: Held,
+    messages: Sequence[Message],
+    user: str = "",
+    assistant: str = "",
+    unnamed: bool = False,
+) -> Answer:
+    """Ask a group about the messages of a session -- a whole one or a part of it -- and read the
+    answer (`asking_again`).
+
+    `every` are all the kinds of the extraction, `held` what memory holds for the group
+    (`held_of`), `user` and `assistant` the names of the sides («» -- the side is called by its
+    role), `unnamed` says that the one file of the group holds no name yet. The numbers of the
+    messages in the answer are those of this talk: a part of a session has numbers of its own.
+    No messages -- no question, and an answer with nothing in it. Raises `ValueError` for a group
+    no kind stands in.
+    """
+    if not messages:
+        return Answer(text="", records=[], notes=[])
+    every = list(every)
+    talk = talk_of(ExtractContext(list(messages)).messages)
+    asked = request(
+        group, every, held, user, assistant, ranges=True, days=talk.table, unnamed=unnamed
+    )
+    kinds = groups_of(every)[group]
+    shown = shown_of(kinds, held, (schema.memory_type for schema in every), talk)
+    return await asking_again(vlm, group, asked, talk.text, shown)

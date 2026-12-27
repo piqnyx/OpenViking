@@ -10,8 +10,13 @@ anything else is read by the normalizer, and what it cannot use goes up as it is
 `ask` is that one question. `asking_again` asks it again while the answer cannot be used -- the
 main time and three more, the numbers of the step; the last attempt decides (TZ-mini 6.4). An
 answer with no records is a good answer, a cut one is not asked again, and what the door refuses
-goes up at once. Cutting the talk and running the groups together are other steps and are not
-here.
+goes up at once.
+
+`asked_about` is the question of a group made of the messages of a session: the talk as Viking
+cuts and numbers it, the request of the group as it was accepted -- the numbers of the messages
+with every record, the days of the talk, the names of the sides -- and, for the normalizer, what
+that request showed (`shown_of`). Cutting the talk and running the groups together are other
+steps and are not here.
 
 The seam: the real OpenAI backend over a stand client of the door, the real normalizer, the real
 wait until cured with a clock that passes no time. The body is held to the body the probes were
@@ -23,14 +28,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 
 import pytest
+from piqnyx_mini_samples import HELD, templates
 
+from openviking.message import Message, TextPart
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.models.vlm.base import VLMResponse
 from openviking.session import session as session_module
 from openviking.session.memory import piqnyx_mini_chain as chain
+from openviking.session.memory.memory_updater import ExtractContext
+from openviking.session.memory.piqnyx_mini_groups import groups_of
 from openviking.session.memory.piqnyx_mini_normalizer import (
     LISTED,
     NAME,
@@ -38,6 +48,8 @@ from openviking.session.memory.piqnyx_mini_normalizer import (
     Shown,
     normalize,
 )
+from openviking.session.memory.piqnyx_mini_request import Held, request
+from openviking.session.memory.piqnyx_mini_talk import talk_of
 from openviking.telemetry.context import get_current_telemetry_stage
 from openviking.utils import piqnyx_persistence
 from openviking.utils.piqnyx_persistence import (
@@ -516,3 +528,231 @@ async def test_a_storm_takes_none_of_the_attempts(monkeypatch, waits):
     assert answered.text == GOOD
     assert len(door.bodies) == LONG_STORM + 4
     assert sum(waits) == DEFAULT_BASE_SECONDS
+
+
+# --- the question of a group, made of the messages of a session ---
+
+KINDS = templates()
+GROUPS = groups_of(KINDS.values())
+DIARY = "life/days/diary"
+NOTES = "life/work/project_notes"
+
+
+def said(number: int, role: str, text: str, at: str) -> Message:
+    return Message(id=f"m{number}", role=role, parts=[TextPart(text)], created_at=at)
+
+
+# Two days of a talk: the memory of the samples has a page of the first day and none of the second.
+TALKED = [
+    said(0, "user", "Сегодня был у моря, встретил Олега.", "2026-09-20T10:00:00Z"),
+    said(1, "assistant", "Записала.", "2026-09-20T10:01:00Z"),
+    said(2, "user", "А сегодня весь день писал про Викинг.", "2026-09-21T09:00:00Z"),
+]
+THE_TALK = talk_of(ExtractContext(list(TALKED)).messages)
+# What the group «life» answers: the pages of both days -- the date in the path of the second is
+# not the day of its messages -- with a mark of doubt on a kind of another group, and a note for
+# a file that is there.
+OF_LIFE = json.dumps(
+    {
+        "records": [
+            {
+                "kind": "diary",
+                "intent": "add",
+                "path": f"{DIARY}/2026/09/20.md",
+                "ranges": "0-1",
+                "content": "Был у моря.",
+            },
+            {
+                "kind": "diary",
+                "intent": "new",
+                "path": f"{DIARY}/2026/01/01.md",
+                "ranges": "2",
+                "fields": {"content": "Писал про Викинг."},
+                "doubt": "values",
+            },
+            {
+                "kind": "project_notes",
+                "intent": "add",
+                "target": f"{NOTES}/viking/razliv.md",
+                "ranges": "2",
+                "content": "Весь день на Викинг.",
+            },
+        ]
+    },
+    ensure_ascii=False,
+)
+SHOWN_OF_LIFE = Shown(
+    kinds=GROUPS["life"],
+    folders=frozenset({f"{DIARY}/2026", f"{DIARY}/2026/09", f"{NOTES}/viking"}),
+    files=frozenset({f"{DIARY}/2026/09/20.md", f"{NOTES}/viking/razliv.md"}),
+    all_kinds=frozenset(KINDS),
+    days=("2026-09-20", "2026-09-20", "2026-09-21"),
+    first_day="2026-09-20",
+)
+
+
+async def _asked_about(vlm, group="life", held=None, messages=TALKED, **how):
+    held = HELD[group] if held is None else held
+    return await chain.asked_about(vlm, group, KINDS.values(), held, messages, **how)
+
+
+def _listed(asked: str):
+    """The folders and the files a request lists, read from its text."""
+    folders = set(re.findall(r"(?m)^(\S+)/(?: — .*)?$", asked))
+    files = set(re.findall(r"(?m)^(\S+\.md) — ", asked))
+    return folders, files
+
+
+def test_the_talk_of_the_samples_has_two_days():
+    assert THE_TALK.days == SHOWN_OF_LIFE.days
+    assert THE_TALK.table.startswith("Дни переписки: 2026-09-20")
+
+
+@pytest.mark.asyncio
+async def test_the_request_of_a_group_is_asked_as_it_was_accepted(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    await _asked_about(_backend(monkeypatch, door), user="Вит", assistant="Эва")
+
+    # The numbers of the messages with every record, the days of the talk, the names of the sides.
+    asked = request(
+        "life",
+        KINDS.values(),
+        HELD["life"],
+        user="Вит",
+        assistant="Эва",
+        ranges=True,
+        days=THE_TALK.table,
+    )
+    assert '"ranges": "12-15"' in asked and THE_TALK.table in asked and "«Вит»" in asked
+    assert [body["messages"] for body in door.bodies] == [
+        [{"role": "system", "content": asked}, {"role": "user", "content": THE_TALK.text}]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_side_without_a_name_is_called_by_its_role(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    await _asked_about(_backend(monkeypatch, door))
+
+    asked = request("life", KINDS.values(), HELD["life"], ranges=True, days=THE_TALK.table)
+    assert door.bodies[0]["messages"][0]["content"] == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unnamed", [True, False])
+async def test_a_file_without_a_name_is_asked_about_with_the_hint(monkeypatch, pauses, unnamed):
+    held = Held(whole={"profile": "- живёт у моря"})
+    door = Door(NO_RECORDS)
+    await _asked_about(_backend(monkeypatch, door), "profile", held, unnamed=unnamed)
+
+    asked = door.bodies[0]["messages"][0]["content"]
+    assert asked == request("profile", KINDS.values(), held, ranges=True, unnamed=unnamed)
+    assert (KINDS["profile"].piqnyx_name_hint in asked) is unnamed
+
+
+@pytest.mark.asyncio
+async def test_the_answer_is_checked_against_what_the_request_showed(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    answered = await _asked_about(_backend(monkeypatch, door))
+
+    assert answered.text == OF_LIFE
+    assert (answered.records, answered.notes) == normalize(OF_LIFE, SHOWN_OF_LIFE)
+    # A file of the list is there; the page lies on the day of its messages, whatever date the
+    # model put into the path; a mark that names a kind of another group stays.
+    assert [(record.address, record.exists) for record in answered.records] == [
+        (f"{DIARY}/2026/09/20.md", True),
+        (f"{DIARY}/2026/09/21.md", False),
+        (f"{NOTES}/viking/razliv.md", True),
+    ]
+    assert [record.doubt for record in answered.records] == ["", "values", ""]
+
+
+def test_what_a_request_showed_of_the_folders_and_the_files():
+    shown = chain.shown_of(GROUPS["life"], HELD["life"], list(KINDS), THE_TALK)
+
+    assert shown == SHOWN_OF_LIFE
+
+
+@pytest.mark.parametrize("group", sorted(HELD))
+def test_what_was_shown_is_what_the_request_lists(group):
+    asked = request(group, KINDS.values(), HELD[group], ranges=True, days=THE_TALK.table)
+    shown = chain.shown_of(GROUPS[group], HELD[group], list(KINDS), THE_TALK)
+
+    assert (set(shown.folders), set(shown.files)) == _listed(asked)
+    assert shown.files, group
+
+
+def test_a_folder_nobody_listed_is_shown_by_its_file():
+    held = Held(
+        folders={f"{NOTES}/viking": "Заметки по Викингу"},
+        files={"person/character/values/work/svoboda.md": "", f"{NOTES}/viking/x.md": ""},
+    )
+    asked = request("person", KINDS.values(), held)
+    shown = chain.shown_of(GROUPS["person"], held, list(KINDS), THE_TALK)
+
+    # The folder of the file is listed; what lies under a kind of another group is not.
+    assert shown.folders == {"person/character/values/work"}
+    assert shown.files == {"person/character/values/work/svoboda.md"}
+    assert (set(shown.folders), set(shown.files)) == _listed(asked)
+
+
+def test_a_file_right_in_the_folder_of_its_kind_shows_no_folder():
+    held = Held(files={"person/character/values/zametka.md": ""})
+    shown = chain.shown_of(GROUPS["person"], held, list(KINDS), THE_TALK)
+
+    assert shown.folders == frozenset() and shown.files == set(held.files)
+
+
+@pytest.mark.parametrize(
+    "held, files",
+    [
+        (Held(whole={"profile": "- живёт у моря"}), {"profile.md"}),
+        (Held(whole={"profile": ""}), {"profile.md"}),
+        (Held(), set()),
+    ],
+)
+def test_the_one_file_of_a_kind_is_shown_when_it_is_there(held, files):
+    shown = chain.shown_of(GROUPS["profile"], held, list(KINDS), THE_TALK)
+
+    assert shown.files == files and shown.folders == frozenset()
+    assert shown.kinds == GROUPS["profile"] and shown.all_kinds == frozenset(KINDS)
+
+
+@pytest.mark.asyncio
+async def test_a_long_message_is_cut_and_numbered_as_viking_does_it(monkeypatch, pauses):
+    long = " ".join(f"Это предложение номер {number} о долгом дне у моря." for number in range(8))
+    messages = [said(0, "user", long, "2026-09-20T10:00:00Z")]
+    cut = ExtractContext(list(messages)).messages
+    door = Door(NO_RECORDS)
+    await _asked_about(_backend(monkeypatch, door), messages=messages)
+
+    talk = door.bodies[0]["messages"][1]["content"]
+    assert len(cut) > 1
+    assert talk == talk_of(cut).text
+    assert f"[{len(cut) - 1}][user][user]: " in talk
+
+
+@pytest.mark.asyncio
+async def test_the_question_of_a_group_is_asked_again_too(monkeypatch, pauses):
+    door = Door(WORDS, OF_LIFE)
+    answered = await _asked_about(_backend(monkeypatch, door))
+
+    assert answered.text == OF_LIFE and len(door.bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_no_messages_no_question(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    answered = await _asked_about(_backend(monkeypatch, door), messages=[])
+
+    assert door.bodies == []
+    assert (answered.text, answered.records, answered.notes) == ("", [], [])
+
+
+@pytest.mark.asyncio
+async def test_a_group_no_kind_stands_in_is_refused_before_the_door(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    with pytest.raises(ValueError, match="no kind of memory stands in the group 'weather'"):
+        await _asked_about(_backend(monkeypatch, door), "weather", Held())
+
+    assert door.bodies == []

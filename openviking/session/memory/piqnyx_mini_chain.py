@@ -32,6 +32,14 @@ days of the talk, the names of the sides) and what that request showed, for the 
 (`shown_of`). What memory holds for the group, the kinds and the names of the sides are handed in
 by the caller: nothing is read from the storage here.
 
+`asked_in_parts` stands that question in the cutting of the step (`run_in_parts`, TZ-mini 7.1):
+the trouble of a group is lived through by its own chain and neither cuts nor repeats the other
+groups. A talk too heavy for the door is cut in halves by turns, a turn by messages, a message by
+its text; a part the door refuses for its content -- or answers unusably the main time and three
+more, or answers with a cut answer -- is cut down to the one message that earns it, and that
+message is left out with a word to the caller, the others go on. Every part is a talk of its own,
+so its messages come back with its answer (`Part`).
+
 The words of an error raised here are ours alone, with no name of a group and no figure: the
 step tells a storm from a refusal by the words of an error. The group is named in the journal.
 """
@@ -40,7 +48,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Iterable, List, Mapping, Sequence
+from typing import Any, Iterable, List, Mapping, Optional, Sequence
 
 from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
@@ -56,12 +64,20 @@ from openviking.session.memory.piqnyx_mini_normalizer import (
 from openviking.session.memory.piqnyx_mini_request import Held, request
 from openviking.session.memory.piqnyx_mini_talk import Talk, talk_of
 from openviking.session.memory.streaming_memory_updater import _the_steps_quick_repeats
+from openviking.session.piqnyx_parts import (
+    OnCutInside,
+    OnPartDone,
+    OnRefused,
+    OnSplit,
+    run_in_parts,
+)
 from openviking.telemetry import bind_telemetry_stage
 from openviking.utils.model_retry import retry_async
 from openviking.utils.piqnyx_persistence import (
     AnswerCutAtTheLimit,
     UnusableAnswer,
     answer_still_wanted,
+    refused_for_its_content,
     until_cured,
 )
 
@@ -80,6 +96,16 @@ class Answer:
     text: str
     records: List[Record]
     notes: List[Note]
+
+
+@dataclass(frozen=True)
+class Part:
+    """A part of a session a group was asked about, and what it answered. The numbers of the
+    messages in the answer are those of this part: its messages numbered anew, a long one cut
+    as Viking cuts it."""
+
+    messages: List[Message]
+    answer: Answer
 
 
 async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> Answer:
@@ -212,3 +238,48 @@ async def asked_about(
     kinds = groups_of(every)[group]
     shown = shown_of(kinds, held, (schema.memory_type for schema in every), talk)
     return await asking_again(vlm, group, asked, talk.text, shown)
+
+
+async def asked_in_parts(
+    vlm: Any,
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    held: Held,
+    messages: Sequence[Message],
+    user: str = "",
+    assistant: str = "",
+    unnamed: bool = False,
+    *,
+    on_part_done: Optional[OnPartDone] = None,
+    on_split: Optional[OnSplit] = None,
+    on_cut_inside: Optional[OnCutInside] = None,
+    on_refused: Optional[OnRefused] = None,
+) -> List[Part]:
+    """Ask a group about the messages of a session in the parts the door takes (`run_in_parts`);
+    the parts that passed, in the order of the talk.
+
+    What is asked of a part is `asked_about`, with the same memory, names and hint for every
+    part. The four calls are those of `run_in_parts` and are told what it tells: a part done, a
+    cut by weight, a cut inside one turn, a message left out. Raises what `run_in_parts` raises
+    when the content or the ceiling cannot explain the trouble (`RefusedBeyondMeasure`,
+    `TurnTooHeavy`), and any error that is neither a weight nor a refusal of the content, as it
+    came. No messages -- no parts.
+    """
+    if not messages:
+        return []
+    every = list(every)
+
+    async def one_part(part: List[Message]) -> Part:
+        answer = await asked_about(vlm, group, every, held, part, user, assistant, unnamed)
+        return Part(messages=list(part), answer=answer)
+
+    return await run_in_parts(
+        list(messages),
+        one_part,
+        on_part_done=on_part_done,
+        on_split=on_split,
+        on_cut_inside=on_cut_inside,
+        refused=refused_for_its_content,
+        on_refused=on_refused,
+        operation=f"mini extraction of {group}",
+    )

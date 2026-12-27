@@ -15,8 +15,14 @@ goes up at once.
 `asked_about` is the question of a group made of the messages of a session: the talk as Viking
 cuts and numbers it, the request of the group as it was accepted -- the numbers of the messages
 with every record, the days of the talk, the names of the sides -- and, for the normalizer, what
-that request showed (`shown_of`). Cutting the talk and running the groups together are other
-steps and are not here.
+that request showed (`shown_of`).
+
+`asked_in_parts` stands that question in the cutting the step before it had (`run_in_parts`,
+TZ-mini 7.1): a talk too heavy for the door is cut in halves by turns and further; a part the
+door refuses for its content, or answers unusably four times, or answers with a cut answer, is
+cut down to the message that earns it, and that message alone is left out, with a word to the
+caller. Every part has numbers and days of its own. Running the groups together is another step
+and is not here.
 
 The seam: the real OpenAI backend over a stand client of the door, the real normalizer, the real
 wait until cured with a clock that passes no time. The body is held to the body the probes were
@@ -50,6 +56,7 @@ from openviking.session.memory.piqnyx_mini_normalizer import (
 )
 from openviking.session.memory.piqnyx_mini_request import Held, request
 from openviking.session.memory.piqnyx_mini_talk import talk_of
+from openviking.session.piqnyx_parts import RefusedBeyondMeasure, TurnTooHeavy
 from openviking.telemetry.context import get_current_telemetry_stage
 from openviking.utils import piqnyx_persistence
 from openviking.utils.piqnyx_persistence import (
@@ -756,3 +763,305 @@ async def test_a_group_no_kind_stands_in_is_refused_before_the_door(monkeypatch,
         await _asked_about(_backend(monkeypatch, door), "weather", Held())
 
     assert door.bodies == []
+
+
+# --- the question of a group in the parts the door takes ---
+
+# Four turns over two days; the third message is the one a door may not like.
+LONG_TALKED = [
+    said(0, "user", "Сегодня был у моря, встретил Олега.", "2026-09-20T10:00:00Z"),
+    said(1, "assistant", "Записала.", "2026-09-20T10:01:00Z"),
+    said(2, "user", "Купил яд от ос на дачу.", "2026-09-20T12:00:00Z"),
+    said(3, "assistant", "Отметила покупку.", "2026-09-20T12:01:00Z"),
+    said(4, "user", "А сегодня весь день писал про Викинг.", "2026-09-21T09:00:00Z"),
+    said(5, "assistant", "Хороший день.", "2026-09-21T09:01:00Z"),
+    said(6, "user", "Вечером гулял с собакой.", "2026-09-21T19:00:00Z"),
+    said(7, "assistant", "Записала прогулку.", "2026-09-21T19:01:00Z"),
+]
+LEFT, RIGHT = LONG_TALKED[:4], LONG_TALKED[4:]
+# What a group answers to any part: a page of the diary by the first message of the part, with a
+# date in the path that is not its day.
+A_PAGE = json.dumps(
+    {
+        "records": [
+            {
+                "kind": "diary",
+                "intent": "new",
+                "path": f"{DIARY}/2026/01/01.md",
+                "ranges": "0",
+                "fields": {"content": "Страница дня."},
+            }
+        ]
+    },
+    ensure_ascii=False,
+)
+OVERFLOW = "The input token count (300000) exceeds the maximum number of tokens allowed (250000)."
+POLICY = "The request was blocked by the content policy."
+
+
+class Judging:
+    """The client of the door that answers by what it is asked: `judge` takes the talk of the
+    request and gives the answer -- words, a `Cut`, or an error to raise."""
+
+    def __init__(self, judge):
+        self.judge = judge
+        self.bodies = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    @property
+    def talks(self):
+        return [body["messages"][1]["content"] for body in self.bodies]
+
+    async def _create(self, **body):
+        self.bodies.append(body)
+        answer = self.judge(body["messages"][1]["content"])
+        if isinstance(answer, Exception):
+            raise answer
+        message = SimpleNamespace(content=str(answer), tool_calls=None)
+        finish = "length" if isinstance(answer, Cut) else "stop"
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None
+        )
+
+
+def _said_in(talk: str) -> int:
+    """How many messages a talk shows."""
+    return len(re.findall(r"(?m)^\[\d+\]\[", talk))
+
+
+def _text_of(messages) -> str:
+    return talk_of(ExtractContext(list(messages)).messages).text
+
+
+def _ids(messages):
+    return [message.id for message in messages]
+
+
+def _pages(parts):
+    return [[record.address for record in part.answer.records] for part in parts]
+
+
+class Told:
+    """What the cutting told the caller of."""
+
+    def __init__(self):
+        self.done, self.split, self.inside, self.refused = [], [], [], []
+
+    async def on_part_done(self, part, result):
+        self.done.append((_ids(part), result))
+
+    async def on_split(self, part, heavy):
+        self.split.append((_ids(part), heavy))
+
+    async def on_cut_inside(self, part, how, heavy):
+        self.inside.append((_ids(part), how))
+
+    async def on_refused(self, message, error):
+        self.refused.append((message.id, error))
+
+    @property
+    def all(self):
+        return {
+            "on_part_done": self.on_part_done,
+            "on_split": self.on_split,
+            "on_cut_inside": self.on_cut_inside,
+            "on_refused": self.on_refused,
+        }
+
+
+@pytest.fixture
+def cutting_journal():
+    """What the cutting writes into its journal."""
+    lines = []
+
+    class Keeper(logging.Handler):
+        def emit(self, record):
+            lines.append(record.getMessage())
+
+    keeper = Keeper(level=logging.DEBUG)
+    logger = logging.getLogger("openviking.session.piqnyx_parts")
+    level = logger.level
+    logger.addHandler(keeper)
+    logger.setLevel(logging.DEBUG)
+    yield lines
+    logger.removeHandler(keeper)
+    logger.setLevel(level)
+
+
+async def _in_parts(vlm, group="life", held=None, messages=LONG_TALKED, **how):
+    held = HELD[group] if held is None else held
+    return await chain.asked_in_parts(vlm, group, KINDS.values(), held, messages, **how)
+
+
+@pytest.mark.asyncio
+async def test_a_talk_the_door_takes_is_asked_about_whole(monkeypatch, pauses):
+    door = Judging(lambda talk: A_PAGE)
+    told = Told()
+    parts = await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    assert [_ids(part.messages) for part in parts] == [_ids(LONG_TALKED)]
+    assert parts[0].answer.text == A_PAGE and _pages(parts) == [[f"{DIARY}/2026/09/20.md"]]
+    assert door.talks == [_text_of(LONG_TALKED)]
+    assert told.done == [(_ids(LONG_TALKED), parts[0])]
+    assert told.split == told.inside == told.refused == []
+
+
+@pytest.mark.asyncio
+async def test_a_talk_too_heavy_is_cut_in_halves_by_turns(monkeypatch, pauses):
+    door = Judging(lambda talk: DoorAnswer(400, OVERFLOW) if _said_in(talk) > 4 else A_PAGE)
+    told = Told()
+    parts = await _in_parts(
+        _backend(monkeypatch, door), user="Вит", assistant="Эва", unnamed=True, **told.all
+    )
+
+    # The halves, left to right, each with the messages it was asked about.
+    assert [_ids(part.messages) for part in parts] == [_ids(LEFT), _ids(RIGHT)]
+    # Every part is a talk of its own: its numbers begin anew, its days are its own -- the page
+    # of the second half lies on the day of its first message.
+    assert door.talks == [_text_of(LONG_TALKED), _text_of(LEFT), _text_of(RIGHT)]
+    assert "[0][user][user]: А сегодня весь день писал про Викинг." in door.talks[2]
+    assert _pages(parts) == [[f"{DIARY}/2026/09/20.md"], [f"{DIARY}/2026/09/21.md"]]
+    # And a request of its own: the same memory and names, the days of the part.
+    assert [body["messages"][0]["content"] for body in door.bodies] == [
+        request(
+            "life",
+            KINDS.values(),
+            HELD["life"],
+            user="Вит",
+            assistant="Эва",
+            ranges=True,
+            days=talk_of(ExtractContext(list(part)).messages).table,
+        )
+        for part in (LONG_TALKED, LEFT, RIGHT)
+    ]
+    assert [(ids, type(heavy)) for ids, heavy in told.split] == [
+        (_ids(LONG_TALKED), TooHeavyForTheDoor)
+    ]
+    assert told.done == [(_ids(LEFT), parts[0]), (_ids(RIGHT), parts[1])]
+    assert told.inside == told.refused == []
+
+
+@pytest.mark.asyncio
+async def test_every_part_is_asked_with_the_hint_about_the_name(monkeypatch, pauses):
+    held = Held(whole={"profile": "- живёт у моря"})
+    door = Judging(lambda talk: DoorAnswer(400, OVERFLOW) if _said_in(talk) > 4 else NO_RECORDS)
+    parts = await _in_parts(_backend(monkeypatch, door), "profile", held, unnamed=True)
+
+    asked = request("profile", KINDS.values(), held, ranges=True, unnamed=True)
+    assert KINDS["profile"].piqnyx_name_hint in asked
+    assert [body["messages"][0]["content"] for body in door.bodies] == [asked] * 3
+    assert [_ids(part.messages) for part in parts] == [_ids(LEFT), _ids(RIGHT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [Told(), None])
+async def test_the_one_message_the_door_refuses_is_left_out(
+    monkeypatch, pauses, cutting_journal, told
+):
+    refusal = DoorAnswer(400, POLICY)
+    door = Judging(lambda talk: refusal if "яд" in talk else A_PAGE)
+    how = told.all if told else {}
+    parts = await _in_parts(_backend(monkeypatch, door), **how)
+
+    # Cut down to the message that earned it; all the others were asked about.
+    assert [_ids(part.messages) for part in parts] == [["m0", "m1"], ["m3"], _ids(RIGHT)]
+    assert door.talks == [
+        _text_of(LONG_TALKED),
+        _text_of(LEFT),
+        _text_of(LEFT[:2]),
+        _text_of(LEFT[2:]),
+        _text_of(LEFT[2:3]),
+        _text_of(LEFT[3:]),
+        _text_of(RIGHT),
+    ]
+    assert pauses == []
+    # Fourteen groups cut at once: the journal says which one left the message out.
+    assert [
+        line for line in cutting_journal if "mini extraction of life: message m2 refused" in line
+    ]
+    if told:
+        assert told.refused == [("m2", refusal)]
+        assert [ids for ids, _result in told.done] == [["m0", "m1"], ["m2"], ["m3"], _ids(RIGHT)]
+        assert told.split == told.inside == []
+
+
+@pytest.mark.asyncio
+async def test_a_part_answered_unusably_four_times_is_cut_too(monkeypatch, pauses):
+    door = Judging(lambda talk: WORDS if "яд" in talk else A_PAGE)
+    told = Told()
+    parts = await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    assert [_ids(part.messages) for part in parts] == [["m0", "m1"], ["m3"], _ids(RIGHT)]
+    # Every part with the message in it was asked about four times before it was cut.
+    with_it = [_text_of(LONG_TALKED), _text_of(LEFT), _text_of(LEFT[2:]), _text_of(LEFT[2:3])]
+    assert [door.talks.count(talk) for talk in with_it] == [4, 4, 4, 4]
+    assert len(door.talks) == 4 * 4 + 3
+    assert [(name, type(error)) for name, error in told.refused] == [("m2", UnusableAnswer)]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_cuts_the_part_at_once(monkeypatch, pauses):
+    door = Judging(lambda talk: Cut("") if _said_in(talk) > 4 else A_PAGE)
+    told = Told()
+    parts = await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    assert [_ids(part.messages) for part in parts] == [_ids(LEFT), _ids(RIGHT)]
+    assert door.talks == [_text_of(LONG_TALKED), _text_of(LEFT), _text_of(RIGHT)]
+    assert pauses == [] and told.refused == []
+
+
+@pytest.mark.asyncio
+async def test_more_messages_refused_than_the_content_can_explain_goes_up(monkeypatch, pauses):
+    door = Judging(lambda talk: DoorAnswer(400, POLICY))
+    told = Told()
+    with pytest.raises(RefusedBeyondMeasure) as raised:
+        await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    assert raised.value.message_ids == ["m0", "m1", "m2", "m3"]
+    assert [name for name, _error in told.refused] == ["m0", "m1", "m2"]
+
+
+@pytest.mark.asyncio
+async def test_a_piece_nothing_is_left_to_cut_of_goes_up(monkeypatch, pauses):
+    door = Judging(lambda talk: DoorAnswer(400, OVERFLOW))
+    told = Told()
+    with pytest.raises(TurnTooHeavy) as raised:
+        await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    assert raised.value.message_ids == ["m0"]
+    assert [ids for ids, _heavy in told.split] == [_ids(LONG_TALKED), _ids(LEFT)]
+    assert told.inside == [(["m0", "m1"], "messages")]
+    assert told.done == [] and told.refused == []
+
+
+@pytest.mark.asyncio
+async def test_an_error_that_is_neither_a_weight_nor_a_refusal_goes_up_as_it_came(
+    monkeypatch, pauses
+):
+    # A fault of ours is nobody's content: no message is left out for it.
+    door = Judging(lambda talk: A_PAGE)
+    told = Told()
+    with pytest.raises(ValueError, match="no kind of memory stands in the group 'weather'"):
+        await _in_parts(_backend(monkeypatch, door), "weather", Held(), **told.all)
+
+    assert door.bodies == []
+    assert told.refused == told.done == told.split == told.inside == []
+
+
+@pytest.mark.asyncio
+async def test_a_storm_cuts_nothing(monkeypatch, waits):
+    storms = [storm() for _ in range(LONG_STORM)]
+    door = Judging(lambda talk: storms.pop() if storms else A_PAGE)
+    parts = await _in_parts(_backend(monkeypatch, door))
+
+    assert [_ids(part.messages) for part in parts] == [_ids(LONG_TALKED)]
+    assert len(door.bodies) == LONG_STORM + 1 and sum(waits) == DEFAULT_BASE_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_no_messages_no_parts(monkeypatch, pauses):
+    door = Judging(lambda talk: A_PAGE)
+    told = Told()
+    parts = await _in_parts(_backend(monkeypatch, door), messages=[], **told.all)
+
+    assert parts == [] and door.bodies == [] and told.done == []

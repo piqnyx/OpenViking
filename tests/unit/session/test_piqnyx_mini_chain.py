@@ -7,8 +7,11 @@ the reason the answer ended on the answer; a storm at the door is waited out by 
 itself, until the door answers; an answer the door cut at the output limit is not read at all;
 anything else is read by the normalizer, and what it cannot use goes up as it is.
 
-`ask` is that one question. Asking again, cutting the talk and running the groups together are
-other steps and are not here.
+`ask` is that one question. `asking_again` asks it again while the answer cannot be used -- the
+main time and three more, the numbers of the step; the last attempt decides (TZ-mini 6.4). An
+answer with no records is a good answer, a cut one is not asked again, and what the door refuses
+goes up at once. Cutting the talk and running the groups together are other steps and are not
+here.
 
 The seam: the real OpenAI backend over a stand client of the door, the real normalizer, the real
 wait until cured with a clock that passes no time. The body is held to the body the probes were
@@ -26,6 +29,7 @@ import pytest
 
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.models.vlm.base import VLMResponse
+from openviking.session import session as session_module
 from openviking.session.memory import piqnyx_mini_chain as chain
 from openviking.session.memory.piqnyx_mini_normalizer import (
     LISTED,
@@ -74,6 +78,14 @@ CUT_AFTER_THE_FIRST = GOOD[: GOOD.index("}, {") + 1]
 LONG_STORM = 6
 CUT_KIND = "AnswerCutAtTheLimit"
 CUT_WORDS = "mini extraction: the model's answer could not be used (length)"
+NO_RECORDS = '{"records": []}'
+# Answers that cannot be used, and what the normalizer says of each.
+WORDS = "I cannot help with that."
+NOT_THE_FORM = "the answer of the mini extraction is not an object with a list of records"
+EMPTY = "the answer of the mini extraction is empty"
+# The pauses of the step's quick repeats (`session.py`): the base doubling, a second of scatter.
+PAUSES_OF_THE_STEP = [(1.0, 2.0), (2.0, 3.0), (4.0, 5.0)]
+_REAL_SLEEP = asyncio.sleep
 
 
 class DoorAnswer(Exception):
@@ -132,17 +144,29 @@ class Other:
 def waits(monkeypatch):
     """The waits until cured and the pauses of the quick repeats; they pass no time here."""
     told = []
-    real_sleep = asyncio.sleep
 
     async def until_cured(seconds):
         told.append(seconds)
-        await real_sleep(0)
+        await _REAL_SLEEP(0)
 
     async def no_time(_seconds, *_args, **_kwargs):
-        await real_sleep(0)
+        await _REAL_SLEEP(0)
 
     monkeypatch.setattr(piqnyx_persistence, "_sleep", until_cured)
     monkeypatch.setattr(asyncio, "sleep", no_time)
+    return told
+
+
+@pytest.fixture
+def pauses(monkeypatch, waits):
+    """The pauses of the quick repeats, written down; they pass no time either."""
+    told = []
+
+    async def quick(seconds, *_args, **_kwargs):
+        told.append(seconds)
+        await _REAL_SLEEP(0)
+
+    monkeypatch.setattr(asyncio, "sleep", quick)
     return told
 
 
@@ -184,6 +208,10 @@ def _backend(monkeypatch, door: Door) -> OpenAIVLM:
 
 async def _ask(vlm):
     return await chain.ask(vlm, GROUP, REQUEST, TALK, SHOWN)
+
+
+async def _asking_again(vlm):
+    return await chain.asking_again(vlm, GROUP, REQUEST, TALK, SHOWN)
 
 
 # --- the request ---
@@ -374,3 +402,117 @@ async def test_a_request_too_heavy_for_the_door_goes_up_to_be_cut(monkeypatch, w
 
     assert (raised.value.charge, raised.value.ceiling) == (300000, 250000)
     assert len(door.bodies) == 1 and waits == []
+
+
+# --- asking again: an answer that cannot be used ---
+
+
+@pytest.mark.asyncio
+async def test_a_good_answer_is_asked_for_once(monkeypatch, pauses):
+    door = Door(GOOD, GOOD)
+    answered = await _asking_again(_backend(monkeypatch, door))
+
+    assert answered.text == GOOD
+    assert [record.address for record in answered.records] == [OWN_WAY["path"]]
+    assert len(door.bodies) == 1 and pauses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable", [1, 3])
+async def test_an_answer_that_cannot_be_used_is_asked_for_again(monkeypatch, pauses, unusable):
+    door = Door(*[WORDS] * unusable, GOOD)
+    answered = await _asking_again(_backend(monkeypatch, door))
+
+    assert answered.text == GOOD
+    assert [record.address for record in answered.records] == [OWN_WAY["path"]]
+    # The same request every time: the same two messages.
+    assert len(door.bodies) == unusable + 1
+    assert all(body == door.bodies[0] for body in door.bodies)
+    assert door.bodies[0]["messages"] == [
+        {"role": "system", "content": REQUEST},
+        {"role": "user", "content": TALK},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_last_of_four_attempts_decides(monkeypatch, pauses, journal):
+    door = Door(WORDS, "[]", WORDS, "", GOOD)
+    with pytest.raises(UnusableAnswer) as raised:
+        await _asking_again(_backend(monkeypatch, door))
+
+    # The trouble of the fourth answer, as the normalizer told it; a fifth is not asked for.
+    assert type(raised.value) is UnusableAnswer
+    assert str(raised.value) == EMPTY
+    assert len(door.bodies) == 4 and door.script == [GOOD]
+    # The pauses are the step's own.
+    assert len(pauses) == len(PAUSES_OF_THE_STEP)
+    assert all(
+        low <= pause <= high for pause, (low, high) in zip(pauses, PAUSES_OF_THE_STEP, strict=True)
+    )
+    # Every asking again is told in the journal, with the group.
+    told = [line for line in journal if f"mini extraction of {GROUP} failed" in line]
+    assert len(told) == 3
+    assert NOT_THE_FORM in told[0] and "retry 1/3" in told[0]
+
+
+@pytest.mark.asyncio
+async def test_the_attempts_are_as_many_as_the_step_has(monkeypatch, pauses):
+    monkeypatch.setattr(session_module, "_MEMORY_EXTRACTION_MAX_RETRIES", 1)
+    door = Door(WORDS, WORDS, GOOD)
+    with pytest.raises(UnusableAnswer):
+        await _asking_again(_backend(monkeypatch, door))
+
+    assert len(door.bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_no_records_is_not_asked_for_again(monkeypatch, pauses):
+    door = Door(NO_RECORDS, GOOD)
+    answered = await _asking_again(_backend(monkeypatch, door))
+
+    assert answered.text == NO_RECORDS and answered.records == []
+    assert len(door.bodies) == 1 and pauses == []
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_is_not_asked_for_again(monkeypatch, pauses):
+    door = Door(Cut(CUT_AFTER_THE_FIRST), GOOD)
+    with pytest.raises(UnusableAnswer) as raised:
+        await _asking_again(_backend(monkeypatch, door))
+
+    assert type(raised.value).__name__ == CUT_KIND
+    assert len(door.bodies) == 1 and pauses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal, kind",
+    [
+        (DoorAnswer(400, "Request contains an invalid argument."), DoorAnswer),
+        (
+            DoorAnswer(
+                400,
+                "The input token count (300000) exceeds the maximum number of tokens allowed "
+                "(250000).",
+            ),
+            TooHeavyForTheDoor,
+        ),
+    ],
+)
+async def test_what_the_door_refuses_is_not_asked_for_again(monkeypatch, pauses, refusal, kind):
+    door = Door(refusal, GOOD)
+    with pytest.raises(kind):
+        await _asking_again(_backend(monkeypatch, door))
+
+    assert len(door.bodies) == 1 and pauses == []
+
+
+@pytest.mark.asyncio
+async def test_a_storm_takes_none_of_the_attempts(monkeypatch, waits):
+    door = Door(WORDS, *[storm() for _ in range(LONG_STORM)], WORDS, WORDS, GOOD)
+    answered = await _asking_again(_backend(monkeypatch, door))
+
+    # The second attempt waited the storm out by itself; the fourth one answered.
+    assert answered.text == GOOD
+    assert len(door.bodies) == LONG_STORM + 4
+    assert sum(waits) == DEFAULT_BASE_SECONDS

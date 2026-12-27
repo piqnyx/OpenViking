@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
@@ -55,6 +56,7 @@ DOUBT_DROPPED = "doubt_dropped"  # the mark of doubt names no kind of memory
 DOUBT_OF_OWN_GROUP = "doubt_of_own_group"  # the mark names a kind of the same group; it stays
 NAME_BLANKS = "name_blanks"  # blanks in the name of the file: underscores inside, none at the edges
 NAME_TRANSLITERATED = "name_transliterated"  # Cyrillic letters in the name of the file
+NAME_PLAIN_LETTERS = "name_plain_letters"  # capitals made small, marks over letters taken off
 NAME_NOT_IN_FORM = "name_not_in_form"  # a name that is not [a-z0-9_].md (no rule yet)
 FOLDER_TO_OTHER = "folder_to_other"  # a folder the list has not, or none; the kind has «other»
 NO_OTHER = "no_other"  # a folder the list has not, or none, and the kind has no «other»
@@ -70,7 +72,8 @@ ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action i
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
 PARTS_NOT_IN_FORM = "parts_not_in_form"  # more parts than the kind's path has (no rule yet)
 FROM_FIELDS = "from_fields"  # a key of the record (`doubt`, `ranges`) stood among its fields
-FOREIGN_FIELD = "foreign_field"  # a key the kind's template has not (no rule if it held text)
+FOREIGN_FIELD = "foreign_field"  # a key the kind's template has not: what it held is in the note
+FIELDS_AS_TEXT = "fields_as_text"  # such a key held a text: the record goes on by a text
 FIELD_NOT_IN_FORM = "field_not_in_form"  # a field that is neither a text nor a number (no rule yet)
 FIELDS_NOT_TAKEN = "fields_not_taken"  # fields where none are due, or not an object (no rule yet)
 NEW_WITHOUT_FIELDS = "new_without_fields"  # a new record by its text, its kind has fields (no rule)
@@ -146,7 +149,9 @@ class Record:
     `exists` tells whether the file is there already -- the merge then reads it. `ranges` goes on
     as the model sent it when it is a string, read or not («» otherwise); `doubt` -- when it stood
     the rules. A new record of a kind with fields holds them in `fields`, every field of the
-    template, and no `content`: the code makes the file of them. Any other record holds a text.
+    template, and no `content`: the code makes the file of them. Any other record holds a text --
+    a new one too, when the model sent a text under a key the template has not: the merge makes
+    the file then, of all the model sent.
     """
 
     kind: str
@@ -397,15 +402,18 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         notes.append(Note(KIND_BY_PATH, index, was=was, now=owner.name))
         kind = owner.name
     fields: Dict[str, Any] = {}
+    as_text = ""
     if "fields" in sent:
         if among is not None and owner.fields:
-            fields = _filled(among, owner, moved, index, notes)
+            fields, as_text = _filled(among, owner, moved, index, notes)
         else:  # not a new record, not an object, or a kind that is written by a text
             notes.append(Note(FIELDS_NOT_TAKEN, index, no_rule=True))
-    if fields:
+    if fields or as_text:
         if text:
             notes.append(Note(CONTENT_NOT_TAKEN, index, no_rule=True, was=text[:_NOTED]))
-        text = ""
+        text = as_text
+        if as_text:
+            notes.append(Note(FIELDS_AS_TEXT, index))
     elif not text:
         notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
         return None
@@ -431,14 +439,17 @@ def _blank(value: Any) -> bool:
 
 def _filled(
     sent: Mapping[Any, Any], kind: Kind, moved: Any, index: int, notes: List[Note]
-) -> Dict[str, Any]:
-    """The fields of the kind's template as a new record filled them; nothing when all are empty.
+) -> Tuple[Dict[str, Any], str]:
+    """The fields of the kind's template as a new record filled them, or the text to go on by.
 
-    Every field of the template stands in what is returned, in the template's order: a field the
-    model left out is an empty one (it does so where the field is rightly empty). A text and a
-    number go on as they are; of any other value nothing is decided. A key the template has not
-    is left out and the record goes on: what it held is kept in the note, so that the text lost
-    this way is counted. The keys in `moved` were taken as keys of the record already.
+    Every field of the template stands in the fields returned, in the template's order: a field
+    the model left out is an empty one (it does so where the field is rightly empty). A text and a
+    number go on as they are; of any other value nothing is decided. No fields: all are empty.
+
+    A key the template has not is left out when it is empty. When it holds a text, the code makes
+    no file of the record: the fields are not returned, and the text is -- all the model sent
+    among the fields, a line «key: value» each, in its order, without what is empty; the merge
+    makes the file of that. The keys in `moved` were taken as keys of the record already.
     """
     taken: Dict[str, Any] = {}
     for name in kind.fields:
@@ -449,17 +460,35 @@ def _filled(
             notes.append(Note(FIELD_NOT_IN_FORM, index, no_rule=True, was=name))
             value = ""
         taken[name] = value
+    with_a_text = False
     for key, value in sent.items():
         if key in kind.fields or key in moved:
             continue
-        if _blank(value) or value in ([], {}):
+        if _empty(value):
             notes.append(Note(FOREIGN_FIELD, index, was=str(key)))
             continue
-        held = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        notes.append(Note(FOREIGN_FIELD, index, no_rule=True, was=f"{key}: {held}"[:_NOTED]))
+        notes.append(Note(FOREIGN_FIELD, index, was=f"{key}: {_said(value)}"[:_NOTED]))
+        with_a_text = True
+    if with_a_text:
+        said = [
+            f"{key}: {_said(value)}"
+            for key, value in sent.items()
+            if key not in moved and not _empty(value)
+        ]
+        return {}, "\n".join(said)
     if all(isinstance(value, str) and not value.strip() for value in taken.values()):
-        return {}
-    return taken
+        return {}, ""
+    return taken, ""
+
+
+def _empty(value: Any) -> bool:
+    """Whether a value among the fields holds nothing: none, a text of blanks, an empty list."""
+    return _blank(value) or value in ([], {})
+
+
+def _said(value: Any) -> str:
+    """A value among the fields as a text: a text as it is, anything else as JSON writes it."""
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 def transliterate(text: str) -> str:
@@ -586,10 +615,14 @@ def _day_of(ranges: Any, index: int, shown: Shown, notes: List[Note]) -> str:
 
 
 def _named(sent: str, index: int, notes: List[Note]) -> str:
-    """The name of a file put in form: Cyrillic letters transliterated, blanks mended.
+    """The name of a file put in form: Cyrillic letters transliterated, blanks mended, the letters
+    made plain.
 
     A blank inside the name becomes an underscore (the model broke a word in two); blanks at the
-    edges of the name and before «.md» are cut off.
+    edges of the name and before «.md» are cut off. Capital letters are made small and a mark over
+    a Latin letter is taken off («Andrey_Soldatov», «rasstávanie»): the name left as it came, the
+    next talk names the same thing rightly and memory holds two files of it. That comes last, when
+    the Cyrillic letters are Latin already; a mark is taken off a Latin letter only.
     """
     latin = transliterate(sent)
     if latin != sent:
@@ -600,9 +633,19 @@ def _named(sent: str, index: int, notes: List[Note]) -> str:
     name = name.replace(" ", "_")
     if name != latin:
         notes.append(Note(NAME_BLANKS, index, was=latin, now=name))
+    plain = "".join(_plain(sign) for sign in unicodedata.normalize("NFC", name)).lower()
+    if plain != name:
+        notes.append(Note(NAME_PLAIN_LETTERS, index, was=name, now=plain))
+        name = plain
     if not name.endswith(".md") or not _NAME_IN_FORM.fullmatch(name[:-3]):
         notes.append(Note(NAME_NOT_IN_FORM, index, no_rule=True, was=name))
     return name
+
+
+def _plain(sign: str) -> str:
+    """A Latin letter without the mark over it; any other sign as it is."""
+    base, *marks = unicodedata.normalize("NFD", sign)
+    return base if marks and base.isascii() and base.isalpha() else sign
 
 
 def _doubt(sent: Any, index: int, shown: Shown, notes: List[Note]) -> str:

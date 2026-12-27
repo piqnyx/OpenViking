@@ -827,12 +827,82 @@ def test_a_name_is_transliterated_first_and_its_blanks_mended_then():
 
 
 def test_a_blank_does_not_hide_a_name_that_is_not_in_form_otherwise():
-    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/Al truizm.md")), _person())
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/al-tru izm.md")), _person())
 
-    assert [record.address for record in records] == [f"{VALUES}/work/Al_truizm.md"]
+    assert [record.address for record in records] == [f"{VALUES}/work/al-tru_izm.md"]
     assert [(note.rule, note.no_rule, note.was) for note in notes] == [
-        (mini.NAME_BLANKS, False, "Al truizm.md"),
-        (mini.NAME_NOT_IN_FORM, True, "Al_truizm.md"),
+        (mini.NAME_BLANKS, False, "al-tru izm.md"),
+        (mini.NAME_NOT_IN_FORM, True, "al-tru_izm.md"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "sent, mended",
+    [
+        ("Andrey_Soldatov.md", "andrey_soldatov.md"),  # proba-2512l, K9 mind
+        ("rasstávanie.md", "rasstavanie.md"),  # proba-all45
+        ("zakupka_klyucheý_gemini.md", "zakupka_klyuchey_gemini.md"),  # proba-2512
+        ("testirovanie_paýplayna_gemini.md", "testirovanie_payplayna_gemini.md"),
+        ("Café_Ñandú.md", "cafe_nandu.md"),
+        # the mark as a sign of its own after the letter
+        ("rassta" + chr(0x301) + "vanie.md", "rasstavanie.md"),
+    ],
+)
+def test_capital_letters_are_made_small_and_a_mark_over_a_letter_is_taken_off(sent, mended):
+    # Вит 25.12. Left as it came, the next talk names the same thing rightly and memory holds two
+    # files of one thing. Four names of 22 232 on the probes; nothing is guessed in either mending.
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/{sent}")), _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/work/{mended}"]
+    assert [(note.rule, note.dropped, note.no_rule, note.was, note.now) for note in notes] == [
+        (mini.NAME_PLAIN_LETTERS, False, False, sent, mended)
+    ]
+
+
+def test_the_letters_are_made_plain_after_the_name_is_transliterated_and_its_blanks_mended():
+    # A Cyrillic letter is a letter with a mark for the table of letters («й»): it is Latin by
+    # then. A capital Cyrillic letter is made small by the transliteration itself.
+    sent = "Чай у Андрея Й.md"
+
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/{sent}")), _person())
+
+    assert [record.address for record in records] == [f"{VALUES}/work/chay_u_andreya_y.md"]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.NAME_TRANSLITERATED, sent, "chay u andreya y.md"),
+        (mini.NAME_BLANKS, "chay u andreya y.md", "chay_u_andreya_y.md"),
+    ]
+
+
+def test_the_name_of_an_event_is_made_plain_as_any_name():
+    answer = _answer(_new("events", "events/2026/09/02/Vstrecha_v_Café.md", ranges="6"))
+
+    records, notes = normalize(answer, _events(DAYS))
+
+    assert [record.address for record in records] == ["events/2026/09/17/vstrecha_v_cafe.md"]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.NAME_PLAIN_LETTERS, "Vstrecha_v_Café.md", "vstrecha_v_cafe.md")
+    ]
+
+
+def test_a_name_made_plain_that_is_still_not_in_form_goes_on_with_both_notes():
+    records, notes = normalize(_answer(_new("values", f"{VALUES}/work/Svo-Boda.md")), _person())
+
+    assert records[0].address == f"{VALUES}/work/svo-boda.md"
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.NAME_PLAIN_LETTERS, False, "Svo-Boda.md"),
+        (mini.NAME_NOT_IN_FORM, True, "svo-boda.md"),
+    ]
+
+
+def test_a_new_folder_is_not_made_plain():
+    # The rule is of the names of files: of a new folder nothing was met and nothing decided.
+    sent = f"{NOTES}/OpenViking/razliv.md"
+
+    records, notes = normalize(_answer(_new("project_notes", sent)), _life())
+
+    assert records[0].address == sent
+    assert [(note.rule, note.no_rule, note.was) for note in notes] == [
+        (mini.FOLDER_NOT_IN_FORM, True, "OpenViking")
     ]
 
 
@@ -840,8 +910,10 @@ def test_a_blank_does_not_hide_a_name_that_is_not_in_form_otherwise():
     "name",
     [
         "svoboda",
-        "Svoboda.md",
         "svo-boda.md",
+        "ї.md",  # a mark is taken off a Latin letter only
+        "한글.md",
+        "a≠b.md",  # «=» with a stroke through it: not a letter
         "svo\x00boda.md",
         "a\tb.md",
         "a\xa0b.md",
@@ -849,8 +921,8 @@ def test_a_blank_does_not_hide_a_name_that_is_not_in_form_otherwise():
     ],
 )
 def test_a_name_no_rule_mends_goes_on_with_a_note(name):
-    # Not decided: a name without «.md», a capital letter, a hyphen, a sign nobody can see inside a
-    # name (a tab, a no-break blank).
+    # Not decided: a name without «.md», a hyphen, a sign nobody can see inside a name (a tab, a
+    # no-break blank).
     sent = f"{VALUES}/work/{name}"
 
     records, notes = normalize(_answer(_new("values", sent)), _person())
@@ -2046,19 +2118,73 @@ def test_an_empty_key_the_template_has_not_is_left_out(empty):
     assert records[0].fields == FREEDOM
 
 
-def test_a_key_the_template_has_not_is_left_out_and_what_it_held_is_kept_in_the_note():
-    # proba-2512e, K9 entities: the parts of a card as keys of their own -- the text of them is
-    # outside the fields of the template. The record goes on; what was lost is told and counted.
-    sent = {**FREEDOM, "status": "active", "Связи": ["Игорь", "Стас"]}
+def test_a_record_with_a_text_under_a_key_the_template_has_not_goes_on_by_its_text():
+    # Вит 27.12. proba-2512e, K9 entities: the parts of a card as keys of their own -- three
+    # quarters of the text outside the fields of the template. The code makes no file of such a
+    # record: all the model sent goes on as a text, and the merge makes the file (TZ-mini 5.3.2).
+    sent = {
+        "title": "Свобода",
+        "Связи": ["Игорь", "Стас"],
+        "detail": "Самое ценное.",
+        "status": "да",
+    }
     answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
 
     records, notes = normalize(answer, _fielded())
 
     assert _told(notes) == [
-        (mini.FOREIGN_FIELD, False, True, "status: active"),
-        (mini.FOREIGN_FIELD, False, True, 'Связи: ["Игорь", "Стас"]'),
+        (mini.FOREIGN_FIELD, False, False, 'Связи: ["Игорь", "Стас"]'),
+        (mini.FOREIGN_FIELD, False, False, "status: да"),
+        (mini.FIELDS_AS_TEXT, False, False, ""),
     ]
-    assert records[0].fields == FREEDOM
+    (record,) = records
+    assert (record.intent, record.fields) == ("new", {})
+    assert record.content == (
+        'title: Свобода\nСвязи: ["Игорь", "Стас"]\ndetail: Самое ценное.\nstatus: да'
+    )
+
+
+def test_the_text_made_of_the_fields_has_no_empty_key_and_no_key_taken_to_the_record():
+    sent = {"title": "Свобода", "detail": " ", "doubt": "tech_setup", "ranges": "3", "Роль": 7}
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", {**sent, "Пусто": []}))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert [note.rule for note in notes] == [
+        mini.FROM_FIELDS,
+        mini.FROM_FIELDS,
+        mini.FOREIGN_FIELD,
+        mini.FOREIGN_FIELD,
+        mini.FIELDS_AS_TEXT,
+    ]
+    assert records[0].content == "title: Свобода\nРоль: 7"
+    assert (records[0].doubt, records[0].ranges) == ("tech_setup", "3")
+
+
+def test_a_text_under_a_key_the_template_has_not_is_enough_for_a_record():
+    # Every field of the template empty: what the model said stands under the other key.
+    answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", {"Описание": "Свобода."}))
+
+    records, notes = normalize(answer, _fielded())
+
+    assert [note.rule for note in notes] == [mini.FOREIGN_FIELD, mini.FIELDS_AS_TEXT]
+    assert (records[0].content, records[0].fields) == ("Описание: Свобода.", {})
+
+
+def test_a_text_beside_fields_that_go_on_as_a_text_is_not_taken_either():
+    sent = {**FREEDOM, "Роль": "друг"}
+    record = _filled("values", f"{VALUES}/freedom/svoboda.md", sent, content="И ещё текст.")
+
+    records, notes = normalize(_answer(record), _fielded())
+
+    assert [(note.rule, note.no_rule) for note in notes] == [
+        (mini.FOREIGN_FIELD, False),
+        (mini.CONTENT_NOT_TAKEN, True),
+        (mini.FIELDS_AS_TEXT, False),
+    ]
+    assert records[0].content == (
+        "title: Свобода\ndetail: Вит считает свободу самым ценным.\nРоль: друг"
+    )
 
 
 def test_the_mark_of_doubt_put_among_the_fields_is_the_mark_of_the_record():
@@ -2107,14 +2233,16 @@ def test_a_key_of_the_record_given_twice_stands_where_the_form_has_it():
     records, notes = normalize(_answer(record), _fielded())
 
     assert _told(notes) == [
-        (mini.FOREIGN_FIELD, False, True, "doubt: media"),
-        (mini.FOREIGN_FIELD, False, True, "ranges: 7"),
+        (mini.FOREIGN_FIELD, False, False, "doubt: media"),
+        (mini.FOREIGN_FIELD, False, False, "ranges: 7"),
+        (mini.FIELDS_AS_TEXT, False, False, ""),
     ]
     assert (records[0].doubt, records[0].ranges) == ("tech_setup", "3")
+    assert records[0].fields == {}
 
 
 @pytest.mark.parametrize(
-    "sent", [{}, {"title": "", "detail": "  "}, {"title": None}, {"status": "active"}]
+    "sent", [{}, {"title": "", "detail": "  "}, {"title": None}, {"status": ""}]
 )
 def test_a_new_record_with_every_field_empty_and_no_text_is_thrown_away(sent):
     answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
@@ -2204,7 +2332,7 @@ def test_only_a_new_record_takes_fields():
 def test_the_fields_are_those_of_the_kind_the_path_tells():
     # proba-2512l, F8 mind: a folder's name for the kind. The path tells the kind, and the fields
     # are that kind's.
-    sent = {"title": "Свет", "status": "open", "detail": "Не поле этого вида."}
+    sent = {"title": "Свет", "status": "open", "detail": ""}
     answer = _answer(_filled("psychology", f"{WORRIES}/home/svet.md", sent))
 
     records, notes = normalize(answer, _fielded())
@@ -2248,6 +2376,7 @@ def test_what_a_key_the_template_has_not_held_is_kept_no_longer_than_a_note_is()
     sent = {**FREEDOM, "Описание": "о" * 600}
     answer = _answer(_filled("values", f"{VALUES}/freedom/svoboda.md", sent))
 
-    _records, notes = normalize(answer, _fielded())
+    records, notes = normalize(answer, _fielded())
 
     assert notes[0].was == ("Описание: " + "о" * 600)[:500]
+    assert records[0].content.endswith("\nОписание: " + "о" * 600)

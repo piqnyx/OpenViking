@@ -2380,3 +2380,190 @@ def test_what_a_key_the_template_has_not_held_is_kept_no_longer_than_a_note_is()
 
     assert notes[0].was == ("Описание: " + "о" * 600)[:500]
     assert records[0].content.endswith("\nОписание: " + "о" * 600)
+
+
+# --- the name of the file's owner, given as a field of its own ------------------------------------
+# TZ-mini 3.3: while the profile or the card of the assistant holds no name, the request asks for
+# the name as a record of its own -- an add with `fields` of the one key `name` in place of a text
+# -- and the code lays it into the file with no merge. Counted on two probes (proba-2512m, -n; 144
+# answers): 97 such records, every one of this very form; 4 more with the same laid inside
+# `content`. Nothing else came, and nothing else is taken.
+
+
+def _named_kinds(files=()):
+    return _shown(
+        [
+            Kind("profile", file="profile.md", fields=("name", "content")),
+            Kind("identity", file="identity.md", fields=("name", "content")),
+            Kind("soul", file="soul.md", fields=("content",)),
+            Kind("values", base=VALUES, parts=(LISTED, NAME), fields=("name", "detail")),
+        ],
+        folders=[f"{VALUES}/freedom", f"{VALUES}/other"],
+        files=files,
+    )
+
+
+def _name_of(kind, name="Вит", **more):
+    record = {"kind": kind, "intent": "add", "target": f"{kind}.md", "ranges": "79,134"}
+    return {**record, "fields": {"name": name}, **more}
+
+
+@pytest.mark.parametrize("kind, name", [("profile", "Вит"), ("identity", "Эва")])
+@pytest.mark.parametrize("there", [True, False])
+def test_the_name_given_as_a_field_of_its_own_goes_on(kind, name, there):
+    # proba-2512n, F2 profile and K5 identity: the record of the name beside a record of a text.
+    told = {"kind": kind, "intent": "add", "target": f"{kind}.md", "ranges": "0-5", "content": "Т."}
+    answer = _answer(_name_of(kind, name), told)
+
+    records, notes = normalize(answer, _named_kinds([f"{kind}.md"] if there else []))
+
+    assert notes == []
+    named, text = records
+    assert (named.kind, named.intent, named.address, named.exists) == (
+        kind,
+        "add",
+        f"{kind}.md",
+        there,
+    )
+    assert (named.content, named.fields, named.ranges) == ("", {"name": name}, "79,134")
+    assert (text.content, text.fields) == ("Т.", {})
+
+
+def test_the_name_goes_on_as_it_was_sent():
+    # proba-2512m, K4 profile: two words. What the name is worth the normalizer does not judge.
+    records, notes = normalize(_answer(_name_of("profile", "Виктор Орехов")), _named_kinds())
+
+    assert notes == []
+    assert records[0].fields == {"name": "Виктор Орехов"}
+
+
+@pytest.mark.parametrize("kind, name", [("profile", "Вит"), ("identity", "Эва")])
+def test_the_name_laid_inside_the_text_is_read_the_same(kind, name):
+    # proba-2512m, K3 profile; proba-2512n, K7 identity: «вместо content» taken to the letter.
+    record = {"kind": kind, "intent": "add", "target": f"{kind}.md", "ranges": "365"}
+    record["content"] = {"fields": {"name": name}}
+
+    records, notes = normalize(_answer(record), _named_kinds())
+
+    assert _told(notes) == [(mini.FIELDS_IN_CONTENT, False, False, "")]
+    (named,) = records
+    assert (named.kind, named.intent, named.address) == (kind, "add", f"{kind}.md")
+    assert (named.content, named.fields, named.ranges) == ("", {"name": name}, "365")
+
+
+# Nothing below was ever met: none of it is taken, and what was done to it is told.
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": "Вит", "content": "Живёт у моря."},
+        {"name": "Вит", "age": 40},
+        {"content": "Живёт у моря."},
+        {},
+    ],
+)
+def test_fields_that_are_not_the_name_alone_are_not_taken(fields):
+    record = {**_name_of("profile"), "fields": fields}
+
+    records, notes = normalize(_answer(record), _named_kinds())
+
+    assert records == []
+    assert _told(notes) == [(mini.NOTHING_TO_WRITE, True, False, "")]
+
+
+@pytest.mark.parametrize("name", ["", "  ", None, 7, ["Вит"], {"first": "Вит"}])
+def test_a_name_that_is_not_a_text_with_a_sign_in_it_is_not_taken(name):
+    records, notes = normalize(_answer(_name_of("profile", name)), _named_kinds())
+
+    assert records == []
+    assert _told(notes) == [(mini.NOTHING_TO_WRITE, True, False, "")]
+
+
+def test_a_name_beside_a_text_is_not_taken_and_the_record_goes_on_by_its_text():
+    record = _name_of("profile", content="Живёт у моря.")
+
+    records, notes = normalize(_answer(record), _named_kinds())
+
+    assert _told(notes) == [(mini.FIELDS_NOT_TAKEN, False, True, "")]
+    assert (records[0].content, records[0].fields) == ("Живёт у моря.", {})
+
+
+@pytest.mark.parametrize("intent", ["correct", "remove_part"])
+def test_only_an_add_gives_the_name(intent):
+    record = {**_name_of("profile"), "intent": intent}
+
+    records, notes = normalize(_answer(record), _named_kinds(["profile.md"]))
+
+    assert records == []
+    assert _told(notes) == [(mini.NOTHING_TO_WRITE, True, False, "")]
+
+
+def test_a_kind_of_one_file_whose_template_has_no_name_takes_none():
+    records, notes = normalize(_answer(_name_of("soul", "Эва")), _named_kinds())
+
+    assert records == []
+    assert _told(notes) == [
+        (mini.FIELDS_NOT_TAKEN, False, True, ""),
+        (mini.NOTHING_TO_WRITE, True, False, ""),
+    ]
+
+
+def test_a_kind_that_is_not_of_one_file_takes_no_name_so():
+    # A kind in a folder whose template has a field called `name`: its add is a text.
+    live = f"{VALUES}/freedom/svoboda.md"
+    record = {"kind": "values", "intent": "add", "target": live, "fields": {"name": "Свобода"}}
+
+    records, notes = normalize(_answer(record), _named_kinds([live]))
+
+    assert records == []
+    assert _told(notes) == [
+        (mini.FIELDS_NOT_TAKEN, False, True, ""),
+        (mini.NOTHING_TO_WRITE, True, False, ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"fields": {"name": "Вит"}, "content": "Живёт у моря."},
+        {"fields": {"name": "Вит", "age": 40}},
+        {"fields": "Вит"},
+        {"name": "Вит"},
+        ["Вит"],
+    ],
+)
+def test_a_text_that_is_an_object_of_another_shape_is_no_text(content):
+    record = {"kind": "profile", "intent": "add", "target": "profile.md", "content": content}
+
+    records, notes = normalize(_answer(record), _named_kinds())
+
+    assert records == []
+    assert _told(notes) == [(mini.NOTHING_TO_WRITE, True, False, "")]
+
+
+@pytest.mark.parametrize("content", [{"fields": {"name": "Виктор"}}, ["Вит"], 7])
+def test_fields_beside_a_text_that_is_no_text_are_not_guessed_about(content):
+    # The form has no `content` at all; with anything there but blanks it is another form.
+    records, notes = normalize(_answer(_name_of("profile", content=content)), _named_kinds())
+
+    assert records == []
+    assert _told(notes) == [(mini.NOTHING_TO_WRITE, True, False, "")]
+
+
+@pytest.mark.parametrize("content", [None, "", "  "])
+def test_a_blank_text_beside_the_name_is_no_text(content):
+    records, notes = normalize(_answer(_name_of("profile", content=content)), _named_kinds())
+
+    assert notes == []
+    assert (records[0].content, records[0].fields) == ("", {"name": "Вит"})
+
+
+def test_a_new_record_of_a_kind_in_a_folder_fills_its_field_called_name_as_any_field():
+    path = f"{VALUES}/freedom/svoboda.md"
+    sent = {"name": "Свобода", "detail": "Ценит свободу."}
+
+    records, notes = normalize(_answer(_filled("values", path, sent)), _named_kinds())
+
+    assert notes == []
+    assert (records[0].intent, records[0].fields) == ("new", sent)

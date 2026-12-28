@@ -1065,3 +1065,48 @@ async def test_no_messages_no_parts(monkeypatch, pauses):
     parts = await _in_parts(_backend(monkeypatch, door), messages=[], **told.all)
 
     assert parts == [] and door.bodies == [] and told.done == []
+
+
+# --- the name of the file's owner comes back as a field ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, name", [("profile", "Вит"), ("identity", "Эва")])
+async def test_the_name_asked_for_by_the_hint_comes_back_as_a_field(
+    monkeypatch, pauses, kind, name
+):
+    # The templates of the kinds have the field the name goes into; the request asks for the name
+    # as a record of its own (TZ-mini 3.3), and the record reaches the caller.
+    assert "name" in GROUPS[kind][kind].fields
+    answer = json.dumps(
+        {
+            "records": [
+                {
+                    "kind": kind,
+                    "intent": "add",
+                    "target": f"{kind}.md",
+                    "ranges": "0",
+                    "fields": {"name": name},
+                },
+                {
+                    "kind": kind,
+                    "intent": "add",
+                    "target": f"{kind}.md",
+                    "ranges": "0-1",
+                    "content": "Был у моря.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    door = Door(answer)
+    answered = await _asked_about(_backend(monkeypatch, door), kind, Held(), unnamed=True)
+
+    assert KINDS[kind].piqnyx_name_hint in door.bodies[0]["messages"][0]["content"]
+    assert answered.notes == []
+    assert [
+        (r.intent, r.address, r.exists, r.content, dict(r.fields)) for r in answered.records
+    ] == [
+        ("add", f"{kind}.md", False, "", {"name": name}),
+        ("add", f"{kind}.md", False, "Был у моря.", {}),
+    ]

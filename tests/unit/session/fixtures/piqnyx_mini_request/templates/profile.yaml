@@ -10,6 +10,10 @@ description: 'Кто этот человек.
 directory: viking://user/{{ user_space }}/memories
 filename_template: profile.md
 fields:
+- name: name
+  type: string
+  description: Имя человека.
+  merge_op: replace
 - name: content
   type: string
   description: Текст профиля.

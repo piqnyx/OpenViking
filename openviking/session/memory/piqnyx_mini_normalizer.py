@@ -78,6 +78,7 @@ FIELD_NOT_IN_FORM = "field_not_in_form"  # a field that is neither a text nor a 
 FIELDS_NOT_TAKEN = "fields_not_taken"  # fields where none are due, or not an object (no rule yet)
 NEW_WITHOUT_FIELDS = "new_without_fields"  # a new record by its text, its kind has fields (no rule)
 CONTENT_NOT_TAKEN = "content_not_taken"  # a text beside the fields of a new record (no rule yet)
+FIELDS_IN_CONTENT = "fields_in_content"  # the name of a file's owner stood inside `content`
 
 _WHOLE_ANSWER = -1  # the number a note has when it is of the answer, not of a record
 _NOTED = 500  # how much of what stands around the answer a note keeps
@@ -149,9 +150,10 @@ class Record:
     `exists` tells whether the file is there already -- the merge then reads it. `ranges` goes on
     as the model sent it when it is a string, read or not («» otherwise); `doubt` -- when it stood
     the rules. A new record of a kind with fields holds them in `fields`, every field of the
-    template, and no `content`: the code makes the file of them. Any other record holds a text --
-    a new one too, when the model sent a text under a key the template has not: the merge makes
-    the file then, of all the model sent.
+    template, and no `content`: the code makes the file of them. An add that gives the name of the
+    owner of a kind's one file holds `fields` of the one key `name` and no `content`: the code lays
+    the name into the file. Any other record holds a text -- a new one too, when the model sent a
+    text under a key the template has not: the merge makes the file then, of all the model sent.
     """
 
     kind: str
@@ -308,7 +310,10 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
     # Only a new record may hold fields, and only as an object; whether its kind has any is known
     # when the path has told the kind.
     among = sent.get("fields") if intent == NEW and isinstance(sent.get("fields"), dict) else None
-    if not text and among is None:
+    # An add may give the name of the owner of a kind's one file as a field of its own; whether
+    # its kind takes one is known when the kind is.
+    name = _name_alone(sent, intent)
+    if not text and among is None and name is None:
         notes.append(Note(NOTHING_TO_WRITE, index, dropped=True))
         return None
     # A key of the record the model put among the fields is the record's, when the record has none
@@ -403,7 +408,11 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         kind = owner.name
     fields: Dict[str, Any] = {}
     as_text = ""
-    if "fields" in sent:
+    if name is not None and owner.file and "name" in owner.fields:
+        fields = {"name": name[0]}
+        if name[1]:
+            notes.append(Note(FIELDS_IN_CONTENT, index))
+    elif "fields" in sent:
         if among is not None and owner.fields:
             fields, as_text = _filled(among, owner, moved, index, notes)
         else:  # not a new record, not an object, or a kind that is written by a text
@@ -435,6 +444,32 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
 def _blank(value: Any) -> bool:
     """Whether a value says nothing: none, or a text of blanks."""
     return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _name_alone(sent: Mapping[Any, Any], intent: str) -> Optional[Tuple[str, bool]]:
+    """The name a record gives as a field of its own, and whether it stood inside `content`.
+
+    While the one file of a kind holds no name, the request asks for the name as an add with
+    `fields` of the one key `name` in place of a text; now and then the model lays that very
+    object inside `content`. None: the record is not of that form -- another action, a text or
+    anything else under `content` beside the fields, another key among them, a name that is not
+    a text with a sign in it. The name goes on as it was sent.
+    """
+    if intent != ADD:
+        return None
+    content = sent.get("content")
+    if "fields" in sent:
+        among, inside = sent["fields"], False
+        if not _blank(content):
+            return None
+    elif isinstance(content, dict) and set(content) == {"fields"}:
+        among, inside = content["fields"], True
+    else:
+        return None
+    if not isinstance(among, dict) or set(among) != {"name"}:
+        return None
+    said = among["name"]
+    return (said, inside) if isinstance(said, str) and said.strip() else None
 
 
 def _filled(

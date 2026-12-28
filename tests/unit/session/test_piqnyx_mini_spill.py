@@ -19,6 +19,13 @@ than the content can explain, a piece nothing is left to cut of, a storage that 
 of ours -- comes back as a chain that fell, with the words of its error, and the other groups go
 on (TZ-mini 7.1, 14.3). Only a cancel and «no one waits for the answer» go up.
 
+The spill itself (`spill`) puts these together in the order TZ-mini 3.3 gives: with both names in
+memory every group is asked at once, the names in its request; with a name missing the profile and
+the card of the assistant are asked first -- the one without a name with the hint about it -- then
+the names are read again and the other groups are asked at once. When every chain fell the spill
+raises, in words of its own and with no cause inside: the step over it judges an error by the
+words of it and of its causes.
+
 The seam: Viking's own loader over the small templates of the samples and over the templates
 Viking ships; Viking's storage over a folder of the test, the files as the storage keeps them;
 the real OpenAI backend over a stand client of the door that answers by what it is asked.
@@ -52,8 +59,15 @@ from openviking.session.memory.piqnyx_mini_talk import talk_of
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.session.piqnyx_parts import RefusedBeyondMeasure
 from openviking.storage.viking_fs import VikingFS
+from openviking.utils import piqnyx_persistence
 from openviking.utils.agfs_utils import RagfsBindingConfig, create_agfs_client
-from openviking.utils.piqnyx_persistence import AnswerNoLongerWanted, answer_wanted_while
+from openviking.utils.model_retry import classify_api_error
+from openviking.utils.piqnyx_persistence import (
+    AnswerNoLongerWanted,
+    answer_wanted_while,
+    curable,
+    refused_for_its_content,
+)
 from openviking_cli.session.user_id import UserIdentifier
 from openviking_cli.utils.config.agfs_config import AGFSConfig
 
@@ -370,6 +384,7 @@ def no_time(monkeypatch):
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", at_once)
+    monkeypatch.setattr(piqnyx_persistence, "_sleep", at_once)
 
 
 @pytest.fixture
@@ -574,3 +589,333 @@ async def test_an_answer_no_one_waits_for_goes_up_and_is_no_fall(monkeypatch, me
             await _chain(_backend(monkeypatch, door), memory, **told.both)
 
     assert told.fell == []
+
+
+# --- the spill: every group about one talk ---
+
+GROUPS = groups_of(OURS.values())
+THE_FIRST = ("identity", "profile")
+THE_REST = tuple(group for group in GROUPS if group not in THE_FIRST)
+NO_RECORDS = '{"records": []}'
+_OWN = (("Обнови профиль человека.", "profile"), ("Образ ассистента.", "identity"))
+_OWN += (("Характер ассистента:", "soul"),)
+
+
+def _group_asked(asked: str) -> str:
+    """The group a request is of, told by its text."""
+    found = re.search(r"Ты отвечаешь только за группу (\w+)", asked)
+    if found:
+        return found.group(1)
+    return next(group for mark, group in _OWN if mark in asked)
+
+
+class Gathering:
+    """The client of the door for a spill: answers by `judge(group, talk)` and holds every
+    request of a wave until all of the wave are in flight -- `waves` are their sizes. A wave that
+    never gathers fails its requests after a short wait."""
+
+    def __init__(self, judge=None, waves=()):
+        self.judge = judge or (lambda group, talk: A_PAGE if group == "life" else NO_RECORDS)
+        self.sizes = list(waves)
+        self.gathered = [asyncio.Event() for _ in self.sizes]
+        self.bodies = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    @property
+    def order(self):
+        return [_group_asked(body["messages"][0]["content"]) for body in self.bodies]
+
+    def asked(self, group: str) -> str:
+        (text,) = [
+            body["messages"][0]["content"]
+            for body in self.bodies
+            if _group_asked(body["messages"][0]["content"]) == group
+        ]
+        return text
+
+    async def _create(self, **body):
+        self.bodies.append(body)
+        number, before = len(self.bodies), 0
+        for size, gathered in zip(self.sizes, self.gathered, strict=True):
+            if number <= before + size:
+                if number == before + size:
+                    gathered.set()
+                try:
+                    await asyncio.wait_for(gathered.wait(), 1)
+                except asyncio.TimeoutError:
+                    pass
+                # Raised after the `except` is left: an error raised inside it would carry the
+                # time-out as its context, and the chain would wait that out as a storm.
+                if not gathered.is_set():
+                    raise AssertionError(f"the wave of {size} requests never gathered")
+                break
+            before += size
+        asked, talk = body["messages"][0]["content"], body["messages"][1]["content"]
+        answer = self.judge(_group_asked(asked), talk)
+        if isinstance(answer, BaseException):
+            raise answer
+        message = SimpleNamespace(content=str(answer), tool_calls=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None
+        )
+
+
+class _Laid:
+    """The memory of the samples in Viking's storage over a folder of the test; `lay` puts a
+    file of the one-file kinds in, as the storage keeps it."""
+
+    def __init__(self, tmp_path):
+        data = tmp_path / "data"
+        self.place = data / "viking" / ACCOUNT / "user" / USER / "memories"
+        shutil.copytree(SAMPLES / "memory" / "full", self.place)
+        agfs = create_agfs_client(
+            RagfsBindingConfig(agfs=AGFSConfig(path=str(data), backend="local"))
+        )
+        self.files = VikingFS(agfs=agfs)
+
+    def lay(self, kind: str, text: str, name: str) -> None:
+        raw = _file(text, kind, name=json.dumps(name, ensure_ascii=False))
+        (self.place / f"{kind}.md").write_text(raw, encoding="utf-8")
+
+
+@pytest.fixture
+def laid(tmp_path):
+    """The memory of the samples with both names in it: «Вит» and «Эва»."""
+    memory = _Laid(tmp_path)
+    memory.lay("profile", "- живёт у моря", "Вит")
+    memory.lay("identity", "- рыжая", "Эва")
+    return memory
+
+
+PROFILE_HELD = Held(whole={"profile": "- живёт у моря"})
+IDENTITY_HELD = Held(whole={"identity": "- рыжая"})
+
+
+async def _spill(vlm, files, schemas=None, messages=TALKED, **how):
+    schemas = OURS.values() if schemas is None else schemas
+    return await spill.spill(vlm, schemas, messages, ROOT, files, CTX, **how)
+
+
+def _of_life(**names) -> str:
+    return request("life", OURS.values(), HELD["life"], ranges=True, days=THE_TALK.table, **names)
+
+
+async def test_with_both_names_every_group_is_asked_at_once(monkeypatch, laid, no_time):
+    door = Gathering(waves=[len(GROUPS)])
+    told = Told()
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, **told.both)
+
+    # One wave: all the groups were in flight together.
+    assert sorted(door.order) == list(GROUPS)
+    assert list(spilt.chains) == list(GROUPS)
+    assert [chain.group for chain in spilt.chains.values()] == list(GROUPS)
+    assert [chain.fell for chain in spilt.chains.values()] == [""] * len(GROUPS)
+    assert (spilt.user, spilt.assistant, spilt.first, spilt.left_out) == ("Вит", "Эва", (), {})
+    # The names are in the request, and no hint about a name is.
+    assert door.asked("life") == _of_life(user="Вит", assistant="Эва")
+    assert door.asked("profile") == request("profile", OURS.values(), PROFILE_HELD, ranges=True)
+    assert door.asked("identity") == request("identity", OURS.values(), IDENTITY_HELD, ranges=True)
+    (part,) = spilt.chains["life"].parts
+    assert [record.address for record in part.answer.records] == [f"{DIARY}/2026/09/20.md"]
+    assert told.refused == told.fell == []
+
+
+@pytest.mark.parametrize("written", [True, False])
+async def test_without_a_name_the_two_files_of_the_names_are_asked_first(
+    monkeypatch, laid, no_time, written
+):
+    laid.lay("profile", "- живёт у моря", "")
+
+    def judge(group, talk):
+        if group == "profile" and written:
+            # What the writing of the files will do with the name the profile gave.
+            laid.lay("profile", "- живёт у моря", "Вит")
+        return A_PAGE if group == "life" else NO_RECORDS
+
+    door = Gathering(judge, waves=[len(THE_FIRST), len(THE_REST)])
+    spilt = await _spill(_backend(monkeypatch, door), laid.files)
+
+    # The first wave is the two alone, the second all the others.
+    assert sorted(door.order[: len(THE_FIRST)]) == list(THE_FIRST)
+    assert sorted(door.order[len(THE_FIRST) :]) == list(THE_REST)
+    assert spilt.first == THE_FIRST and list(spilt.chains) == list(GROUPS)
+    # Each wave gathered: every group of it was in flight with the others, and none fell.
+    assert [chain.fell for chain in spilt.chains.values()] == [""] * len(GROUPS)
+    # The hint goes to the one without a name only.
+    assert door.asked("profile") == request(
+        "profile", OURS.values(), PROFILE_HELD, ranges=True, unnamed=True
+    )
+    assert OURS["profile"].piqnyx_name_hint in door.asked("profile")
+    assert door.asked("identity") == request("identity", OURS.values(), IDENTITY_HELD, ranges=True)
+    # The names are read again after the first wave: what it wrote the others are asked with.
+    user = "Вит" if written else ""
+    assert door.asked("life") == _of_life(user=user, assistant="Эва")
+    assert (spilt.user, spilt.assistant) == (user, "Эва")
+
+
+async def test_without_both_names_both_are_asked_for(monkeypatch, laid, no_time):
+    laid.lay("profile", "- живёт у моря", "")
+    laid.lay("identity", "- рыжая", "")
+    door = Gathering(waves=[len(THE_FIRST), len(THE_REST)])
+    spilt = await _spill(_backend(monkeypatch, door), laid.files)
+
+    for kind, held in (("profile", PROFILE_HELD), ("identity", IDENTITY_HELD)):
+        assert door.asked(kind) == request(kind, OURS.values(), held, ranges=True, unnamed=True)
+    assert door.asked("life") == _of_life()
+    assert (spilt.user, spilt.assistant, spilt.first) == ("", "", THE_FIRST)
+    assert [chain.fell for chain in spilt.chains.values()] == [""] * len(GROUPS)
+
+
+async def test_a_spill_without_the_two_kinds_of_the_names_is_one_wave(monkeypatch, laid, no_time):
+    schemas = [kind for name, kind in OURS.items() if name not in THE_FIRST]
+    door = Gathering(waves=[len(THE_REST)])
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, schemas)
+
+    assert sorted(door.order) == list(THE_REST) == list(spilt.chains)
+    assert (spilt.user, spilt.assistant, spilt.first) == ("", "", ())
+    assert "человек" in door.asked("life") and "«Вит»" not in door.asked("life")
+    assert [chain.fell for chain in spilt.chains.values()] == [""] * len(THE_REST)
+
+
+async def test_a_kind_left_out_is_told_of_and_is_in_no_request(monkeypatch, laid, no_time, journal):
+    shipped = _shipped()
+    door = Gathering(waves=[len(GROUPS)])
+    schemas = [shipped["tools"], *OURS.values(), shipped["skills"]]
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, schemas)
+
+    assert list(spilt.left_out) == ["tools", "skills"] and list(spilt.chains) == list(GROUPS)
+    for kind in ("tools", "skills"):
+        assert [
+            line
+            for level, line, _traced in journal
+            if level == "WARNING" and f"the kind {kind} is left out" in line
+        ]
+    # Not a group of its own, and not a line among the other kinds.
+    assert door.asked("life") == _of_life(user="Вит", assistant="Эва")
+    assert not [body for body in door.bodies if "- tools" in body["messages"][0]["content"]]
+
+
+async def test_a_chain_that_fell_does_not_stop_the_others(monkeypatch, laid, no_time):
+    refusal = DoorAnswer(400, POLICY)
+    door = Gathering(lambda group, talk: refusal if group == "life" else NO_RECORDS)
+    told = Told()
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, **told.both)
+
+    assert "messages refused in one run" in spilt.chains["life"].fell
+    assert [group for group, chain in spilt.chains.items() if chain.fell] == ["life"]
+    assert [len(chain.parts) for group, chain in spilt.chains.items() if group != "life"] == [1] * 7
+    assert [(group, type(error)) for group, error in told.fell] == [("life", RefusedBeyondMeasure)]
+
+
+async def test_when_every_chain_fell_the_spill_raises_in_words_of_its_own(
+    monkeypatch, laid, no_time
+):
+    door = Gathering(lambda group, talk: DoorAnswer(400, POLICY))
+    told = Told()
+    with pytest.raises(spill.EveryChainFell) as raised:
+        await _spill(_backend(monkeypatch, door), laid.files, **told.both)
+
+    error = raised.value
+    assert str(error) == "every group of the mini extraction fell"
+    assert sorted(group for group, _error in told.fell) == list(GROUPS)
+    # The step over the spill judges an error by its words and by its causes: this one is
+    # neither a storm to wait out nor a content to cut, and holds no cause.
+    assert error.__cause__ is None and error.__context__ is None
+    assert curable(error) is None
+    assert not refused_for_its_content(error)
+    assert classify_api_error(error) == "unknown"
+
+
+async def test_every_group_leaves_the_message_out_by_itself(monkeypatch, laid, no_time):
+    refusal = DoorAnswer(400, POLICY)
+    door = Gathering(lambda group, talk: refusal if "яд" in talk else NO_RECORDS)
+    told = Told()
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, **told.both)
+
+    assert sorted((group, name) for group, name, _error in told.refused) == [
+        (group, "m2") for group in GROUPS
+    ]
+    assert [chain.refused for chain in spilt.chains.values()] == [[("m2", str(refusal))]] * 8
+
+
+async def test_no_messages_no_spill(monkeypatch):
+    door = Gathering()
+    spilt = await _spill(_backend(monkeypatch, door), _Broken(RuntimeError("gone")), messages=[])
+
+    assert spilt == spill.Spill() and door.bodies == []
+    assert (spilt.chains, spilt.left_out, spilt.user, spilt.assistant, spilt.first) == (
+        {},
+        {},
+        "",
+        "",
+        (),
+    )
+
+
+@pytest.mark.parametrize("given", [[], ["tools", "skills"]])
+async def test_no_kinds_no_spill(monkeypatch, given):
+    shipped = _shipped()
+    door = Gathering()
+    files = _Broken(RuntimeError("gone"))
+    spilt = await _spill(_backend(monkeypatch, door), files, [shipped[name] for name in given])
+
+    assert spilt.chains == {} and list(spilt.left_out) == given and door.bodies == []
+
+
+async def test_a_message_with_a_peer_is_asked_about_as_any_other(
+    monkeypatch, laid, no_time, journal
+):
+    of_a_peer = Message(
+        id="m8", role="user", parts=[TextPart("Привет от деда.")], peer_id="ded", created_at=None
+    )
+    door = Gathering(waves=[len(GROUPS)])
+    spilt = await _spill(_backend(monkeypatch, door), laid.files, messages=[*TALKED, of_a_peer])
+
+    assert "Привет от деда." in door.bodies[0]["messages"][1]["content"]
+    assert [len(chain.parts) for chain in spilt.chains.values()] == [1] * len(GROUPS)
+    assert [
+        line
+        for level, line, _traced in journal
+        if level == "WARNING" and "1 message" in line and "peer" in line
+    ]
+
+
+async def test_the_spill_tells_what_came_of_it(monkeypatch, laid, no_time, journal):
+    refusal = DoorAnswer(400, POLICY)
+
+    def judge(group, talk):
+        if group == "person":
+            return refusal
+        return refusal if "яд" in talk else A_PAGE if group == "life" else NO_RECORDS
+
+    await _spill(_backend(monkeypatch, Gathering(judge)), laid.files)
+
+    # Eight groups; the pages of the life of three parts; seven messages left out by the groups
+    # that stand, three by the one that fell.
+    assert [line for level, line, _traced in journal if level == "INFO"] == [
+        "mini extraction: 8 groups asked, 3 records, 10 messages left out, 1 groups fell"
+    ]
+
+
+async def test_a_cancel_goes_through_the_spill(monkeypatch, laid, no_time):
+    door = Gathering(lambda group, talk: asyncio.CancelledError() if group == "life" else A_PAGE)
+    with pytest.raises(asyncio.CancelledError):
+        await _spill(_backend(monkeypatch, door), laid.files)
+
+
+async def test_an_answer_no_one_waits_for_stops_the_spill(monkeypatch, laid, no_time):
+    door = Gathering(lambda group, talk: DoorAnswer(503, "The model is overloaded."))
+    told = Told()
+    with answer_wanted_while(lambda: False):
+        with pytest.raises(AnswerNoLongerWanted):
+            await _spill(_backend(monkeypatch, door), laid.files, **told.both)
+
+    assert told.fell == []
+
+
+async def test_names_that_could_not_be_read_stop_the_spill_before_the_door(monkeypatch):
+    door = Gathering()
+    with pytest.raises(RuntimeError, match="the disk is gone"):
+        await _spill(_backend(monkeypatch, door), _Broken(RuntimeError("the disk is gone")))
+
+    assert door.bodies == []

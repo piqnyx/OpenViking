@@ -27,10 +27,22 @@ fell altogether -- more messages refused than the content can explain, a piece n
 cut of, a storage that failed, a fault of ours -- raises nothing: it comes back as a chain that
 fell, with the words of its error and nothing of what it had asked before, and the other groups
 go on (TZ-mini 14.3). Only a cancel and «no one waits for the answer» go up.
+
+The spill. `spill` puts these together in the order of TZ-mini 3.3. With both names in memory
+every group is asked at once, the names in its request. With a name missing the two groups whose
+files hold the names are asked first, at once -- the one without a name with the hint about it;
+then the names are read again, and the other groups are asked at once, with the names if they are
+there by then and by the roles if not. A wave waits for all its chains. When every chain fell,
+the spill raises (`EveryChainFell`), in words of its own and with no cause inside: the step over
+it judges an error by the words of it and of its causes, and a foreign «400» or «timeout» there
+would have it cut every chain or wait without an end; what each chain fell with is in the journal
+and was told to the caller. A message that carries a peer is asked about as any other: a mini
+extraction keeps the user's own memory only (TZ-mini 5.1).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import (
@@ -44,6 +56,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
 )
 
@@ -191,3 +204,116 @@ async def chain_of(
         # An error that says nothing is told by its kind: «» would read as a chain that stands.
         return Chain(group=group, refused=refused, fell=str(error) or type(error).__name__)
     return Chain(group=group, parts=parts, refused=refused)
+
+
+@dataclass(frozen=True)
+class Spill:
+    """What a spill brought: the chains by their groups, in the order of the groups' names.
+
+    `left_out` are the kinds the spill could not ask about, each with the reason. `first` are the
+    groups asked first because a name was missing -- none when both names were there; `user` and
+    `assistant` are the names the other groups were asked with («» -- by the role).
+    """
+
+    chains: Dict[str, Chain] = field(default_factory=dict)
+    left_out: Dict[str, str] = field(default_factory=dict)
+    user: str = ""
+    assistant: str = ""
+    first: Tuple[str, ...] = ()
+
+
+class EveryChainFell(Exception):
+    """Every chain of a spill fell: not the trouble of a group. The words are ours alone and the
+    error holds no cause -- the step judges an error by the words of it and of its causes."""
+
+    def __init__(self) -> None:
+        super().__init__("every group of the mini extraction fell")
+
+
+async def spill(
+    vlm: Any,
+    schemas: Iterable[MemoryTypeSchema],
+    messages: Sequence[Message],
+    root: str,
+    viking_fs: "VikingFS",
+    ctx: "RequestContext",
+    *,
+    on_refused: Optional[OnRefused] = None,
+    on_fell: Optional[OnFell] = None,
+) -> Spill:
+    """Ask every group of kinds about the messages of a session; what came of it.
+
+    `schemas` are the kinds of the extraction, `root` the address of the user's memory.
+    `on_refused` and `on_fell` are told what the chains tell (`chain_of`). No messages or no kind
+    the groups know -- nothing is read and no one is asked. Raises `EveryChainFell` when every
+    chain fell, whatever the reading of the names raises, a cancel and `AnswerNoLongerWanted`.
+    """
+    if not messages:
+        return Spill()
+    taken, left_out = known_to_the_groups(schemas)
+    for name, reason in left_out.items():
+        logger.warning("mini extraction: the kind %s is left out of the spill: %s", name, reason)
+    groups = groups_of(taken)
+    if not groups:
+        return Spill(left_out=left_out)
+    with_a_peer = sum(1 for message in messages if getattr(message, "peer_id", None))
+    if with_a_peer:
+        logger.warning(
+            "mini extraction: %d message(s) carry a peer; they are asked about as the user's own",
+            with_a_peer,
+        )
+    kinds = {name: kind for of_a_group in groups.values() for name, kind in of_a_group.items()}
+    done: Dict[str, Chain] = {}
+
+    async def wave(asked: Sequence[str], user: str, assistant: str, unnamed: Set[str]) -> None:
+        """The chains of these groups, all at once; the wave waits for every one of them."""
+        chains = await asyncio.gather(
+            *(
+                chain_of(
+                    vlm,
+                    group,
+                    taken,
+                    messages,
+                    root,
+                    viking_fs,
+                    ctx,
+                    user,
+                    assistant,
+                    group in unnamed,
+                    on_refused=on_refused,
+                    on_fell=on_fell,
+                )
+                for group in asked
+            ),
+            return_exceptions=True,
+        )
+        for chain in chains:
+            if isinstance(chain, BaseException):  # a cancel, or no one waits for the answer
+                raise chain
+            done[chain.group] = chain
+
+    user, assistant = await names_of(kinds, root, viking_fs, ctx)
+    first: Tuple[str, ...] = ()
+    if not (user and assistant):
+        # The first time (TZ-mini 3.3): the two whose files hold the names, then the names anew.
+        first = tuple(group for group in groups if group in (USER_KIND, ASSISTANT_KIND))
+    if first:
+        unnamed = {
+            kind for kind, name in ((USER_KIND, user), (ASSISTANT_KIND, assistant)) if not name
+        }
+        await wave(first, user, assistant, unnamed)
+        user, assistant = await names_of(kinds, root, viking_fs, ctx)
+    await wave([group for group in groups if group not in first], user, assistant, set())
+
+    chains = {group: done[group] for group in groups}
+    fell = [group for group, chain in chains.items() if chain.fell]
+    logger.info(
+        "mini extraction: %d groups asked, %d records, %d messages left out, %d groups fell",
+        len(chains),
+        sum(len(part.answer.records) for chain in chains.values() for part in chain.parts),
+        sum(len(chain.refused) for chain in chains.values()),
+        len(fell),
+    )
+    if len(fell) == len(chains):
+        raise EveryChainFell()
+    return Spill(chains=chains, left_out=left_out, user=user, assistant=assistant, first=first)

@@ -1110,3 +1110,36 @@ async def test_the_name_asked_for_by_the_hint_comes_back_as_a_field(
         ("add", f"{kind}.md", False, "", {"name": name}),
         ("add", f"{kind}.md", False, "Был у моря.", {}),
     ]
+
+
+# --- what was asked rides with the answer ---
+
+
+@pytest.mark.asyncio
+async def test_the_answer_carries_the_request_and_the_talk_as_they_went(monkeypatch, pauses):
+    door = Door(GOOD)
+    answered = await _ask(_backend(monkeypatch, door))
+
+    # For whoever tells of the spill afterwards: the two messages the door got, not rebuilt ones.
+    assert (answered.asked, answered.talk) == (REQUEST, TALK)
+    assert [message["content"] for message in door.bodies[0]["messages"]] == [
+        answered.asked,
+        answered.talk,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_question_made_of_messages_carries_what_it_made(monkeypatch, pauses):
+    door = Door(OF_LIFE)
+    answered = await _asked_about(_backend(monkeypatch, door), user="Вит", assistant="Эва")
+
+    assert answered.talk == THE_TALK.text
+    assert answered.asked == door.bodies[0]["messages"][0]["content"]
+    assert "«Вит»" in answered.asked
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_no_messages_carries_no_question(monkeypatch, pauses):
+    answered = await _asked_about(_backend(monkeypatch, Door(OF_LIFE)), messages=[])
+
+    assert (answered.asked, answered.talk) == ("", "")

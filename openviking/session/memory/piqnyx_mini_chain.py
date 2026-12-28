@@ -91,11 +91,15 @@ _CUT = "mini extraction: the model's answer could not be used (length)"
 @dataclass(frozen=True)
 class Answer:
     """What a group answered: the text as the model sent it, the records that passed the rules
-    and the notes of what the rules mended or threw away."""
+    and the notes of what the rules mended or threw away. `asked` and `talk` are the two messages
+    the answer is to, as they went -- for whoever tells of the spill afterwards; «» when no one
+    was asked."""
 
     text: str
     records: List[Record]
     notes: List[Note]
+    asked: str = ""
+    talk: str = ""
 
 
 @dataclass(frozen=True)
@@ -153,7 +157,7 @@ async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> An
         raise AnswerCutAtTheLimit(_CUT)
     text = answer if isinstance(answer, str) else (getattr(answer, "content", None) or "")
     records, notes = normalize(text, shown)
-    return Answer(text=text, records=records, notes=notes)
+    return Answer(text=text, records=records, notes=notes, asked=request, talk=talk)
 
 
 async def asking_again(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> Answer:

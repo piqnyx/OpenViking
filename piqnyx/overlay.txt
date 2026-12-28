@@ -8,6 +8,7 @@ openviking/session/memory/memory_updater.py
 openviking/session/memory/piqnyx_answer_shape.py
 openviking/session/memory/piqnyx_batch_ranges.py
 openviking/session/memory/piqnyx_mini_chain.py
+openviking/session/memory/piqnyx_mini_dump.py
 openviking/session/memory/piqnyx_mini_groups.py
 openviking/session/memory/piqnyx_mini_held.py
 openviking/session/memory/piqnyx_mini_normalizer.py

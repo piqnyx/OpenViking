@@ -50,6 +50,7 @@ from openviking.message import Message, TextPart
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.prompts.manager import PromptManager
 from openviking.server.identity import RequestContext, Role
+from openviking.session.memory import piqnyx_mini_dump as dump
 from openviking.session.memory import piqnyx_mini_spill as spill
 from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
 from openviking.session.memory.memory_updater import ExtractContext
@@ -919,3 +920,54 @@ async def test_names_that_could_not_be_read_stop_the_spill_before_the_door(monke
         await _spill(_backend(monkeypatch, door), _Broken(RuntimeError("the disk is gone")))
 
     assert door.bodies == []
+
+
+# --- what a spill brought, laid as a file ---
+
+
+async def test_what_a_spill_brought_is_laid_as_a_file_to_read(monkeypatch, laid, no_time):
+    refusal = DoorAnswer(400, POLICY)
+
+    def judge(group, talk):
+        if group == "person":
+            return refusal
+        return refusal if "яд" in talk else A_PAGE if group == "life" else NO_RECORDS
+
+    laid.lay("profile", "- живёт у моря", "")
+    door = Gathering(judge)
+    shipped = _shipped()
+    spilt = await _spill(
+        _backend(monkeypatch, door), laid.files, [*OURS.values(), shipped["tools"]]
+    )
+    folder = f"viking://user/{USER}/sessions/s1/history/archive_001"
+
+    uri = await dump.lay(spilt, folder, laid.files, CTX)
+    told = json.loads(await laid.files.read_file(uri, ctx=CTX))
+
+    assert uri == f"{folder}/mini_extraction.json"
+    assert told["names"] == {"user": "", "assistant": "Эва"}
+    assert told["first"] == list(THE_FIRST) and list(told["left_out"]) == ["tools"]
+    assert list(told["groups"]) == list(GROUPS)
+    # Every request in the file is one the door got, to the letter, and every talk too.
+    asked = [part["asked"] for group in told["groups"].values() for part in group["parts"]]
+    assert asked and set(asked) <= {body["messages"][0]["content"] for body in door.bodies}
+    assert set(told["talks"]) <= {body["messages"][1]["content"] for body in door.bodies}
+    assert OURS["profile"].piqnyx_name_hint in told["groups"]["profile"]["parts"][0]["asked"]
+    # The chain of the life was cut around the message the door would not read.
+    life = told["groups"]["life"]
+    assert [part["messages"] for part in life["parts"]] == [["m0", "m1"], ["m3"], _ids(TALKED[4:])]
+    assert life["refused"] == [{"message": "m2", "reason": str(refusal)}]
+    assert [told["talks"][part["talk"]] for part in life["parts"]] == [
+        talk_of(ExtractContext(list(part)).messages).text
+        for part in (TALKED[:2], TALKED[3:4], TALKED[4:])
+    ]
+    assert [[record["address"] for record in part["records"]] for part in life["parts"]] == [
+        [f"{DIARY}/2026/09/20.md"],
+        [f"{DIARY}/2026/09/20.md"],
+        [f"{DIARY}/2026/09/21.md"],
+    ]
+    assert life["parts"][0]["answer"] == A_PAGE
+    # The group that fell tells why and what it had left out before.
+    person = told["groups"]["person"]
+    assert "messages refused in one run" in person["fell"] and person["parts"] == []
+    assert [left["message"] for left in person["refused"]] == ["m0", "m1", "m2"]

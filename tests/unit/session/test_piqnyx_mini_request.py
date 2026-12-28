@@ -325,13 +325,29 @@ def test_a_group_with_a_request_of_its_own_passes_on_that_the_name_is_not_there(
     assert asked == _unnamed(sample)
 
 
+def test_the_hints_about_the_name_are_the_ones_that_were_measured():
+    # The name comes as a record of its own, with a field: the code lays it into the file with no
+    # merge (TZ-mini 3.3; proba-2512n).
+    assert templates()["profile"].piqnyx_name_hint == (
+        "Имени человека в профиле ещё нет. Имя — только то, как к нему обращаются в самих репликах "
+        "или как он сам себя назвал. Подпись отправителя в служебных строках и шапках сообщений — "
+        "не имя, даже если другого имени в переписке нет; полное имя по краткому не достраивай; "
+        "ласковые прозвища и шутливые клички именем не считай. Нашлось такое имя — отдай его "
+        'отдельной записью, где вместо content стоит "fields": {"name": "<имя>"}: только само имя, '
+        "буква в букву, как оно там написано, без пояснений и дат; отдельной строкой в content имя "
+        "не пиши. Не нашлось — такой записи не делай."
+    )
+    assert templates()["identity"].piqnyx_name_hint == (
+        "Имени ассистента в карточке ещё нет: если он назвался сам или человек его назвал, отдай "
+        'имя отдельной записью, где вместо content стоит "fields": {"name": "<имя>"}: только само '
+        "имя, без пояснений. Ласковые прозвища и шутливые клички именем не считай. Отдельной "
+        "строкой в content имя не пиши."
+    )
+
+
 def test_the_hint_stands_right_after_the_file_with_an_empty_line_between():
     hint = templates()["identity"].piqnyx_name_hint
 
-    assert hint == (
-        "Имени ассистента в карточке ещё нет: если он назвался сам или человек его назвал, "
-        "запиши имя."
-    )
     assert f"Файл сейчас:\n# Эва\n\nРыжая, с веснушками.\n\n{hint}\n" in _asked(
         "identity", unnamed=True
     )

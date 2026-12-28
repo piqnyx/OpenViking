@@ -19,21 +19,54 @@ field `name` of its card (`identity`); the fields are kept in the hidden block o
 file, no such field -- the profile as it was kept before the field -- or an empty field: no name,
 and the side is called by its role. A reading that failed in any other way goes up to the caller:
 taken for «no name», it would send the spill the way of the first time without a word.
+
+The chain of a group. `chain_of` reads what memory holds for the group and asks the group about
+the talk in the parts the door takes (`piqnyx_mini_chain.asked_in_parts`). The trouble of a group
+is its own (TZ-mini 7.1): a message the door will not read is left out and told of; a chain that
+fell altogether -- more messages refused than the content can explain, a piece nothing is left to
+cut of, a storage that failed, a fault of ours -- raises nothing: it comes back as a chain that
+fell, with the words of its error and nothing of what it had asked before, and the other groups
+go on (TZ-mini 14.3). Only a cancel and «no one waits for the answer» go up.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Tuple
+import logging
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
+from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
-from openviking.session.memory.piqnyx_mini_groups import place_of
+from openviking.session.memory.piqnyx_mini_chain import Part, asked_in_parts
+from openviking.session.memory.piqnyx_mini_groups import groups_of, place_of
+from openviking.session.memory.piqnyx_mini_held import held_of
 from openviking.session.memory.piqnyx_mini_normalizer import Kind
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
+from openviking.utils.piqnyx_persistence import AnswerNoLongerWanted
 from openviking_cli.exceptions import NotFoundError
 
 if TYPE_CHECKING:
     from openviking.server.identity import RequestContext
     from openviking.storage.viking_fs import VikingFS
+
+logger = logging.getLogger(__name__)
+
+# A message of a group's talk the door would not read, and the error it was refused with.
+OnRefused = Callable[[str, Message, BaseException], Awaitable[None]]
+# A group whose chain fell altogether, and the error it fell with.
+OnFell = Callable[[str, BaseException], Awaitable[None]]
 
 # The kinds whose one file holds the name of a side of the talk (TZ-mini 3.3).
 USER_KIND = "profile"
@@ -88,3 +121,73 @@ async def _name_in(
         return ""
     name = MemoryFileUtils.read(raw).extra_fields.get(_NAME)
     return name.strip() if isinstance(name, str) else ""
+
+
+@dataclass(frozen=True)
+class Chain:
+    """What the chain of a group brought of a talk.
+
+    `parts` are the parts of the talk it asked about, each with its answer; `refused` the messages
+    it left out, each with the words of the refusal. `fell` are the words of the error the chain
+    fell with altogether -- «» when it did not; a chain that fell brings no parts.
+    """
+
+    group: str
+    parts: List[Part] = field(default_factory=list)
+    refused: List[Tuple[str, str]] = field(default_factory=list)
+    fell: str = ""
+
+
+async def chain_of(
+    vlm: Any,
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    messages: Sequence[Message],
+    root: str,
+    viking_fs: "VikingFS",
+    ctx: "RequestContext",
+    user: str = "",
+    assistant: str = "",
+    unnamed: bool = False,
+    *,
+    on_refused: Optional[OnRefused] = None,
+    on_fell: Optional[OnFell] = None,
+) -> Chain:
+    """The chain of a group in a spill: what memory holds for the group is read, the group is
+    asked about the messages in the parts the door takes, and what came of it is given back.
+
+    `every` are all the kinds of the spill, `root` the address of the user's memory, `user` and
+    `assistant` the names of the sides, `unnamed` says that the one file of the group holds no
+    name yet. `on_refused` is told of every message left out, `on_fell` of the chain's fall; a
+    fall that could not be told of is a fall all the same. Raises only a cancel and
+    `AnswerNoLongerWanted`.
+    """
+    every = list(every)
+    refused: List[Tuple[str, str]] = []
+
+    async def left_out(message: Message, error: BaseException) -> None:
+        refused.append((message.id, str(error)))
+        if on_refused is not None:
+            await on_refused(group, message, error)
+
+    try:
+        held = await held_of(groups_of(every).get(group, {}), root, viking_fs, ctx)
+        parts = await asked_in_parts(
+            vlm, group, every, held, messages, user, assistant, unnamed, on_refused=left_out
+        )
+    except AnswerNoLongerWanted:
+        raise
+    except Exception as error:
+        logger.exception(
+            "mini extraction of %s fell; the group is left out of this spill: %s", group, error
+        )
+        if on_fell is not None:
+            try:
+                await on_fell(group, error)
+            except Exception as trouble:
+                logger.warning(
+                    "mini extraction of %s: its fall could not be told of: %s", group, trouble
+                )
+        # An error that says nothing is told by its kind: «» would read as a chain that stands.
+        return Chain(group=group, refused=refused, fell=str(error) or type(error).__name__)
+    return Chain(group=group, parts=parts, refused=refused)

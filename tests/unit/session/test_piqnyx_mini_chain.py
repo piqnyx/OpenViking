@@ -191,12 +191,19 @@ def pauses(monkeypatch, waits):
 
 @pytest.fixture
 def journal():
-    """What the chain writes into its journal."""
-    lines = []
+    """What the chain writes into its journal; `journal.loud` -- the lines of a warning and up."""
+
+    class Lines(list):
+        loud: list
+
+    lines = Lines()
+    lines.loud = []
 
     class Keeper(logging.Handler):
         def emit(self, record):
             lines.append(record.getMessage())
+            if record.levelno >= logging.WARNING:
+                lines.loud.append(record.getMessage())
 
     keeper = Keeper(level=logging.DEBUG)
     logger = logging.getLogger(chain.__name__)
@@ -253,6 +260,41 @@ async def test_the_body_is_the_one_the_probes_were_measured_with(monkeypatch, wa
             "extra_body": {"reasoning_effort": "high"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_record_thrown_away_is_told_in_the_journal(monkeypatch, waits, journal):
+    # Of four records one passes as it is, one is mended (a folder the list has not goes to
+    # «other»), two are thrown away: a path under no kind of the group, and no text to write.
+    mended = {**OWN_WAY, "path": f"{VALUES}/courage/brave.md"}
+    wordless = {**OWN_WAY, "path": f"{VALUES}/freedom/silent.md", "content": " "}
+    answer = json.dumps({"records": [OWN_WAY, NOWHERE, mended, wordless]}, ensure_ascii=False)
+
+    answered = await _ask(_backend(monkeypatch, Door(answer)))
+
+    assert [record.address for record in answered.records] == [
+        f"{VALUES}/freedom/own_way.md",
+        f"{VALUES}/other/brave.md",
+    ]
+    # A line for each record thrown away: the group, the number the record has in the answer
+    # (the one the notes carry), the rule, and what the model sent where the rule kept it. The
+    # text of the record is not there. Of the record that was mended there is no line. The lines
+    # are warnings: a journal that keeps no talk of the work keeps them.
+    assert [line for line in journal.loud if "thrown away" in line] == [
+        f"mini extraction of {GROUP}: record 1 of the answer was thrown away (no_place): "
+        "life/chronology/diary/2026/09/02.md",
+        f"mini extraction of {GROUP}: record 3 of the answer was thrown away (nothing_to_write)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_nothing_thrown_away_writes_no_such_line(monkeypatch, waits, journal):
+    answer = json.dumps({"records": [OWN_WAY]}, ensure_ascii=False)
+
+    await _ask(_backend(monkeypatch, Door(answer)))
+    await _ask(_backend(monkeypatch, Door(NO_RECORDS)))
+
+    assert [line for line in journal if "thrown away" in line] == []
 
 
 @pytest.mark.asyncio

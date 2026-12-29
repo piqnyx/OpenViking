@@ -157,7 +157,25 @@ async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> An
         raise AnswerCutAtTheLimit(_CUT)
     text = answer if isinstance(answer, str) else (getattr(answer, "content", None) or "")
     records, notes = normalize(text, shown)
+    _tell_of_the_thrown(group, notes)
     return Answer(text=text, records=records, notes=notes, asked=request, talk=talk)
+
+
+def _tell_of_the_thrown(group: str, notes: Iterable[Note]) -> None:
+    """A line of the journal for every record the rules threw away (TZ-mini 6.1, 9.1): the group,
+    the number the record has in the answer -- the one its note carries -- the rule, and what the
+    model sent where the rule kept it. The text of the record is not written.
+    """
+    for note in notes:
+        if not note.dropped:
+            continue
+        logger.warning(
+            "mini extraction of %s: record %d of the answer was thrown away (%s)%s",
+            group,
+            note.index,
+            note.rule,
+            f": {note.was}" if note.was else "",
+        )
 
 
 async def asking_again(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> Answer:

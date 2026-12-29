@@ -308,9 +308,16 @@ async def spill(
     chains = {group: done[group] for group in groups}
     fell = [group for group, chain in chains.items() if chain.fell]
     logger.info(
-        "mini extraction: %d groups asked, %d records, %d messages left out, %d groups fell",
+        "mini extraction: %d groups asked, %d records, %d thrown away, %d messages left out, "
+        "%d groups fell",
         len(chains),
         sum(len(part.answer.records) for chain in chains.values() for part in chain.parts),
+        sum(
+            note.dropped
+            for chain in chains.values()
+            for part in chain.parts
+            for note in part.answer.notes
+        ),
         sum(len(chain.refused) for chain in chains.values()),
         len(fell),
     )

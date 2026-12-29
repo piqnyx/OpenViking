@@ -894,7 +894,28 @@ async def test_the_spill_tells_what_came_of_it(monkeypatch, laid, no_time, journ
     # Eight groups; the pages of the life of three parts; seven messages left out by the groups
     # that stand, three by the one that fell.
     assert [line for level, line, _traced in journal if level == "INFO"] == [
-        "mini extraction: 8 groups asked, 3 records, 10 messages left out, 1 groups fell"
+        "mini extraction: 8 groups asked, 3 records, 0 thrown away, 10 messages left out, "
+        "1 groups fell"
+    ]
+
+
+async def test_the_spill_counts_the_records_the_rules_threw_away(
+    monkeypatch, laid, no_time, journal
+):
+    # The life answers with a page and with a record whose path lies under no kind of the group.
+    page = json.loads(A_PAGE)["records"][0]
+    stray = {**page, "path": "nowhere/at/all.md"}
+    with_a_stray = json.dumps({"records": [page, stray, stray]}, ensure_ascii=False)
+
+    def judge(group, talk):
+        return with_a_stray if group == "life" else NO_RECORDS
+
+    spilt = await _spill(_backend(monkeypatch, Gathering(judge)), laid.files)
+
+    assert [len(part.answer.records) for part in spilt.chains["life"].parts] == [1]
+    assert [line for level, line, _traced in journal if level == "INFO"] == [
+        "mini extraction: 8 groups asked, 1 records, 2 thrown away, 0 messages left out, "
+        "0 groups fell"
     ]
 
 

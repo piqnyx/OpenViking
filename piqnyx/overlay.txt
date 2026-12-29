@@ -27,6 +27,7 @@ openviking/session/memory/utils/json_parser.py
 openviking/session/memory/utils/messages.py
 openviking/session/memory/utils/streaming_batcher.py
 openviking/session/piqnyx_mini_compressor.py
+openviking/session/piqnyx_mini_told.py
 openviking/session/piqnyx_parts.py
 openviking/session/session.py
 openviking/utils/piqnyx_persistence.py

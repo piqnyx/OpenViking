@@ -12,7 +12,8 @@ Everything else is Viking's and is inherited as it is: the fast path of a traini
 training, the skills of a session, the journal of the archive. Which kinds a commit may write is
 decided as Viking decides it -- the enabled kinds of the user's stage, of those the commit allows
 -- and the model is the one of the settings. A mini extraction keeps the user's own memory only
-(TZ-mini 5.1): a commit with that memory off asks no one. The files Viking makes beforehand for
+(TZ-mini 5.1): a commit with that memory off asks no one. The troubles of the chains are told to
+whoever the caller left in the context (`piqnyx_mini_told`). The files Viking makes beforehand for
 kinds with a first value (`initialize_memory_files`) are not made here: making a file is the
 writing's business.
 """
@@ -29,6 +30,7 @@ from openviking.session.compressor_v3 import SessionCompressorV3, _V3ExtractionR
 from openviking.session.memory.memory_type_registry import create_default_registry
 from openviking.session.memory.piqnyx_mini_dump import lay
 from openviking.session.memory.piqnyx_mini_spill import spill
+from openviking.session.piqnyx_mini_told import told
 from openviking.storage.viking_fs import get_viking_fs
 from openviking_cli.utils.config import get_openviking_config
 
@@ -82,7 +84,12 @@ class MiniCompressor(SessionCompressorV3):
         ]
         vlm = get_openviking_config().vlm.get_vlm_instance()
         root = f"viking://user/{user_space_fragment(ctx)}/memories"
-        spilt = await spill(vlm, schemas, messages, root, viking_fs, ctx)
+        # Whoever called -- the session's step -- may have left in the context whom the chains
+        # tell of a message left out and of a group that fell; no one, outside a step.
+        on_refused, on_fell = told()
+        spilt = await spill(
+            vlm, schemas, messages, root, viking_fs, ctx, on_refused=on_refused, on_fell=on_fell
+        )
         if archive_uri:
             await lay(spilt, archive_uri, viking_fs, ctx)
         else:

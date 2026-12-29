@@ -25,6 +25,7 @@ from openviking.session.memory.constants import (
     EXECUTION_MEMORY_TYPES,
 )
 from openviking.session.memory_policy import MemoryPolicy
+from openviking.session.piqnyx_mini_told import chains_tell
 from openviking.session.piqnyx_parts import run_in_parts
 from openviking.session.retention import (
     RETENTION_MODE_TURN_BUDGET,
@@ -2629,6 +2630,49 @@ class Session:
 
                         return tell
 
+                    # piqnyx (TZ-mini 14.3): the chains of a spill of mini extractions live
+                    # through their own troubles and let none out; they tell of them here, and
+                    # the archive keeps a record of each with its group -- a message a group
+                    # left out where such messages were written before, a group that fell
+                    # beside them.
+                    async def _tell_of_a_chains_refusal(
+                        group: str, message: Message, error: Any
+                    ) -> None:
+                        await _tell_stage(
+                            f"long_term_memory_extraction ({group}): message {message.id} "
+                            f"refused by the door ({error}); left out, it stays in the archive"
+                        )
+                        await self._merge_archive_meta(
+                            archive_uri,
+                            {},
+                            append_to={
+                                "refused_messages": {
+                                    "step": "long_term_memory_extraction",
+                                    "group": group,
+                                    "message_id": message.id,
+                                    "reason": str(error),
+                                }
+                            },
+                        )
+
+                    async def _tell_of_a_chains_fall(group: str, error: Any) -> None:
+                        reason = str(error) or type(error).__name__
+                        await _tell_stage(
+                            f"long_term_memory_extraction ({group}): the group fell ({reason}); "
+                            f"left out of this archive"
+                        )
+                        await self._merge_archive_meta(
+                            archive_uri,
+                            {},
+                            append_to={
+                                "fallen_chains": {
+                                    "step": "long_term_memory_extraction",
+                                    "group": group,
+                                    "reason": reason,
+                                }
+                            },
+                        )
+
                     async def _run_recorded_memory_step(
                         operation_name: str,
                         step: str,
@@ -2750,19 +2794,28 @@ class Session:
                                 # surface so _run_retryable_phase2_step can retry them
                                 # (and so a final failure is recorded as a skipped
                                 # archive instead of silently dropping the memory).
-                                return await self._session_compressor.extract_long_term_memories(
-                                    messages=part,
-                                    user=self.user,
-                                    session_id=self.session_id,
-                                    ctx=self.ctx,
-                                    strict_extract_errors=True,
-                                    latest_archive_overview=latest_archive_overview,
-                                    archive_uri=archive_uri,
-                                    allowed_memory_types=long_term_memory_types,
-                                    agent_evolution_enabled=agent_evolution_enabled,
-                                    allow_self_memory=self_memory_enabled,
-                                    allowed_peer_ids=allowed_peer_ids,
-                                )
+                                # piqnyx (TZ-mini 14.3): whom the chains of a spill tell of
+                                # their troubles is left in the context for the time of the
+                                # call; the call itself is Viking's.
+                                with chains_tell(
+                                    on_refused=_tell_of_a_chains_refusal,
+                                    on_fell=_tell_of_a_chains_fall,
+                                ):
+                                    return (
+                                        await self._session_compressor.extract_long_term_memories(
+                                            messages=part,
+                                            user=self.user,
+                                            session_id=self.session_id,
+                                            ctx=self.ctx,
+                                            strict_extract_errors=True,
+                                            latest_archive_overview=latest_archive_overview,
+                                            archive_uri=archive_uri,
+                                            allowed_memory_types=long_term_memory_types,
+                                            agent_evolution_enabled=agent_evolution_enabled,
+                                            allow_self_memory=self_memory_enabled,
+                                            allowed_peer_ids=allowed_peer_ids,
+                                        )
+                                    )
 
                             extraction_tasks.append(
                                 _run_recorded_memory_step(

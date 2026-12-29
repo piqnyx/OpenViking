@@ -1518,10 +1518,18 @@ class Session:
             try:
                 content = await self._viking_fs.read_file(f"{archive_uri}/.meta.json", ctx=self.ctx)
                 parsed = json.loads(content)
+            except Exception as exc:
+                # piqnyx (TZ-mini 14.3, шаг М2): only «no file yet» starts the file anew. Upstream
+                # took any failure for it and wrote over what the archive kept -- the plan of the
+                # retention, the marks of the steps done, the messages left out: a storage that
+                # failed for a moment, or a file broken in the middle of a write, wiped them all.
+                # Anything else goes up as it came, as a write that failed here does, and the
+                # file is left as it was (the base reads the session's own `.meta.json` so).
+                if not _is_storage_not_found(exc):
+                    raise
+            else:
                 if isinstance(parsed, dict):
                     meta = parsed
-            except Exception:
-                pass
             meta.update(updates)
             # piqnyx (PLAN-gorizont 3ж): a record appended to a list field under the same
             # lock, so two steps skipping turns at once lose none of their records.

@@ -25,7 +25,7 @@ from openviking import AsyncOpenViking  # noqa: F401
 from openviking.message import Message, TextPart
 from openviking.server.identity import RequestContext, Role
 from openviking.session.memory import piqnyx_mini_dump as dump
-from openviking.session.memory.piqnyx_mini_chain import Answer, Part
+from openviking.session.memory.piqnyx_mini_chain import Answer, Part, Unread
 from openviking.session.memory.piqnyx_mini_normalizer import Note, Record
 from openviking.session.memory.piqnyx_mini_spill import Chain, Spill
 from openviking.storage.viking_fs import VikingFS
@@ -80,6 +80,10 @@ SPILT = Spill(
                 Part([said(3)], answer("Запрос life", RIGHT, "ответ 2", [], [DROPPED])),
             ],
             refused=[("m2", "The request was blocked by the content policy.")],
+            unread=[
+                Unread(text="Не буду.", why="not the form", messages=("m0", "m1", "m2", "m3")),
+                Unread(text='{"records": [{"kind"', why="cut at the limit", messages=("m2",)),
+            ],
         ),
         "person": Chain(
             group="person",
@@ -194,8 +198,20 @@ def test_the_messages_left_out_and_the_fall_of_a_chain_are_told():
             {"message": "m1", "reason": "отказ"},
             {"message": "m2", "reason": "отказ"},
         ],
+        "unread": [],
         "parts": [],
     }
+
+
+def test_the_answers_that_were_not_taken_are_told_whole():
+    groups = laid()["groups"]
+
+    # What the model said, why it was not taken, and of which messages it was asked.
+    assert groups["life"]["unread"] == [
+        {"messages": ["m0", "m1", "m2", "m3"], "why": "not the form", "answer": "Не буду."},
+        {"messages": ["m2"], "why": "cut at the limit", "answer": '{"records": [{"kind"'},
+    ]
+    assert groups["soul"]["unread"] == []
 
 
 def test_the_text_is_json_a_human_can_read_and_the_same_every_time():

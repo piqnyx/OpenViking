@@ -62,7 +62,7 @@ from typing import (
 
 from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
-from openviking.session.memory.piqnyx_mini_chain import Part, asked_in_parts
+from openviking.session.memory.piqnyx_mini_chain import Part, Unread, asked_in_parts
 from openviking.session.memory.piqnyx_mini_groups import groups_of, place_of
 from openviking.session.memory.piqnyx_mini_held import held_of
 from openviking.session.memory.piqnyx_mini_normalizer import Kind
@@ -142,13 +142,16 @@ class Chain:
 
     `parts` are the parts of the talk it asked about, each with its answer; `refused` the messages
     it left out, each with the words of the refusal. `fell` are the words of the error the chain
-    fell with altogether -- «» when it did not; a chain that fell brings no parts.
+    fell with altogether -- «» when it did not; a chain that fell brings no parts. `unread` are
+    the answers the chain did not take -- cut at the limit, or not the form -- whether it stands
+    or fell.
     """
 
     group: str
     parts: List[Part] = field(default_factory=list)
     refused: List[Tuple[str, str]] = field(default_factory=list)
     fell: str = ""
+    unread: List[Unread] = field(default_factory=list)
 
 
 async def chain_of(
@@ -177,6 +180,7 @@ async def chain_of(
     """
     every = list(every)
     refused: List[Tuple[str, str]] = []
+    unread: List[Unread] = []
 
     async def left_out(message: Message, error: BaseException) -> None:
         refused.append((message.id, str(error)))
@@ -186,7 +190,16 @@ async def chain_of(
     try:
         held = await held_of(groups_of(every).get(group, {}), root, viking_fs, ctx)
         parts = await asked_in_parts(
-            vlm, group, every, held, messages, user, assistant, unnamed, on_refused=left_out
+            vlm,
+            group,
+            every,
+            held,
+            messages,
+            user,
+            assistant,
+            unnamed,
+            on_refused=left_out,
+            unread=unread,
         )
     except AnswerNoLongerWanted:
         raise
@@ -202,8 +215,10 @@ async def chain_of(
                     "mini extraction of %s: its fall could not be told of: %s", group, trouble
                 )
         # An error that says nothing is told by its kind: «» would read as a chain that stands.
-        return Chain(group=group, refused=refused, fell=str(error) or type(error).__name__)
-    return Chain(group=group, parts=parts, refused=refused)
+        return Chain(
+            group=group, refused=refused, fell=str(error) or type(error).__name__, unread=unread
+        )
+    return Chain(group=group, parts=parts, refused=refused, unread=unread)
 
 
 @dataclass(frozen=True)

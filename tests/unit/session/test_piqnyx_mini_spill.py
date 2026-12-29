@@ -508,6 +508,26 @@ async def test_a_chain_that_fell_comes_back_as_one_that_fell(monkeypatch, memory
     ] == [("ERROR", True)]
 
 
+async def test_a_chain_keeps_the_answers_it_did_not_take(monkeypatch, memory, no_time):
+    in_words = "Не буду отвечать."
+    door = Judging(lambda asked, talk: in_words if "яд" in talk else A_PAGE)
+    chain = await _chain(_backend(monkeypatch, door), memory)
+
+    # The chain stands: the message is left out, and the answers that led to it are there.
+    assert chain.fell == "" and [name for name, _words in chain.refused] == ["m2"]
+    assert chain.unread and all(item.text == in_words for item in chain.unread)
+    assert chain.unread[0].messages == tuple(_ids(TALKED)) and chain.unread[-1].messages == ("m2",)
+
+
+async def test_a_chain_that_fell_keeps_the_answers_it_did_not_take(monkeypatch, memory, no_time):
+    in_words = "Не буду отвечать."
+    chain = await _chain(_backend(monkeypatch, Judging(lambda asked, talk: in_words)), memory)
+
+    # It brings no parts, but what the model said is not lost with them.
+    assert chain.fell and chain.parts == []
+    assert chain.unread and all(item.text == in_words for item in chain.unread)
+
+
 async def test_a_group_no_kind_stands_in_falls_and_raises_nothing(monkeypatch, memory, no_time):
     door = Judging(lambda asked, talk: A_PAGE)
     told = Told()

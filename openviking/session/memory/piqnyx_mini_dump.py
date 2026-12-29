@@ -5,8 +5,9 @@
 Temporary: until the records of a spill are written into memory, this file is all an extraction
 leaves, and it goes when the writing comes (TZ-mini 3.2). It is there to be read after a run on
 the server: for every group what was asked as it went, what the model answered as it came, the
-records that passed the normalizer and its notes, the messages left out and the words a chain
-fell with; the kinds left out of the spill, the names of the sides and the groups asked first.
+records that passed the normalizer and its notes, the messages left out, the answers that were not
+taken -- whole, each with the words of why -- and the words a chain fell with; the kinds left out
+of the spill, the names of the sides and the groups asked first.
 
 The talk is the same for the groups of a spill, so it lies in the file once, among `talks`, and a
 part names it by its number there. `text_of` is a plain function of what the spill brought: one
@@ -38,6 +39,10 @@ def text_of(spilt: Spill) -> str:
             "fell": chain.fell,
             "refused": [
                 {"message": message, "reason": reason} for message, reason in chain.refused
+            ],
+            "unread": [
+                {"messages": list(item.messages), "why": item.why, "answer": item.text}
+                for item in chain.unread
             ],
             "parts": [
                 {

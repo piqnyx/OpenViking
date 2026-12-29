@@ -410,6 +410,87 @@ async def test_a_cut_answer_of_a_backend_of_another_kind_is_not_read_either(word
     assert type(raised.value).__name__ == CUT_KIND
 
 
+# --- an answer that is not taken stays to be seen ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("came", "seen"),
+    [
+        (WORDS, WORDS),
+        # The journal keeps the beginning alone, the blanks made one: 240 signs with the dots.
+        (
+            "не  JSON,\n" + "а слова " * 60 + "и точка",
+            ("не JSON, " + "а слова " * 60)[:237] + "...",
+        ),
+    ],
+)
+async def test_an_answer_that_cannot_be_used_is_kept_as_it_came(
+    monkeypatch, waits, journal, came, seen
+):
+    kept = []
+    with pytest.raises(UnusableAnswer) as raised:
+        await chain.ask(_backend(monkeypatch, Door(came)), GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    # The error is the normalizer's own, as it was: its words, and nothing it came of -- the
+    # step tells a storm from a refusal by the words of an error and of what it came of.
+    error = raised.value
+    assert type(error) is UnusableAnswer and str(error) == NOT_THE_FORM
+    assert error.__cause__ is None and error.__context__ is None
+    # The answer whole, with the words of why it is not taken.
+    assert kept == [chain.Unread(text=came, why=NOT_THE_FORM)]
+    assert [line for line in journal.loud if "could not be read" in line] == [
+        f"mini extraction of {GROUP}: the answer could not be read ({NOT_THE_FORM}): {seen}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_cut_at_the_limit_is_kept_as_it_came(monkeypatch, waits, journal):
+    kept = []
+    with pytest.raises(UnusableAnswer) as raised:
+        vlm = _backend(monkeypatch, Door(Cut(CUT_AFTER_THE_FIRST)))
+        await chain.ask(vlm, GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    assert str(raised.value) == CUT_WORDS
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert kept == [chain.Unread(text=CUT_AFTER_THE_FIRST, why=CUT_WORDS)]
+    (line,) = [line for line in journal.loud if "cut at the output limit" in line]
+    assert line.startswith(f"mini extraction of {GROUP}: ")
+    # The answer is shorter than what the journal keeps of one: all of it is there.
+    assert len(CUT_AFTER_THE_FIRST) < 240 and line.endswith(": " + CUT_AFTER_THE_FIRST)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_answer_with_no_text_is_kept_too():
+    kept = []
+    with pytest.raises(UnusableAnswer):
+        cut = Other(VLMResponse(content=None, finish_reason="length"))
+        await chain.ask(cut, GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    assert kept == [chain.Unread(text="", why=CUT_WORDS)]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_is_taken_is_not_among_those_kept(monkeypatch, waits, journal):
+    kept = []
+    for good in (GOOD, NO_RECORDS):
+        await chain.ask(_backend(monkeypatch, Door(good)), GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    assert kept == []
+    assert [line for line in journal if "could not be read" in line] == []
+
+
+@pytest.mark.asyncio
+async def test_every_attempt_that_was_not_taken_is_kept(monkeypatch, pauses):
+    kept = []
+    vlm = _backend(monkeypatch, Door(WORDS, "[]", GOOD))
+    answered = await chain.asking_again(vlm, GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    assert answered.text == GOOD
+    assert [item.text for item in kept] == [WORDS, "[]"]
+    assert all(item.why and item.messages == () for item in kept)
+
+
 # --- the troubles of the door ---
 
 
@@ -993,6 +1074,26 @@ async def test_every_part_is_asked_with_the_hint_about_the_name(monkeypatch, pau
     assert KINDS["profile"].piqnyx_name_hint in asked
     assert [body["messages"][0]["content"] for body in door.bodies] == [asked] * 3
     assert [_ids(part.messages) for part in parts] == [_ids(LEFT), _ids(RIGHT)]
+
+
+@pytest.mark.asyncio
+async def test_the_answers_not_taken_are_kept_with_the_messages_of_their_part(monkeypatch, pauses):
+    # The group answers in words whenever the poison is in the talk: asked again, cut down to
+    # the message, which is left out.
+    door = Judging(lambda talk: WORDS if "яд" in talk else A_PAGE)
+    kept = []
+    parts = await _in_parts(_backend(monkeypatch, door), unread=kept)
+
+    assert [_ids(part.messages) for part in parts] == [["m0", "m1"], ["m3"], _ids(RIGHT)]
+    # Every answer in words, with the messages of the part that was asked: the whole talk first,
+    # the one message last; four of each -- the main time and three more.
+    assert all(item.text == WORDS and item.why == NOT_THE_FORM for item in kept)
+    asked = list(dict.fromkeys(item.messages for item in kept))
+    assert asked[0] == tuple(_ids(LONG_TALKED)) and asked[-1] == ("m2",)
+    assert all("m2" in messages for messages in asked)
+    assert [sum(item.messages == messages for item in kept) for messages in asked] == [4] * len(
+        asked
+    )
 
 
 @pytest.mark.asyncio

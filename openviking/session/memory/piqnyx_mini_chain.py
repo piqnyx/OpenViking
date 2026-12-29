@@ -47,8 +47,8 @@ step tells a storm from a refusal by the words of an error. The group is named i
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import Any, Iterable, List, Mapping, Optional, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
@@ -86,6 +86,9 @@ logger = logging.getLogger(__name__)
 # The stage the tokens are counted under: the extraction's own (`ExtractLoop._call_llm`).
 _STAGE = "memory_extract"
 _CUT = "mini extraction: the model's answer could not be used (length)"
+# How much of an answer that is not taken the journal keeps, as the extraction before this one
+# kept it (`extract_loop._preview_text`); whoever keeps the answers gets them whole.
+_SEEN = 240
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,17 @@ class Answer:
 
 
 @dataclass(frozen=True)
+class Unread:
+    """An answer of a group that was not taken: cut at the output limit, or not the form. `text`
+    is the answer as the model sent it, `why` the words of the error it was left with, `messages`
+    the ids of the messages of the part it was asked about -- none where no one knew them."""
+
+    text: str
+    why: str
+    messages: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Part:
     """A part of a session a group was asked about, and what it answered. The numbers of the
     messages in the answer are those of this part: its messages numbered anew, a long one cut
@@ -112,7 +126,15 @@ class Part:
     answer: Answer
 
 
-async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> Answer:
+async def ask(
+    vlm: Any,
+    group: str,
+    request: str,
+    talk: str,
+    shown: Shown,
+    *,
+    unread: Optional[List[Unread]] = None,
+) -> Answer:
     """Ask the model the request of a group about the talk, once, and read its answer.
 
     `vlm` is Viking's model (`config.vlm.get_vlm_instance()`), `group` the name of the group for
@@ -121,7 +143,9 @@ async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> An
 
     Raises `AnswerCutAtTheLimit` for an answer cut at the output limit, the normalizer's
     `UnusableAnswer` for an answer that is not the form, and whatever the door raises that
-    waiting cannot cure -- a request too heavy for it, a refusal -- as it came.
+    waiting cannot cure -- a request too heavy for it, a refusal -- as it came. An answer of the
+    first two kinds is not lost with the error: the journal gets its beginning, `unread` -- when
+    given -- the whole of it.
     """
     messages = [{"role": "system", "content": request}, {"role": "user", "content": talk}]
 
@@ -150,15 +174,39 @@ async def ask(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> An
         )
     # The mark comes on the text of a request with no tools (`LengthCutText`) and on a
     # `VLMResponse` alike.
+    text = answer if isinstance(answer, str) else (getattr(answer, "content", None) or "")
     if getattr(answer, "finish_reason", None) == "length":
         logger.warning(
-            "mini extraction of %s: the answer was cut at the output limit, not read", group
+            "mini extraction of %s: the answer was cut at the output limit, not read: %s",
+            group,
+            _beginning(text),
         )
+        if unread is not None:
+            unread.append(Unread(text=str(text), why=_CUT))
         raise AnswerCutAtTheLimit(_CUT)
-    text = answer if isinstance(answer, str) else (getattr(answer, "content", None) or "")
-    records, notes = normalize(text, shown)
+    try:
+        records, notes = normalize(text, shown)
+    except UnusableAnswer as error:
+        # The words of the error are the normalizer's own and stay so -- the step tells a storm
+        # from a refusal by the words of an error and of what it came of. So the same error
+        # goes on, by a bare `raise`: a new one raised here would carry this one as its cause.
+        logger.warning(
+            "mini extraction of %s: the answer could not be read (%s): %s",
+            group,
+            error,
+            _beginning(text),
+        )
+        if unread is not None:
+            unread.append(Unread(text=str(text), why=str(error)))
+        raise
     _tell_of_the_thrown(group, notes)
     return Answer(text=text, records=records, notes=notes, asked=request, talk=talk)
+
+
+def _beginning(text: str) -> str:
+    """The beginning of an answer for the journal: its blanks made one, `_SEEN` signs at most."""
+    seen = " ".join(str(text or "").split())
+    return seen if len(seen) <= _SEEN else seen[: _SEEN - 3] + "..."
 
 
 def _tell_of_the_thrown(group: str, notes: Iterable[Note]) -> None:
@@ -178,16 +226,25 @@ def _tell_of_the_thrown(group: str, notes: Iterable[Note]) -> None:
         )
 
 
-async def asking_again(vlm: Any, group: str, request: str, talk: str, shown: Shown) -> Answer:
+async def asking_again(
+    vlm: Any,
+    group: str,
+    request: str,
+    talk: str,
+    shown: Shown,
+    *,
+    unread: Optional[List[Unread]] = None,
+) -> Answer:
     """`ask`, and again while the answer cannot be used: the main time and as many more as the
     step's quick repeats have, with their pauses. Gives the answer of the first attempt that can
     be used; raises the `UnusableAnswer` of the last one when none can. Whatever else `ask`
-    raises goes up at once and is not asked for again.
+    raises goes up at once and is not asked for again. `unread`, when given, gets the answer of
+    every attempt that was not taken.
     """
     retries, base_delay, max_delay = _the_steps_quick_repeats()
 
     async def one_attempt() -> Answer:
-        return await ask(vlm, group, request, talk, shown)
+        return await ask(vlm, group, request, talk, shown, unread=unread)
 
     return await retry_async(
         one_attempt,
@@ -239,9 +296,11 @@ async def asked_about(
     user: str = "",
     assistant: str = "",
     unnamed: bool = False,
+    *,
+    unread: Optional[List[Unread]] = None,
 ) -> Answer:
     """Ask a group about the messages of a session -- a whole one or a part of it -- and read the
-    answer (`asking_again`).
+    answer (`asking_again`); `unread`, when given, gets the answers that were not taken.
 
     `every` are all the kinds of the extraction, `held` what memory holds for the group
     (`held_of`), `user` and `assistant` the names of the sides («» -- the side is called by its
@@ -259,7 +318,7 @@ async def asked_about(
     )
     kinds = groups_of(every)[group]
     shown = shown_of(kinds, held, (schema.memory_type for schema in every), talk)
-    return await asking_again(vlm, group, asked, talk.text, shown)
+    return await asking_again(vlm, group, asked, talk.text, shown, unread=unread)
 
 
 async def asked_in_parts(
@@ -276,6 +335,7 @@ async def asked_in_parts(
     on_split: Optional[OnSplit] = None,
     on_cut_inside: Optional[OnCutInside] = None,
     on_refused: Optional[OnRefused] = None,
+    unread: Optional[List[Unread]] = None,
 ) -> List[Part]:
     """Ask a group about the messages of a session in the parts the door takes (`run_in_parts`);
     the parts that passed, in the order of the talk.
@@ -292,7 +352,16 @@ async def asked_in_parts(
     every = list(every)
 
     async def one_part(part: List[Message]) -> Part:
-        answer = await asked_about(vlm, group, every, held, part, user, assistant, unnamed)
+        seen: List[Unread] = []
+        try:
+            answer = await asked_about(
+                vlm, group, every, held, part, user, assistant, unnamed, unread=seen
+            )
+        finally:
+            # Whether the part passed or not: the answers it did not take, with its messages.
+            if unread is not None:
+                ids = tuple(message.id for message in part)
+                unread.extend(replace(item, messages=ids) for item in seen)
         return Part(messages=list(part), answer=answer)
 
     return await run_in_parts(

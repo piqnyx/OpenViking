@@ -15,9 +15,11 @@ Who is to be told is left in the context for the time of the call (`piqnyx_mini_
 way Viking's merge is told who still waits for its answer: the session's call of the compressor
 stays what it was, and the compressor before this one never looks there.
 
-The seam: a real `Session` and its phase 2 over the new compressor; Viking's storage over a
-folder of the test with the memory of the samples; the settings of the test with the templates
-of the samples over those Viking ships; the model of the settings over a stand client of the door.
+The seam: a real `Session` and its phase 2 over the compressor Viking's service would give it
+-- the one place the running code takes its compressor at, `create_session_compressor`, gives
+the one of mini extractions, with no switch back (TZ-mini 3.2); Viking's storage over a folder
+of the test with the memory of the samples; the settings of the test with the templates of the
+samples over those Viking ships; the model of the settings over a stand client of the door.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from test_piqnyx_mini_spill import (
 
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.service.task_tracker import TaskStatus, TaskTracker, set_task_tracker
+from openviking.session import create_session_compressor
 from openviking.session import piqnyx_mini_told as told_module
 from openviking.session.piqnyx_mini_compressor import MiniCompressor
 from openviking.session.session import Session
@@ -92,7 +95,8 @@ class Stand:
             viking_fs=self.files,
             session_id="s1",
             session_uri=URI,
-            session_compressor=MiniCompressor(vikingdb=None),
+            # As Viking's service makes it (`OpenVikingService.initialize`), not by its name.
+            session_compressor=create_session_compressor(vikingdb=None),
             ctx=CTX,
         )
         self.tracker = TaskTracker(_TaskStore())
@@ -290,3 +294,26 @@ def test_an_error_inside_the_call_leaves_no_one_in_the_context():
 
 async def _what_is_told():
     return told_module.told()
+
+
+def test_the_place_viking_takes_its_compressor_at_gives_the_one_of_mini_extractions(
+    monkeypatch, tmp_path
+):
+    Stand(monkeypatch, tmp_path, Gathering(lambda group, talk: NO_RECORDS))
+    base, processor = object(), object()
+
+    made = create_session_compressor(vikingdb=base, skill_processor=processor)
+
+    assert type(made) is MiniCompressor
+    # What the service hands over reaches it: Viking's own steps after the extraction read both.
+    assert made.vikingdb is base
+    assert made.skill_processor is processor
+
+
+def test_the_version_of_the_memory_in_old_settings_changes_nothing_of_it(monkeypatch, tmp_path):
+    Stand(monkeypatch, tmp_path, Gathering(lambda group, talk: NO_RECORDS))
+
+    for version in ("v2", "v3", "unsupported"):
+        assert type(create_session_compressor(vikingdb=None, memory_version=version)) is (
+            MiniCompressor
+        )

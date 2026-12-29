@@ -1,5 +1,6 @@
 openviking/models/vlm/backends/openai_vlm.py
 openviking/server/routers/sessions.py
+openviking/session/__init__.py
 openviking/session/compressor_v3.py
 openviking/session/memory/dataclass.py
 openviking/session/memory/extract_loop.py

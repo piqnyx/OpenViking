@@ -24,20 +24,23 @@ def create_session_compressor(
 
     Args:
         vikingdb: VikingDBManager instance
-        memory_version: Deprecated and ignored; v3 is always used. Existing
+        memory_version: Deprecated and ignored; one compressor is always used. Existing
             configs that still set memory.version continue to load, but no
             longer select the implementation.
 
     Returns:
-        v3 session compressor instance
+        the session compressor of mini extractions, a v3 one
     """
     if memory_version is not None:
-        logger.warning("memory.version is deprecated and ignored; using v3 memory compressor")
+        logger.warning("memory.version is deprecated and ignored; using the one memory compressor")
 
-    logger.info("Using v3 memory compressor (v2 + commit streaming train)")
-    from openviking.session.compressor_v3 import SessionCompressorV3
+    # piqnyx (TZ-mini 3.2): the one place the running code takes its compressor at gives the one
+    # of mini extractions -- v3 with the extraction of the user's memory replaced. There is no
+    # switch back: the compressor before it is made by its tests alone, till the cleaning.
+    logger.info("Using the memory compressor of mini extractions (v3, the extraction replaced)")
+    from openviking.session.piqnyx_mini_compressor import MiniCompressor
 
-    return SessionCompressorV3(vikingdb=vikingdb, skill_processor=skill_processor)
+    return MiniCompressor(vikingdb=vikingdb, skill_processor=skill_processor)
 
 
 __all__ = [

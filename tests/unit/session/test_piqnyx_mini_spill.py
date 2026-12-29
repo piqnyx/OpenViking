@@ -320,6 +320,18 @@ class DoorAnswer(Exception):
         self.status_code = status_code
 
 
+# The most requests a test may send to a door of the stand. A chain whose way out of a storm is
+# broken would ask without end -- the pauses pass no time here -- and the door would keep every
+# body: the test fails instead. The words name no number and nothing a door says.
+ASKED_AT_MOST = 1000
+
+
+def _not_without_end(bodies) -> None:
+    """Fail the test when a door of the stand was asked more often than any test may ask."""
+    if len(bodies) > ASKED_AT_MOST:
+        raise AssertionError("the stand door was asked more often than any test may ask")
+
+
 class Judging:
     """The client of the door that answers by what it is asked: `judge` takes the request (its
     two texts) and gives the answer -- words, or an error to raise."""
@@ -339,6 +351,7 @@ class Judging:
 
     async def _create(self, **body):
         self.bodies.append(body)
+        _not_without_end(self.bodies)
         answer = self.judge(body["messages"][0]["content"], body["messages"][1]["content"])
         if isinstance(answer, BaseException):
             raise answer
@@ -745,6 +758,7 @@ class Gathering:
 
     async def _create(self, **body):
         self.bodies.append(body)
+        _not_without_end(self.bodies)
         number, before = len(self.bodies), 0
         for size, gathered in zip(self.sizes, self.gathered, strict=True):
             if number <= before + size:

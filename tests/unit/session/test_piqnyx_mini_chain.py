@@ -1110,6 +1110,18 @@ OVERFLOW = "The input token count (300000) exceeds the maximum number of tokens 
 POLICY = "The request was blocked by the content policy."
 
 
+# The most requests a test may send to a door of the stand. A chain whose way out of a storm is
+# broken would ask without end -- the pauses pass no time here -- and the door would keep every
+# body: the test fails instead. The words name no number and nothing a door says.
+ASKED_AT_MOST = 1000
+
+
+def _not_without_end(bodies) -> None:
+    """Fail the test when a door of the stand was asked more often than any test may ask."""
+    if len(bodies) > ASKED_AT_MOST:
+        raise AssertionError("the stand door was asked more often than any test may ask")
+
+
 class Judging:
     """The client of the door that answers by what it is asked: `judge` takes the talk of the
     request and gives the answer -- words, a `Cut`, or an error to raise."""
@@ -1125,6 +1137,7 @@ class Judging:
 
     async def _create(self, **body):
         self.bodies.append(body)
+        _not_without_end(self.bodies)
         answer = self.judge(body["messages"][1]["content"])
         if isinstance(answer, Exception):
             raise answer

@@ -2673,6 +2673,12 @@ class Session:
                             },
                         )
 
+                    # piqnyx (TZ-mini 7.1): a group waits for the door and cuts by weight by
+                    # itself; it says so in the words this step has for its own waits and cuts,
+                    # and the stage of the task names the group beside the step.
+                    async def _tell_of_a_chains_stage(group: str, words: str) -> None:
+                        await _tell_stage(f"long_term_memory_extraction ({group}): {words}")
+
                     async def _run_recorded_memory_step(
                         operation_name: str,
                         step: str,
@@ -2800,6 +2806,7 @@ class Session:
                                 with chains_tell(
                                     on_refused=_tell_of_a_chains_refusal,
                                     on_fell=_tell_of_a_chains_fall,
+                                    on_stage=_tell_of_a_chains_stage,
                                 ):
                                     return (
                                         await self._session_compressor.extract_long_term_memories(

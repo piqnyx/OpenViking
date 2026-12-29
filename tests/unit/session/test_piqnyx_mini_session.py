@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 from piqnyx_memory_stand import _TaskStore
@@ -185,7 +186,7 @@ async def test_a_commit_closes_its_archive_with_what_the_spill_brought_laid_in_i
     meta = await this.laid(".meta.json")
     assert "refused_messages" not in meta and "fallen_chains" not in meta
     assert sorted(meta["completed_memory_steps"]["long_term"]) == [m.id for m in TALKED]
-    assert told_module.told() == (None, None)
+    assert told_module.told() == (None, None, None)
 
 
 async def test_a_message_a_group_left_out_is_recorded_in_the_archive_with_the_group(stand):
@@ -261,8 +262,48 @@ async def test_when_every_group_fell_the_archive_fails_and_the_step_cuts_nothing
 # --- who the chains tell ---
 
 
+async def test_a_wait_of_a_group_is_told_in_the_stage_of_the_task_with_the_group(stand):
+    # Six storms at the door of the life: the quick repeats of its call run out, and it waits.
+    storms = [DoorAnswer(503, "The model is overloaded.") for _ in range(6)]
+
+    def judge(group, talk):
+        return storms.pop() if group == "life" and storms else NO_RECORDS
+
+    this = stand(Gathering(judge))
+    task = await this.run()
+
+    assert task.status == TaskStatus.COMPLETED
+    # The words are the step's own for its waits, the group named beside the step.
+    told = [stage for stage in this.stages if stage.startswith(f"{STEP} (life): ")]
+    assert len(told) == 2 and told[1] == f"{STEP} (life): passed after repeats"
+    assert told[0].startswith(f"{STEP} (life): repeating: attempt 1 failed (")
+    # No other group waited, and none is said to have.
+    assert [stage for stage in this.stages if "repeating" in stage] == told[:1]
+
+
+async def test_a_cut_of_a_group_is_told_in_the_stage_of_the_task_with_the_group(stand):
+    too_heavy = (
+        "The input token count (300000) exceeds the maximum number of tokens allowed (250000)."
+    )
+
+    def judge(group, talk):
+        said = len(re.findall(r"(?m)^\[\d+\]\[", talk))
+        return DoorAnswer(400, too_heavy) if group == "life" and said > 1 else NO_RECORDS
+
+    this = stand(Gathering(judge))
+    task = await this.run()
+
+    assert task.status == TaskStatus.COMPLETED
+    cuts = [stage for stage in this.stages if "cutting" in stage]
+    assert cuts and all(stage.startswith(f"{STEP} (life): cutting") for stage in cuts)
+    assert cuts[0].startswith(f"{STEP} (life): cutting: 8 messages are too heavy for the door (")
+    assert [
+        stage for stage in cuts if stage.startswith(f"{STEP} (life): cutting inside one turn (")
+    ]
+
+
 def test_outside_a_step_the_chains_tell_no_one():
-    assert told_module.told() == (None, None)
+    assert told_module.told() == (None, None, None)
 
 
 async def test_the_chains_tell_whoever_stands_in_the_context_for_the_time_of_the_call():
@@ -272,14 +313,16 @@ async def test_the_chains_tell_whoever_stands_in_the_context_for_the_time_of_the
 
     async def other(group, error): ...
 
-    with told_module.chains_tell(on_refused=refused, on_fell=fell):
-        assert told_module.told() == (refused, fell)
+    async def stage(group, words): ...
+
+    with told_module.chains_tell(on_refused=refused, on_fell=fell, on_stage=stage):
+        assert told_module.told() == (refused, fell, stage)
         # A task started inside sees the same: the chains of a spill are such tasks.
-        assert await asyncio.create_task(_what_is_told()) == (refused, fell)
+        assert await asyncio.create_task(_what_is_told()) == (refused, fell, stage)
         with told_module.chains_tell(on_fell=other):
-            assert told_module.told() == (None, other)
-        assert told_module.told() == (refused, fell)
-    assert told_module.told() == (None, None)
+            assert told_module.told() == (None, other, None)
+        assert told_module.told() == (refused, fell, stage)
+    assert told_module.told() == (None, None, None)
 
 
 def test_an_error_inside_the_call_leaves_no_one_in_the_context():
@@ -289,7 +332,7 @@ def test_an_error_inside_the_call_leaves_no_one_in_the_context():
         with told_module.chains_tell(on_fell=fell):
             raise RuntimeError("the extraction failed")
 
-    assert told_module.told() == (None, None)
+    assert told_module.told() == (None, None, None)
 
 
 async def _what_is_told():

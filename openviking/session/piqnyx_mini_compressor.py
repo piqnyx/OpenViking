@@ -85,10 +85,19 @@ class MiniCompressor(SessionCompressorV3):
         vlm = get_openviking_config().vlm.get_vlm_instance()
         root = f"viking://user/{user_space_fragment(ctx)}/memories"
         # Whoever called -- the session's step -- may have left in the context whom the chains
-        # tell of a message left out and of a group that fell; no one, outside a step.
-        on_refused, on_fell = told()
+        # tell of a message left out, of a group that fell and of a group's waits and cuts; no
+        # one, outside a step.
+        on_refused, on_fell, on_stage = told()
         spilt = await spill(
-            vlm, schemas, messages, root, viking_fs, ctx, on_refused=on_refused, on_fell=on_fell
+            vlm,
+            schemas,
+            messages,
+            root,
+            viking_fs,
+            ctx,
+            on_refused=on_refused,
+            on_fell=on_fell,
+            on_stage=on_stage,
         )
         if archive_uri:
             await lay(spilt, archive_uri, viking_fs, ctx)

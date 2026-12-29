@@ -50,11 +50,30 @@ class LengthCutText(str):
     finish_reason = "length"
 
 
+class StoppedText(str):
+    """piqnyx (TZ-mini 7.1, шаг О5): the text of an answer the door ended neither at its end nor
+    at the output limit -- stopped for its content after it had begun, as the proxy hands such an
+    answer on, or for any reason that is not «stop». A string as before for every caller; the
+    door's reason stays on it (`finish_reason`) for whoever asks. An answer that ended as it
+    should stays a plain string."""
+
+    finish_reason: str
+
+    def __new__(cls, text: str, finish_reason: str) -> "StoppedText":
+        stopped = super().__new__(cls, text)
+        stopped.finish_reason = finish_reason
+        return stopped
+
+
 def _text_cut_or_not(text: str, response: Any) -> str:
-    """The text of the answer, marked when the door ended it at the output limit."""
+    """The text of the answer, marked when the door did not end it as it should: at the output
+    limit (`LengthCutText`) or for another reason of the door's (`StoppedText`)."""
     choices = getattr(response, "choices", None)
-    if choices and getattr(choices[0], "finish_reason", None) == "length":
+    reason = getattr(choices[0], "finish_reason", None) if choices else None
+    if reason == "length":
         return LengthCutText(text)
+    if reason not in (None, "", "stop"):
+        return StoppedText(text, str(reason))
     return text
 
 

@@ -96,6 +96,7 @@ CUT_AFTER_THE_FIRST = GOOD[: GOOD.index("}, {") + 1]
 # More storms in a row than the quick repeats of the call outlast (openai_vlm: three).
 LONG_STORM = 6
 CUT_KIND = "AnswerCutAtTheLimit"
+STOPPED_WORDS = "mini extraction: the model's answer could not be used (stopped before its end)"
 CUT_WORDS = "mini extraction: the model's answer could not be used (length)"
 NO_RECORDS = '{"records": []}'
 # Answers that cannot be used, and what the normalizer says of each.
@@ -123,6 +124,21 @@ class Cut(str):
     """An answer the door cut at the output limit: these words, ended with "length"."""
 
 
+class Stopped(str):
+    """An answer the door stopped for its content after these words: ended with "content_filter"."""
+
+
+def _finish_of(answer) -> str:
+    """How the door ended an answer of a test's script."""
+    return (
+        "length"
+        if isinstance(answer, Cut)
+        else "content_filter"
+        if isinstance(answer, Stopped)
+        else "stop"
+    )
+
+
 class Door:
     """The client of the door: writes down every body and answers by the script, one answer a
     request; a script that ran out is a fault of the test."""
@@ -140,7 +156,7 @@ class Door:
         if isinstance(answer, Exception):
             raise answer
         message = SimpleNamespace(content=str(answer), tool_calls=None)
-        finish = "length" if isinstance(answer, Cut) else "stop"
+        finish = _finish_of(answer)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None
         )
@@ -408,6 +424,60 @@ async def test_a_cut_answer_of_a_backend_of_another_kind_is_not_read_either(word
         await _ask(Other(VLMResponse(content=words, finish_reason="length")))
 
     assert type(raised.value).__name__ == CUT_KIND
+
+
+# --- an answer the door stopped before its end ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [CUT_AFTER_THE_FIRST, GOOD, ""])
+async def test_an_answer_stopped_before_its_end_is_not_read(monkeypatch, waits, journal, words):
+    # The parse would mend the first of these into its first record, and read the second whole.
+    kept = []
+    with pytest.raises(UnusableAnswer) as raised:
+        vlm = _backend(monkeypatch, Door(Stopped(words)))
+        await chain.ask(vlm, GROUP, REQUEST, TALK, SHOWN, unread=kept)
+
+    error = raised.value
+    # An answer that cannot be used, in our words alone -- the door's reason is in the journal.
+    assert type(error) is UnusableAnswer and str(error) == STOPPED_WORDS
+    assert error.__cause__ is None and error.__context__ is None
+    assert curable(error) is None and refused_for_its_content(error)
+    assert kept == [chain.Unread(text=words, why=STOPPED_WORDS)]
+    # The journal keeps the beginning of the answer, as of any answer that is not taken.
+    seen = words if len(words) <= 240 else words[:237] + "..."
+    assert [line for line in journal.loud if "stopped before its end" in line] == [
+        f"mini extraction of {GROUP}: the answer was stopped before its end (content_filter), "
+        f"not read: {seen}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_answer_of_a_backend_of_another_kind_is_not_read_either():
+    with pytest.raises(UnusableAnswer) as raised:
+        await _ask(Other(VLMResponse(content=GOOD, finish_reason="content_filter")))
+
+    assert str(raised.value) == STOPPED_WORDS
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_answer_is_asked_for_again(monkeypatch, pauses):
+    door = Door(Stopped(CUT_AFTER_THE_FIRST), GOOD)
+    answered = await _asking_again(_backend(monkeypatch, door))
+
+    assert answered.text == GOOD and len(door.bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_door_stops_at_every_time_is_left_out(monkeypatch, pauses):
+    door = Judging(lambda talk: Stopped('{"records": [') if "яд" in talk else A_PAGE)
+    told = Told()
+    parts = await _in_parts(_backend(monkeypatch, door), **told.all)
+
+    # Asked again, then cut down to the message that earns it; all the others were asked about.
+    assert [_ids(part.messages) for part in parts] == [["m0", "m1"], ["m3"], _ids(RIGHT)]
+    ((name, error),) = told.refused
+    assert name == "m2" and str(error) == STOPPED_WORDS
 
 
 # --- the waits are told to whoever watches the work ---
@@ -1002,7 +1072,7 @@ class Judging:
         if isinstance(answer, Exception):
             raise answer
         message = SimpleNamespace(content=str(answer), tool_calls=None)
-        finish = "length" if isinstance(answer, Cut) else "stop"
+        finish = _finish_of(answer)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None
         )

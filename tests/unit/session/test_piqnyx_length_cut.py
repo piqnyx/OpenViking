@@ -139,8 +139,8 @@ async def test_a_cut_answer_with_no_tools_is_its_text_and_says_it_was_cut(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish", ["stop", "content_filter", "tool_calls", None])
-async def test_an_answer_that_was_not_cut_is_the_same_plain_string(monkeypatch, finish):
+@pytest.mark.parametrize("finish", ["stop", None])
+async def test_an_answer_that_ended_as_it_should_is_the_same_plain_string(monkeypatch, finish):
     answer = await _backend(monkeypatch, _Client(" words ", finish)).get_completion_async(
         messages=[{"role": "user", "content": "words"}]
     )
@@ -148,6 +148,22 @@ async def test_an_answer_that_was_not_cut_is_the_same_plain_string(monkeypatch, 
     assert type(answer) is str
     assert answer == "words"
     assert not hasattr(answer, "finish_reason")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["content_filter", "tool_calls", "anything else"])
+@pytest.mark.parametrize("content", [" words ", "", None])
+async def test_an_answer_the_door_stopped_is_its_text_and_says_why(monkeypatch, finish, content):
+    # piqnyx (TZ-mini 7.1, шаг О5): an answer ended neither at its end nor at the output limit --
+    # stopped for its content in the middle of the text, as the proxy hands such an answer on.
+    answer = await _backend(monkeypatch, _Client(content, finish)).get_completion_async(
+        messages=[{"role": "user", "content": "words"}]
+    )
+
+    # A string for every caller, as before; the door's reason stays on it for whoever asks.
+    assert isinstance(answer, str)
+    assert answer == (content or "").strip()
+    assert getattr(answer, "finish_reason", None) == finish
 
 
 @pytest.mark.asyncio

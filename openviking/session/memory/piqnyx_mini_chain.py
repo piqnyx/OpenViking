@@ -90,6 +90,7 @@ Tell = Callable[[str], Awaitable[None]]
 # The stage the tokens are counted under: the extraction's own (`ExtractLoop._call_llm`).
 _STAGE = "memory_extract"
 _CUT = "mini extraction: the model's answer could not be used (length)"
+_STOPPED = "mini extraction: the model's answer could not be used (stopped before its end)"
 # How much of an answer that is not taken the journal keeps, as the extraction before this one
 # kept it (`extract_loop._preview_text`); whoever keeps the answers gets them whole.
 _SEEN = 240
@@ -146,13 +147,13 @@ async def ask(
     the journal, `request` and `talk` the two messages, `shown` what the request showed -- the
     normalizer checks the answer against it.
 
-    Raises `AnswerCutAtTheLimit` for an answer cut at the output limit, the normalizer's
-    `UnusableAnswer` for an answer that is not the form, and whatever the door raises that
-    waiting cannot cure -- a request too heavy for it, a refusal -- as it came. An answer of the
-    first two kinds is not lost with the error: the journal gets its beginning, `unread` -- when
-    given -- the whole of it. `tell`, when given, is told of every wait for the door and of the
-    answer that came after one, in the words the session's step has for its own waits; a telling
-    that fails is written down and loses nothing.
+    Raises `AnswerCutAtTheLimit` for an answer cut at the output limit, `UnusableAnswer` for an
+    answer the door stopped before its end and -- the normalizer's own -- for one that is not the
+    form, and whatever the door raises that waiting cannot cure -- a request too heavy for it, a
+    refusal -- as it came. An answer of the first three kinds is not lost with the error: the
+    journal gets its beginning, `unread` -- when given -- the whole of it. `tell`, when given, is
+    told of every wait for the door and of the answer that came after one, in the words the
+    session's step has for its own waits; a telling that fails is written down and loses nothing.
     """
     messages = [{"role": "system", "content": request}, {"role": "user", "content": talk}]
 
@@ -209,6 +210,22 @@ async def ask(
         if unread is not None:
             unread.append(Unread(text=str(text), why=_CUT))
         raise AnswerCutAtTheLimit(_CUT)
+    finish = getattr(answer, "finish_reason", None)
+    if finish not in (None, "", "stop"):
+        # The door stopped the answer before its end -- for its content, after it had begun: the
+        # proxy hands such an answer on as it is. The parse would mend what there is of it into
+        # some of its records without a word, so it is not read: an answer that cannot be used,
+        # asked for again and then cut down to the message that earns it. The words of the error
+        # are ours alone; the door's reason goes to the journal.
+        logger.warning(
+            "mini extraction of %s: the answer was stopped before its end (%s), not read: %s",
+            group,
+            finish,
+            _beginning(text),
+        )
+        if unread is not None:
+            unread.append(Unread(text=str(text), why=_STOPPED))
+        raise UnusableAnswer(_STOPPED)
     try:
         records, notes = normalize(text, shown)
     except UnusableAnswer as error:

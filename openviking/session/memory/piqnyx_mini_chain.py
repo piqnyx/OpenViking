@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
@@ -82,6 +82,10 @@ from openviking.utils.piqnyx_persistence import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Whoever watches the work of a chain is told in words -- of a wait and of its end. The words
+# name no group: who carries them on knows whose they are.
+Tell = Callable[[str], Awaitable[None]]
 
 # The stage the tokens are counted under: the extraction's own (`ExtractLoop._call_llm`).
 _STAGE = "memory_extract"
@@ -134,6 +138,7 @@ async def ask(
     shown: Shown,
     *,
     unread: Optional[List[Unread]] = None,
+    tell: Optional[Tell] = None,
 ) -> Answer:
     """Ask the model the request of a group about the talk, once, and read its answer.
 
@@ -145,7 +150,9 @@ async def ask(
     `UnusableAnswer` for an answer that is not the form, and whatever the door raises that
     waiting cannot cure -- a request too heavy for it, a refusal -- as it came. An answer of the
     first two kinds is not lost with the error: the journal gets its beginning, `unread` -- when
-    given -- the whole of it.
+    given -- the whole of it. `tell`, when given, is told of every wait for the door and of the
+    answer that came after one, in the words the session's step has for its own waits; a telling
+    that fails is written down and loses nothing.
     """
     messages = [{"role": "system", "content": request}, {"role": "user", "content": talk}]
 
@@ -153,9 +160,13 @@ async def ask(
         # No tools; the switch of thinking as the extraction's loop gives it.
         return await vlm.get_completion_async(messages=messages, thinking=False)
 
+    waited = False
+
     async def tell_of_the_wait(
         failed_attempts: int, kind: str, wait: float, error: BaseException
     ) -> None:
+        nonlocal waited
+        waited = True
         logger.warning(
             "mini extraction of %s: the request failed (%s), attempt %d; asked again in %.0f s: %s",
             group,
@@ -164,6 +175,11 @@ async def ask(
             wait,
             error,
         )
+        if tell is not None:
+            # A telling that fails here is written down by `until_cured`, and the wait goes on.
+            await tell(
+                f"repeating: attempt {failed_attempts} failed ({kind}), next in {wait:.0f} s"
+            )
 
     with bind_telemetry_stage(_STAGE):
         answer = await until_cured(
@@ -172,6 +188,15 @@ async def ask(
             on_wait=tell_of_the_wait,
             wanted=answer_still_wanted,
         )
+    if waited and tell is not None:
+        try:
+            await tell("passed after repeats")
+        except Exception as trouble:
+            logger.warning(
+                "mini extraction of %s: could not tell that the request passed after repeats: %s",
+                group,
+                trouble,
+            )
     # The mark comes on the text of a request with no tools (`LengthCutText`) and on a
     # `VLMResponse` alike.
     text = answer if isinstance(answer, str) else (getattr(answer, "content", None) or "")
@@ -234,17 +259,18 @@ async def asking_again(
     shown: Shown,
     *,
     unread: Optional[List[Unread]] = None,
+    tell: Optional[Tell] = None,
 ) -> Answer:
     """`ask`, and again while the answer cannot be used: the main time and as many more as the
     step's quick repeats have, with their pauses. Gives the answer of the first attempt that can
     be used; raises the `UnusableAnswer` of the last one when none can. Whatever else `ask`
     raises goes up at once and is not asked for again. `unread`, when given, gets the answer of
-    every attempt that was not taken.
+    every attempt that was not taken; `tell` is told of the waits of every attempt.
     """
     retries, base_delay, max_delay = _the_steps_quick_repeats()
 
     async def one_attempt() -> Answer:
-        return await ask(vlm, group, request, talk, shown, unread=unread)
+        return await ask(vlm, group, request, talk, shown, unread=unread, tell=tell)
 
     return await retry_async(
         one_attempt,
@@ -298,9 +324,11 @@ async def asked_about(
     unnamed: bool = False,
     *,
     unread: Optional[List[Unread]] = None,
+    tell: Optional[Tell] = None,
 ) -> Answer:
     """Ask a group about the messages of a session -- a whole one or a part of it -- and read the
-    answer (`asking_again`); `unread`, when given, gets the answers that were not taken.
+    answer (`asking_again`); `unread`, when given, gets the answers that were not taken, `tell`
+    is told of the waits.
 
     `every` are all the kinds of the extraction, `held` what memory holds for the group
     (`held_of`), `user` and `assistant` the names of the sides («» -- the side is called by its
@@ -318,7 +346,7 @@ async def asked_about(
     )
     kinds = groups_of(every)[group]
     shown = shown_of(kinds, held, (schema.memory_type for schema in every), talk)
-    return await asking_again(vlm, group, asked, talk.text, shown, unread=unread)
+    return await asking_again(vlm, group, asked, talk.text, shown, unread=unread, tell=tell)
 
 
 async def asked_in_parts(
@@ -336,6 +364,7 @@ async def asked_in_parts(
     on_cut_inside: Optional[OnCutInside] = None,
     on_refused: Optional[OnRefused] = None,
     unread: Optional[List[Unread]] = None,
+    tell: Optional[Tell] = None,
 ) -> List[Part]:
     """Ask a group about the messages of a session in the parts the door takes (`run_in_parts`);
     the parts that passed, in the order of the talk.
@@ -355,7 +384,7 @@ async def asked_in_parts(
         seen: List[Unread] = []
         try:
             answer = await asked_about(
-                vlm, group, every, held, part, user, assistant, unnamed, unread=seen
+                vlm, group, every, held, part, user, assistant, unnamed, unread=seen, tell=tell
             )
         finally:
             # Whether the part passed or not: the answers it did not take, with its messages.

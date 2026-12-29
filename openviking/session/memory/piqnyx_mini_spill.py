@@ -80,6 +80,9 @@ logger = logging.getLogger(__name__)
 OnRefused = Callable[[str, Message, BaseException], Awaitable[None]]
 # A group whose chain fell altogether, and the error it fell with.
 OnFell = Callable[[str, BaseException], Awaitable[None]]
+# What a group says of its work to whoever watches it -- a wait for the door, a cut by weight --
+# in the words the session's step has for its own; the group is named beside them.
+OnStage = Callable[[str, str], Awaitable[None]]
 
 # The kinds whose one file holds the name of a side of the talk (TZ-mini 3.3).
 USER_KIND = "profile"
@@ -168,6 +171,7 @@ async def chain_of(
     *,
     on_refused: Optional[OnRefused] = None,
     on_fell: Optional[OnFell] = None,
+    on_stage: Optional[OnStage] = None,
 ) -> Chain:
     """The chain of a group in a spill: what memory holds for the group is read, the group is
     asked about the messages in the parts the door takes, and what came of it is given back.
@@ -175,7 +179,9 @@ async def chain_of(
     `every` are all the kinds of the spill, `root` the address of the user's memory, `user` and
     `assistant` the names of the sides, `unnamed` says that the one file of the group holds no
     name yet. `on_refused` is told of every message left out, `on_fell` of the chain's fall; a
-    fall that could not be told of is a fall all the same. Raises only a cancel and
+    fall that could not be told of is a fall all the same. `on_stage` is told of the chain's
+    waits for the door and of its cuts by weight, as the step tells of its own (`session.py`); a
+    telling that fails is written down and stops nothing. Raises only a cancel and
     `AnswerNoLongerWanted`.
     """
     every = list(every)
@@ -186,6 +192,31 @@ async def chain_of(
         refused.append((message.id, str(error)))
         if on_refused is not None:
             await on_refused(group, message, error)
+
+    async def say(words: str) -> None:
+        if on_stage is None:
+            return
+        try:
+            await on_stage(group, words)
+        except Exception as trouble:
+            logger.warning("mini extraction of %s: could not tell of its work: %s", group, trouble)
+
+    async def cut(part: List[Message], heavy: Any) -> None:
+        await say(
+            f"cutting: {len(part)} messages are too heavy for the door ({heavy}); halves by turns"
+        )
+
+    async def cut_inside(part: List[Message], how: str, heavy: Any) -> None:
+        first = part[0].id if part else "?"
+        words = {
+            "lighter": "tool outputs as previews",
+            "messages": "halves by messages",
+            "text": f"message {first} in two pieces by its text",
+        }.get(how, how)
+        await say(
+            f"cutting inside one turn ({len(part)} messages, first {first}): {words}; "
+            f"too heavy for the door ({heavy})"
+        )
 
     try:
         held = await held_of(groups_of(every).get(group, {}), root, viking_fs, ctx)
@@ -198,8 +229,11 @@ async def chain_of(
             user,
             assistant,
             unnamed,
+            on_split=cut,
+            on_cut_inside=cut_inside,
             on_refused=left_out,
             unread=unread,
+            tell=say,
         )
     except AnswerNoLongerWanted:
         raise
@@ -255,13 +289,15 @@ async def spill(
     *,
     on_refused: Optional[OnRefused] = None,
     on_fell: Optional[OnFell] = None,
+    on_stage: Optional[OnStage] = None,
 ) -> Spill:
     """Ask every group of kinds about the messages of a session; what came of it.
 
     `schemas` are the kinds of the extraction, `root` the address of the user's memory.
-    `on_refused` and `on_fell` are told what the chains tell (`chain_of`). No messages or no kind
-    the groups know -- nothing is read and no one is asked. Raises `EveryChainFell` when every
-    chain fell, whatever the reading of the names raises, a cancel and `AnswerNoLongerWanted`.
+    `on_refused`, `on_fell` and `on_stage` are told what the chains tell (`chain_of`). No messages
+    or no kind the groups know -- nothing is read and no one is asked. Raises `EveryChainFell`
+    when every chain fell, whatever the reading of the names raises, a cancel and
+    `AnswerNoLongerWanted`.
     """
     if not messages:
         return Spill()
@@ -297,6 +333,7 @@ async def spill(
                     group in unnamed,
                     on_refused=on_refused,
                     on_fell=on_fell,
+                    on_stage=on_stage,
                 )
                 for group in asked
             ),

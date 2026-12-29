@@ -410,6 +410,67 @@ async def test_a_cut_answer_of_a_backend_of_another_kind_is_not_read_either(word
     assert type(raised.value).__name__ == CUT_KIND
 
 
+# --- the waits are told to whoever watches the work ---
+
+
+@pytest.mark.asyncio
+async def test_a_wait_and_its_end_are_told_to_whoever_watches(monkeypatch, waits):
+    said = []
+
+    async def tell(words):
+        said.append(words)
+
+    door = Door(*[storm() for _ in range(LONG_STORM)], GOOD)
+    answered = await chain.ask(_backend(monkeypatch, door), GROUP, REQUEST, TALK, SHOWN, tell=tell)
+
+    assert answered.text == GOOD
+    # One wait until cured -- told before it, with the attempt, the kind of the trouble and the
+    # pause; and told again when the answer came after it. The words name no group: whoever
+    # carries them on knows whose they are.
+    assert len(said) == 2 and said[1] == "passed after repeats"
+    assert re.fullmatch(
+        rf"repeating: attempt 1 failed \(\w+\), next in {DEFAULT_BASE_SECONDS:.0f} s", said[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_came_at_once_is_not_told_of(monkeypatch, waits):
+    said = []
+
+    async def tell(words):
+        said.append(words)
+
+    await chain.ask(_backend(monkeypatch, Door(GOOD)), GROUP, REQUEST, TALK, SHOWN, tell=tell)
+
+    assert said == []
+
+
+@pytest.mark.asyncio
+async def test_a_telling_that_fails_loses_no_answer(monkeypatch, waits, journal):
+    async def tell(words):
+        raise RuntimeError("the store of the tasks is away")
+
+    door = Door(*[storm() for _ in range(LONG_STORM)], GOOD)
+    answered = await chain.ask(_backend(monkeypatch, door), GROUP, REQUEST, TALK, SHOWN, tell=tell)
+
+    assert answered.text == GOOD
+    assert [line for line in journal.loud if "could not tell" in line and "passed" in line]
+
+
+@pytest.mark.asyncio
+async def test_a_wait_inside_a_part_is_told_too(monkeypatch, pauses):
+    said = []
+
+    async def tell(words):
+        said.append(words)
+
+    storms = [storm() for _ in range(LONG_STORM)]
+    door = Judging(lambda talk: storms.pop() if storms else NO_RECORDS)
+    await _in_parts(_backend(monkeypatch, door), tell=tell)
+
+    assert [words.split(":")[0] for words in said] == ["repeating", "passed after repeats"]
+
+
 # --- an answer that is not taken stays to be seen ---
 
 

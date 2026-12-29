@@ -508,6 +508,95 @@ async def test_a_chain_that_fell_comes_back_as_one_that_fell(monkeypatch, memory
     ] == [("ERROR", True)]
 
 
+def _heavy_or_a_storm_first(storms=0):
+    """The door of a group in trouble: a storm for the first requests, then too heavy a request
+    for any talk of more than one message."""
+    left = [DoorAnswer(503, "The model is overloaded.") for _ in range(storms)]
+    too_heavy = (
+        "The input token count (300000) exceeds the maximum number of tokens allowed (250000)."
+    )
+
+    def judge(asked, talk):
+        if left:
+            return left.pop()
+        said = len(re.findall(r"(?m)^\[\d+\]\[", talk))
+        return DoorAnswer(400, too_heavy) if said > 1 else NO_RECORDS
+
+    return Judging(judge)
+
+
+class Watching:
+    """Whoever watches the work of the chains: what each said, with its group."""
+
+    def __init__(self):
+        self.said = []
+
+    async def on_stage(self, group, words):
+        self.said.append((group, words))
+
+
+async def test_a_chain_tells_of_its_waits_and_its_cuts_with_its_group(monkeypatch, memory, no_time):
+    watching = Watching()
+    # Six storms: the quick repeats of the call run out once, and the chain waits.
+    door = _heavy_or_a_storm_first(storms=6)
+    chain = await _chain(_backend(monkeypatch, door), memory, on_stage=watching.on_stage)
+
+    assert chain.fell == "" and [_ids(part.messages) for part in chain.parts] == [
+        [name] for name in _ids(TALKED)
+    ]
+    assert {group for group, _words in watching.said} == {"life"}
+    said = [words for _group, words in watching.said]
+    # The wait, in the words the step has for its own waits. What came after it was no answer
+    # but a request too heavy for the door, so no «passed» is told: a cut by weight is.
+    assert said[0].startswith("repeating: attempt 1 failed (") and said[0].endswith(" s")
+    assert "passed after repeats" not in said
+    # A cut by weight between the turns, then inside the one turn left -- in the step's words too.
+    assert said[1].startswith("cutting: 8 messages are too heavy for the door (")
+    assert said[1].endswith("); halves by turns")
+    inside = [words for words in said if words.startswith("cutting inside one turn (")]
+    assert inside[0].startswith(
+        "cutting inside one turn (2 messages, first m0): halves by messages;"
+    )
+    assert inside[0].endswith(")") and "too heavy for the door (" in inside[0]
+    assert len(inside) == 4
+
+
+async def test_a_chain_that_no_one_watches_tells_no_one(monkeypatch, memory, no_time):
+    chain = await _chain(_backend(monkeypatch, _heavy_or_a_storm_first(storms=6)), memory)
+
+    assert chain.fell == "" and len(chain.parts) == len(TALKED)
+
+
+async def test_a_watcher_that_fails_fells_no_chain(monkeypatch, memory, no_time, journal):
+    async def on_stage(group, words):
+        raise RuntimeError("the store of the tasks is away")
+
+    door = _heavy_or_a_storm_first(storms=6)
+    chain = await _chain(_backend(monkeypatch, door), memory, on_stage=on_stage)
+
+    assert chain.fell == "" and len(chain.parts) == len(TALKED)
+    assert [
+        line
+        for level, line, _traced in journal
+        if level == "WARNING" and "mini extraction of life: could not tell of its work" in line
+    ]
+
+
+async def test_the_spill_carries_the_watcher_to_its_chains(monkeypatch, laid, no_time):
+    watching = Watching()
+    storms = [DoorAnswer(503, "The model is overloaded.") for _ in range(6)]
+
+    def judge(group, talk):
+        return storms.pop() if group == "life" and storms else NO_RECORDS
+
+    await _spill(_backend(monkeypatch, Gathering(judge)), laid.files, on_stage=watching.on_stage)
+
+    assert [(group, words.split(":")[0]) for group, words in watching.said] == [
+        ("life", "repeating"),
+        ("life", "passed after repeats"),
+    ]
+
+
 async def test_a_chain_keeps_the_answers_it_did_not_take(monkeypatch, memory, no_time):
     in_words = "Не буду отвечать."
     door = Judging(lambda asked, talk: in_words if "яд" in talk else A_PAGE)

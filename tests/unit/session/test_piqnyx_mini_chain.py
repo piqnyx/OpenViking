@@ -143,8 +143,11 @@ class Door:
     """The client of the door: writes down every body and answers by the script, one answer a
     request; a script that ran out is a fault of the test."""
 
-    def __init__(self, *script):
+    def __init__(self, *script, models=()):
         self.script = list(script)
+        # The model each answer says it came from, in the order of the answers; none -- the
+        # answers name no model.
+        self.models = list(models)
         self.bodies = []
         self.stages = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
@@ -157,9 +160,12 @@ class Door:
             raise answer
         message = SimpleNamespace(content=str(answer), tool_calls=None)
         finish = _finish_of(answer)
-        return SimpleNamespace(
+        said = SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason=finish)], usage=None
         )
+        if self.models:
+            said.model = self.models.pop(0)
+        return said
 
 
 class Other:
@@ -424,6 +430,57 @@ async def test_a_cut_answer_of_a_backend_of_another_kind_is_not_read_either(word
         await _ask(Other(VLMResponse(content=words, finish_reason="length")))
 
     assert type(raised.value).__name__ == CUT_KIND
+
+
+# --- which model answered ---
+
+
+@pytest.mark.asyncio
+async def test_the_answer_tells_which_model_gave_it(monkeypatch, waits):
+    # The backend asks for «the-model»; the proxy let the request fall to another one, and the
+    # answer of the door says which.
+    door = Door(GOOD, models=["a-lesser-model"])
+    answered = await _ask(_backend(monkeypatch, door))
+
+    assert door.bodies[0]["model"] == "the-model"
+    assert answered.model == "a-lesser-model"
+
+
+@pytest.mark.asyncio
+async def test_the_model_is_that_of_the_answer_taken_and_of_each_one_that_was_not(
+    monkeypatch, pauses
+):
+    kept = []
+    door = Door(WORDS, Cut(CUT_AFTER_THE_FIRST), models=["the-first", "the-second"])
+    with pytest.raises(UnusableAnswer):
+        await chain.asking_again(
+            _backend(monkeypatch, door), GROUP, REQUEST, TALK, SHOWN, unread=kept
+        )
+    assert [(item.text, item.model) for item in kept] == [
+        (WORDS, "the-first"),
+        (CUT_AFTER_THE_FIRST, "the-second"),
+    ]
+
+    kept = []
+    door = Door(Stopped(WORDS), GOOD, models=["the-first", "the-second"])
+    vlm = _backend(monkeypatch, door)
+    answered = await chain.asking_again(vlm, GROUP, REQUEST, TALK, SHOWN, unread=kept)
+    assert [item.model for item in kept] == ["the-first"] and answered.model == "the-second"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_names_no_model_leaves_the_model_unknown(monkeypatch, waits):
+    # A model named by the answer before is not taken for the model of this one.
+    named = await _ask(_backend(monkeypatch, Door(GOOD, models=["the-other"])))
+    assert named.model == "the-other"
+    # A backend of another kind says nothing of who answered: the question forgets the model
+    # of the answer before it by itself.
+    assert (await _ask(Other(VLMResponse(content=GOOD)))).model == ""
+
+    named = await _ask(_backend(monkeypatch, Door(GOOD, models=["the-other"])))
+    assert named.model == "the-other"
+    # The door's own answer with no model in it: the backend says so.
+    assert (await _ask(_backend(monkeypatch, Door(GOOD)))).model == ""
 
 
 # --- an answer the door stopped before its end ---

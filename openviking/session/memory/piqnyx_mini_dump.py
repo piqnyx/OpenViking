@@ -41,13 +41,19 @@ def text_of(spilt: Spill) -> str:
                 {"message": message, "reason": reason} for message, reason in chain.refused
             ],
             "unread": [
-                {"messages": list(item.messages), "why": item.why, "answer": item.text}
+                {
+                    "messages": list(item.messages),
+                    "why": item.why,
+                    "model": item.model,
+                    "answer": item.text,
+                }
                 for item in chain.unread
             ],
             "parts": [
                 {
                     "messages": [message.id for message in part.messages],
                     "talk": talks.setdefault(part.answer.talk, len(talks)),
+                    "model": part.answer.model,
                     "asked": part.answer.asked,
                     "answer": part.answer.text,
                     "records": [asdict(record) for record in part.answer.records],

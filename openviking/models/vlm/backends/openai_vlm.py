@@ -5,6 +5,7 @@
 import base64
 import json
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
@@ -39,6 +40,25 @@ _DASHSCOPE_HOSTS = {
 
 
 _REASONING_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+
+
+# piqnyx (TZ-mini 14.1, шаг О8): the model the door's last answer in this context came from. The
+# proxy may let a request fall to another model than the one asked for, and the answer says which
+# (`model`); the transcript and the count of the tokens keep the model that was asked. What a
+# request gives its caller is not changed by this: whoever needs to know asks beside it.
+_ANSWERED_BY: ContextVar[str] = ContextVar("piqnyx_answered_by", default="")
+
+
+def answered_by() -> str:
+    """The model that gave the last answer of the door in this context; «» when the answer named
+    none, or no answer came since `forget_who_answered`."""
+    return _ANSWERED_BY.get()
+
+
+def forget_who_answered() -> None:
+    """Before a request whose answerer is to be known: an answer that names no model is not to
+    be taken for the work of the one that answered before it."""
+    _ANSWERED_BY.set("")
 
 
 class LengthCutText(str):
@@ -392,6 +412,8 @@ class OpenAIVLM(VLMBase):
                     raise too_heavy_from_the_door(error) from error
                 raise
             elapsed = time.perf_counter() - t0
+            # piqnyx (TZ-mini 14.1, шаг О8): who answered, for whoever asks beside the answer.
+            _ANSWERED_BY.set(str(getattr(response, "model", "") or ""))
             if tools is not None:
                 self._update_token_usage_from_response(response, duration_seconds=elapsed)
                 return self._build_vlm_response(response, has_tools=True)

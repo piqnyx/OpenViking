@@ -40,6 +40,7 @@ from piqnyx_memory_stand import (
     write_config,
 )
 
+from openviking.models.vlm.backends import openai_vlm
 from openviking.models.vlm.backends.openai_vlm import OpenAIVLM
 from openviking.models.vlm.base import VLMResponse
 from openviking.service.task_tracker import TaskStatus
@@ -95,18 +96,22 @@ def done_ids(stand: SessionStand, index: int = 1):
 class _Client:
     """The client of the door for the backend alone: the same words and end every time."""
 
-    def __init__(self, content, finish):
+    def __init__(self, content, finish, model=None):
         self.content = content
         self.finish = finish
+        self.model = model
         self.bodies = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
     async def _create(self, **body):
         self.bodies.append(body)
         message = SimpleNamespace(content=self.content, tool_calls=None)
-        return SimpleNamespace(
+        said = SimpleNamespace(
             choices=[SimpleNamespace(message=message, finish_reason=self.finish)], usage=None
         )
+        if self.model is not None:
+            said.model = self.model
+        return said
 
 
 def _backend(monkeypatch, client: _Client) -> OpenAIVLM:
@@ -448,3 +453,30 @@ async def test_a_merge_answer_that_cannot_be_read_is_still_asked_again_and_says_
     assert [request.kind for request in stand.door.requests] == [EXTRACTION] + [MERGE] * (
         RUNS_OF_A_STEP * ASKS_OF_A_MERGE
     )
+
+
+# --- which model answered (TZ-mini 14.1, шаг О8) ---
+
+
+@pytest.mark.asyncio
+async def test_the_backend_remembers_which_model_gave_the_last_answer(monkeypatch):
+    # The settings ask for the model «none»; the answer of the door names the one that gave it.
+    backend = _backend(monkeypatch, _Client(" words ", "stop", model="a-lesser-model"))
+    answer = await backend.get_completion_async(messages=[{"role": "user", "content": "words"}])
+
+    # What the backend gives is what it always was; who answered is beside it.
+    assert type(answer) is str and answer == "words"
+    assert openai_vlm.answered_by() == "a-lesser-model"
+
+    openai_vlm.forget_who_answered()
+    assert openai_vlm.answered_by() == ""
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_names_no_model_is_remembered_as_such(monkeypatch):
+    named = _backend(monkeypatch, _Client("words", "stop", model="the-other"))
+    await named.get_completion_async(messages=[{"role": "user", "content": "words"}])
+    unnamed = _backend(monkeypatch, _Client("words", "stop"))
+    await unnamed.get_completion_async(messages=[{"role": "user", "content": "words"}])
+
+    assert openai_vlm.answered_by() == ""

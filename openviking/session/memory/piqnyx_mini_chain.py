@@ -51,6 +51,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.message import Message
+from openviking.models.vlm.backends.openai_vlm import answered_by, forget_who_answered
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.memory_updater import ExtractContext
 from openviking.session.memory.piqnyx_mini_groups import groups_of
@@ -101,24 +102,28 @@ class Answer:
     """What a group answered: the text as the model sent it, the records that passed the rules
     and the notes of what the rules mended or threw away. `asked` and `talk` are the two messages
     the answer is to, as they went -- for whoever tells of the spill afterwards; «» when no one
-    was asked."""
+    was asked. `model` is the model the answer says it came from -- the proxy may let a request
+    fall to another than the one asked for; «» when the answer named none."""
 
     text: str
     records: List[Record]
     notes: List[Note]
     asked: str = ""
     talk: str = ""
+    model: str = ""
 
 
 @dataclass(frozen=True)
 class Unread:
     """An answer of a group that was not taken: cut at the output limit, or not the form. `text`
     is the answer as the model sent it, `why` the words of the error it was left with, `messages`
-    the ids of the messages of the part it was asked about -- none where no one knew them."""
+    the ids of the messages of the part it was asked about -- none where no one knew them, `model`
+    the model the answer says it came from («» -- it named none)."""
 
     text: str
     why: str
     messages: Tuple[str, ...] = ()
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -182,6 +187,10 @@ async def ask(
                 f"repeating: attempt {failed_attempts} failed ({kind}), next in {wait:.0f} s"
             )
 
+    # Who answers is asked beside the answer (`openai_vlm.answered_by`): the proxy may let the
+    # request fall to another model than the settings name. Forgotten first -- an answer that
+    # names no model is not the work of the one that answered the question before.
+    forget_who_answered()
     with bind_telemetry_stage(_STAGE):
         answer = await until_cured(
             ask_the_door,
@@ -189,6 +198,7 @@ async def ask(
             on_wait=tell_of_the_wait,
             wanted=answer_still_wanted,
         )
+    model = answered_by()
     if waited and tell is not None:
         try:
             await tell("passed after repeats")
@@ -208,7 +218,7 @@ async def ask(
             _beginning(text),
         )
         if unread is not None:
-            unread.append(Unread(text=str(text), why=_CUT))
+            unread.append(Unread(text=str(text), why=_CUT, model=model))
         raise AnswerCutAtTheLimit(_CUT)
     finish = getattr(answer, "finish_reason", None)
     if finish not in (None, "", "stop"):
@@ -224,7 +234,7 @@ async def ask(
             _beginning(text),
         )
         if unread is not None:
-            unread.append(Unread(text=str(text), why=_STOPPED))
+            unread.append(Unread(text=str(text), why=_STOPPED, model=model))
         raise UnusableAnswer(_STOPPED)
     try:
         records, notes = normalize(text, shown)
@@ -239,10 +249,10 @@ async def ask(
             _beginning(text),
         )
         if unread is not None:
-            unread.append(Unread(text=str(text), why=str(error)))
+            unread.append(Unread(text=str(text), why=str(error), model=model))
         raise
     _tell_of_the_thrown(group, notes)
-    return Answer(text=text, records=records, notes=notes, asked=request, talk=talk)
+    return Answer(text=text, records=records, notes=notes, asked=request, talk=talk, model=model)
 
 
 def _beginning(text: str) -> str:

@@ -67,8 +67,10 @@ LEFT = "Переписка: левая половина"
 RIGHT = "Переписка: правая половина"
 
 
-def answer(asked, talk, text, records=(), notes=()):
-    return Answer(text=text, records=list(records), notes=list(notes), asked=asked, talk=talk)
+def answer(asked, talk, text, records=(), notes=(), model=""):
+    return Answer(
+        text=text, records=list(records), notes=list(notes), asked=asked, talk=talk, model=model
+    )
 
 
 SPILT = Spill(
@@ -76,13 +78,21 @@ SPILT = Spill(
         "life": Chain(
             group="life",
             parts=[
-                Part([said(0), said(1)], answer("Запрос life", LEFT, "ответ 1", [PAGE], [MENDED])),
+                Part(
+                    [said(0), said(1)],
+                    answer("Запрос life", LEFT, "ответ 1", [PAGE], [MENDED], model="the-model"),
+                ),
                 Part([said(3)], answer("Запрос life", RIGHT, "ответ 2", [], [DROPPED])),
             ],
             refused=[("m2", "The request was blocked by the content policy.")],
             unread=[
                 Unread(text="Не буду.", why="not the form", messages=("m0", "m1", "m2", "m3")),
-                Unread(text='{"records": [{"kind"', why="cut at the limit", messages=("m2",)),
+                Unread(
+                    text='{"records": [{"kind"',
+                    why="cut at the limit",
+                    messages=("m2",),
+                    model="a-lesser-model",
+                ),
             ],
         ),
         "person": Chain(
@@ -133,7 +143,7 @@ def test_the_file_tells_the_names_the_first_wave_and_the_kinds_left_out():
 def test_a_part_tells_what_was_asked_what_came_and_what_passed():
     first, second = laid()["groups"]["life"]["parts"]
 
-    assert list(first) == ["messages", "talk", "asked", "answer", "records", "notes"]
+    assert list(first) == ["messages", "talk", "model", "asked", "answer", "records", "notes"]
     assert (first["messages"], first["asked"], first["answer"]) == (
         ["m0", "m1"],
         "Запрос life",
@@ -208,10 +218,27 @@ def test_the_answers_that_were_not_taken_are_told_whole():
 
     # What the model said, why it was not taken, and of which messages it was asked.
     assert groups["life"]["unread"] == [
-        {"messages": ["m0", "m1", "m2", "m3"], "why": "not the form", "answer": "Не буду."},
-        {"messages": ["m2"], "why": "cut at the limit", "answer": '{"records": [{"kind"'},
+        {
+            "messages": ["m0", "m1", "m2", "m3"],
+            "why": "not the form",
+            "model": "",
+            "answer": "Не буду.",
+        },
+        {
+            "messages": ["m2"],
+            "why": "cut at the limit",
+            "model": "a-lesser-model",
+            "answer": '{"records": [{"kind"',
+        },
     ]
     assert groups["soul"]["unread"] == []
+
+
+def test_a_part_tells_which_model_answered_it():
+    parts = laid()["groups"]["life"]["parts"]
+
+    # The model the answer named -- not the one that was asked for; «» when it named none.
+    assert [part["model"] for part in parts] == ["the-model", ""]
 
 
 def test_the_text_is_json_a_human_can_read_and_the_same_every_time():

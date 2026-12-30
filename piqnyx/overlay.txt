@@ -12,6 +12,7 @@ openviking/session/memory/piqnyx_mini_chain.py
 openviking/session/memory/piqnyx_mini_dump.py
 openviking/session/memory/piqnyx_mini_groups.py
 openviking/session/memory/piqnyx_mini_held.py
+openviking/session/memory/piqnyx_mini_narrowing.py
 openviking/session/memory/piqnyx_mini_normalizer.py
 openviking/session/memory/piqnyx_mini_request.py
 openviking/session/memory/piqnyx_mini_spill.py

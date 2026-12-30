@@ -1,0 +1,347 @@
+# piqnyx: the list of what memory holds, narrowed to the room a request has for it (TZ-mini 5.4.20).
+# SPDX-License-Identifier: AGPL-3.0
+"""The list of the folders and the files of a group grows with memory, and one day it does not fit
+the request. `narrowed` says what of it to show in the room there is: the folders always, the files
+of the days of the talk always, then the files written last, then the newest of the other days --
+one after another, up to the first that does not fit. What it leaves out it names.
+
+The size of a list is the length of the very lines the request shows (`shown_of_memory`); the tests
+take it the same way and no other. The kinds are the small templates of the samples: a group of
+kinds without a date (person), one of a kind with a date and a name (events), one where a kind of a
+day stands beside kinds without a date (life), a kind of one file in the common request (motto),
+and a kind with a request of its own (profile).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from piqnyx_mini_samples import HELD, templates
+
+# `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
+from openviking import AsyncOpenViking  # noqa: F401
+from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed
+from openviking.session.memory.piqnyx_mini_request import Held, shown_of_memory
+
+KINDS = list(templates().values())
+VALUES, HEALTH = "person/character/values", "person/body/health"
+DIARY, NOTES, DOING = "life/days/diary", "life/work/project_notes", "life/doing/activities"
+
+
+def _at(day: int) -> datetime:
+    return datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
+
+
+def _size(group: str, held: Held) -> int:
+    return len("\n".join(shown_of_memory(group, KINDS, held)))
+
+
+def _with(held: Held, files) -> Held:
+    """The same memory with these files alone."""
+    return Held(
+        note=held.note,
+        folders=held.folders,
+        files={path: held.files[path] for path in files},
+        whole=held.whole,
+        changed={path: held.changed[path] for path in files if path in held.changed},
+    )
+
+
+# A group of kinds without a date. Written last first: chestnost; uyut and svoboda in one second
+# (the path decides); spina; zametka has no time at all and comes last.
+PERSON = Held(
+    note="всё о самом человеке.",
+    folders={
+        f"{HEALTH}/other": "Прочее о здоровье",
+        f"{VALUES}/home": "",
+        f"{VALUES}/other": "",
+        f"{VALUES}/work": "ценности в работе.",
+    },
+    files={
+        f"{HEALTH}/other/spina.md": "Спина",
+        f"{VALUES}/zametka.md": "Прямо в папке вида",
+        f"{VALUES}/home/uyut.md": "",
+        f"{VALUES}/work/chestnost.md": "Честность в делах",
+        f"{VALUES}/work/svoboda.md": "Свобода выбора",
+    },
+    changed={
+        f"{HEALTH}/other/spina.md": _at(1),
+        f"{VALUES}/home/uyut.md": _at(3),
+        f"{VALUES}/work/chestnost.md": _at(5),
+        f"{VALUES}/work/svoboda.md": _at(3),
+    },
+)
+BY_THE_TIME = [
+    f"{VALUES}/work/chestnost.md",
+    f"{VALUES}/home/uyut.md",
+    f"{VALUES}/work/svoboda.md",
+    f"{HEALTH}/other/spina.md",
+    f"{VALUES}/zametka.md",
+]
+
+
+def test_a_list_that_fits_is_given_back_as_it_is():
+    # Below the room the request stays the same to the letter: the very picture, nothing hidden.
+    for group, held in {**HELD, "person": PERSON}.items():
+        for room in (_size(group, held), _size(group, held) + 1000):
+            assert narrowed(group, KINDS, held, room, ()) == Narrowed(held=held), group
+            assert narrowed(group, KINDS, held, room, ()).held is held, group
+    assert narrowed("person", KINDS, Held(), 0, ()) == Narrowed(held=Held())
+
+
+@pytest.mark.parametrize("shown", range(len(BY_THE_TIME)))
+def test_the_files_written_last_are_shown_first_up_to_the_first_that_does_not_fit(shown):
+    wanted = _with(PERSON, BY_THE_TIME[:shown])
+    room = _size("person", wanted)
+
+    just, tight = (narrowed("person", KINDS, PERSON, at, ()) for at in (room, room - 1))
+
+    assert just.fits and just.held == wanted
+    assert just.held.folders == PERSON.folders
+    # A sign less, and the last of them is out: only the folders do not fit at all then.
+    assert tight.held == _with(PERSON, BY_THE_TIME[: max(shown - 1, 0)])
+    assert tight.fits is (shown > 0)
+
+
+def test_what_is_left_out_is_named_by_its_kind_in_the_order_of_the_paths():
+    room = _size("person", _with(PERSON, BY_THE_TIME[:1]))
+
+    result = narrowed("person", KINDS, PERSON, room, ())
+
+    assert result.hidden == {
+        "health": (f"{HEALTH}/other/spina.md",),
+        "values": (
+            f"{VALUES}/home/uyut.md",
+            f"{VALUES}/work/svoboda.md",
+            f"{VALUES}/zametka.md",
+        ),
+    }
+    assert set(result.held.changed) == {f"{VALUES}/work/chestnost.md"}
+    assert result.held.note == PERSON.note
+
+
+def test_the_folders_of_kinds_without_a_date_are_never_left_out():
+    # By them the model lays a new file and the code checks where it lays: a folder left out would
+    # send a good record to «other». When they alone do not fit, that is said.
+    folders_alone = _with(PERSON, [])
+    room = _size("person", folders_alone)
+
+    result = narrowed("person", KINDS, PERSON, room - 1, ())
+
+    assert (result.fits, result.held) == (False, folders_alone)
+    assert sum(len(paths) for paths in result.hidden.values()) == 5
+    assert narrowed("person", KINDS, PERSON, 0, ()).held.folders == PERSON.folders
+
+
+def test_a_small_file_is_not_picked_from_behind_one_that_does_not_fit():
+    # «All that was written later than this is shown»: a border, not a sieve.
+    held = Held(
+        folders={"notes/misc/other": ""},
+        files={
+            "notes/misc/other/a.md": "А",
+            "notes/misc/other/dlinnoe.md": "Очень длинное название, которое не влезает никуда",
+            "notes/misc/other/z.md": "Я",
+        },
+        changed={
+            "notes/misc/other/a.md": _at(9),
+            "notes/misc/other/dlinnoe.md": _at(8),
+            "notes/misc/other/z.md": _at(7),
+        },
+    )
+    room = _size("notes", _with(held, ["notes/misc/other/a.md", "notes/misc/other/z.md"]))
+
+    result = narrowed("notes", KINDS, held, room, ())
+
+    assert result.held == _with(held, ["notes/misc/other/a.md"])
+    assert result.hidden == {"misc": ("notes/misc/other/dlinnoe.md", "notes/misc/other/z.md")}
+
+
+# A kind with a date and a name. The times of writing run against the dates on purpose: the date
+# of the path decides, not the time the file was written.
+EVENTS = Held(
+    folders={
+        "events/2025": "",
+        "events/2025/12": "",
+        "events/2025/12/31": "",
+        "events/2026": "",
+        "events/2026/08": "",
+        "events/2026/08/02": "",
+        "events/2026/09": "",
+        "events/2026/09/20": "",
+    },
+    files={
+        "events/2025/12/31/novyy_god.md": "2025-12-31 Новый год",
+        "events/2026/08/02/dozhd.md": "2026-08-02 Дождь",
+        "events/2026/09/20/avtobus.md": "2026-09-20 Автобус",
+        "events/2026/09/20/vstrecha.md": "2026-09-20 Встреча у моря",
+        "events/ne_po_forme.md": "Без даты в пути",
+    },
+    changed={
+        "events/2025/12/31/novyy_god.md": _at(50),
+        "events/2026/08/02/dozhd.md": _at(40),
+        "events/2026/09/20/avtobus.md": _at(10),
+        "events/2026/09/20/vstrecha.md": _at(20),
+        "events/ne_po_forme.md": _at(99),
+    },
+)
+THE_OLD_DAY = ["events/2025/12/31/novyy_god.md"]
+BY_THE_DATE = [
+    "events/2026/09/20/avtobus.md",
+    "events/2026/09/20/vstrecha.md",
+    "events/2026/08/02/dozhd.md",
+    "events/ne_po_forme.md",
+]
+
+
+def _events(files) -> Held:
+    """The events with these files and the folders of the dates that stand over them."""
+    over = {path.rsplit("/", up)[0] for path in files for up in (1, 2, 3)} - {"events", ""}
+    held = _with(EVENTS, files)
+    folders = {path: note for path, note in EVENTS.folders.items() if path in over}
+    return Held(folders=folders, files=held.files, changed=held.changed)
+
+
+@pytest.mark.parametrize("shown", range(len(BY_THE_DATE)))
+def test_the_days_of_the_talk_are_always_shown_and_then_the_newest_dates(shown):
+    # The talk is of an old day: its files stand first, whatever the dates of the others.
+    wanted = _events(THE_OLD_DAY + BY_THE_DATE[:shown])
+    room = _size("events", wanted)
+
+    just, tight = (
+        narrowed("events", KINDS, EVENTS, at, ["2025-12-31", "", "2025-12-31"])
+        for at in (room, room - 1)
+    )
+
+    assert just.fits and just.held == wanted
+    assert tight.held == _events(THE_OLD_DAY + BY_THE_DATE[: max(shown - 1, 0)])
+    assert tight.fits is (shown > 0)
+    assert just.hidden == ({"events": tuple(sorted(BY_THE_DATE[shown:]))})
+
+
+def test_the_folders_of_the_dates_stand_only_over_what_is_shown():
+    room = _size("events", _events(THE_OLD_DAY))
+
+    result = narrowed("events", KINDS, EVENTS, room, ["2025-12-31"])
+
+    assert set(result.held.folders) == {"events/2025", "events/2025/12", "events/2025/12/31"}
+
+
+def test_without_the_days_of_a_talk_no_day_is_shown_before_the_others():
+    wanted = _events(BY_THE_DATE[:2])
+
+    result = narrowed("events", KINDS, EVENTS, _size("events", wanted), ())
+
+    assert result.held == wanted
+    assert narrowed("events", KINDS, EVENTS, 0, ()).held == _events([])
+    assert narrowed("events", KINDS, EVENTS, 0, ()).fits is True  # nothing must be shown
+
+
+def test_an_empty_folder_of_a_date_is_not_shown_when_the_list_is_narrowed():
+    # The whole list does not fit by the line of a folder that holds nothing: every file is shown.
+    held = Held(
+        folders={**EVENTS.folders, "events/2024": ""}, files=EVENTS.files, changed=EVENTS.changed
+    )
+
+    result = narrowed("events", KINDS, held, _size("events", held) - 1, ())
+
+    assert (result.fits, result.hidden) == (True, {})
+    assert result.held.files == EVENTS.files and "events/2024" not in result.held.folders
+
+
+# A kind of a day beside kinds without a date: the old days go first, then what was written long
+# ago; the day of the talk stays to the end.
+LIFE = Held(
+    folders={
+        f"{DIARY}/2026": "",
+        f"{DIARY}/2026/08": "",
+        f"{DIARY}/2026/09": "",
+        f"{DOING}/sport": "Спорт",
+        f"{NOTES}/viking": "Заметки по Викингу",
+    },
+    files={
+        f"{DIARY}/2026/08/01.md": "01.md",
+        f"{DIARY}/2026/09/19.md": "19.md",
+        f"{DIARY}/2026/09/20.md": "20.md",
+        f"{DOING}/sport/beg.md": "Бег",
+        f"{NOTES}/viking/razliv.md": "Разлив",
+    },
+    changed={
+        f"{DIARY}/2026/08/01.md": _at(90),
+        f"{DIARY}/2026/09/19.md": _at(80),
+        f"{DIARY}/2026/09/20.md": _at(70),
+        f"{DOING}/sport/beg.md": _at(9),
+        f"{NOTES}/viking/razliv.md": _at(2),
+    },
+)
+THE_DAY = [f"{DIARY}/2026/09/20.md"]
+THEN = [
+    f"{DOING}/sport/beg.md",
+    f"{NOTES}/viking/razliv.md",
+    f"{DIARY}/2026/09/19.md",
+    f"{DIARY}/2026/08/01.md",
+]
+
+
+def _life(files) -> Held:
+    held = _with(LIFE, files)
+    over = {path.rsplit("/", up)[0] for path in files if path.startswith(DIARY) for up in (1, 2)}
+    folders = {
+        path: note
+        for path, note in LIFE.folders.items()
+        if not path.startswith(DIARY) or path in over
+    }
+    return Held(folders=folders, files=held.files, changed=held.changed)
+
+
+@pytest.mark.parametrize("shown", range(len(THEN) + 1))
+def test_beside_kinds_without_a_date_the_old_days_are_the_first_to_go(shown):
+    wanted = _life(THE_DAY + THEN[:shown])
+
+    result = narrowed("life", KINDS, LIFE, _size("life", wanted), ["2026-09-20"])
+
+    assert result.fits and result.held == wanted
+    if shown < len(THEN):
+        assert result.hidden  # something is left out, and it is named
+    else:
+        assert result.held == LIFE and not result.hidden
+
+
+def test_a_group_with_nothing_to_leave_out_is_said_not_to_fit():
+    # A kind with a request of its own shows its one file; a kind of one file in the common
+    # request, too. There is nothing to narrow there.
+    profile = Held(whole={"profile": "- живёт у моря\n- пьёт кофе"})
+    motto = HELD["motto"]
+
+    for group, held in (("profile", profile), ("motto", motto)):
+        result = narrowed(group, KINDS, held, _size(group, held) - 1, ())
+        assert (result.fits, result.hidden) == (False, {}), group
+        assert result.held == held, group
+
+
+@pytest.mark.parametrize(
+    "group, held, days",
+    [("person", PERSON, ()), ("events", EVENTS, ("2025-12-31",)), ("life", LIFE, ("2026-09-20",))],
+)
+def test_whatever_the_room_the_list_keeps_to_it_and_grows_with_it(group, held, days):
+    whole = _size(group, held)
+    least = narrowed(group, KINDS, held, 0, days).held
+    before = set(least.files)
+
+    for room in range(whole + 2):
+        result = narrowed(group, KINDS, held, room, days)
+        shown = set(result.held.files)
+        left_out = {path for paths in result.hidden.values() for path in paths}
+
+        assert result.fits is (_size(group, least) <= room), room
+        assert _size(group, result.held) <= room or (not result.fits and result.held == least), room
+        assert shown >= before, room  # more room never hides what less room showed
+        assert shown | left_out == set(held.files) and not shown & left_out, room
+        assert set(result.held.changed) == shown & set(held.changed), room
+        before = shown
+    assert before == set(held.files)
+
+
+def test_a_group_nobody_has_a_kind_of_is_refused_as_its_request_is():
+    with pytest.raises(ValueError, match="no kind of memory stands in the group 'no_such_group'"):
+        narrowed("no_such_group", KINDS, Held(), 100, ())

@@ -1036,6 +1036,59 @@ def test_the_one_file_of_a_kind_is_shown_when_it_is_there(held, files):
     assert shown.kinds == GROUPS["profile"] and shown.all_kinds == frozenset(KINDS)
 
 
+def test_a_part_of_memory_was_shown_and_all_of_it_is_there():
+    # TZ-mini 5.4.20: the list did not fit, and the request showed a part of the files. The
+    # normalizer is told both: what the model saw, and what is there.
+    memory = HELD["person"]
+    seen = ["person/body/health/other/spina.md", "person/character/values/work/svoboda.md"]
+    part = Held(
+        note=memory.note,
+        folders=memory.folders,
+        files={path: memory.files[path] for path in seen},
+    )
+    asked = request("person", KINDS.values(), part, not_shown=3)
+
+    shown = chain.shown_of(GROUPS["person"], part, list(KINDS), THE_TALK, memory=memory)
+
+    assert shown.files == set(seen) and shown.live == set(memory.files)
+    assert len(shown.live) == 5
+    assert "Список неполный: не показано файлов — 3" in asked
+    assert (set(shown.folders), set(shown.files)) == _listed(asked)
+    assert shown.folders == set(memory.folders)
+
+
+def test_all_of_memory_shown_is_all_that_is_there():
+    shown = chain.shown_of(GROUPS["person"], HELD["person"], list(KINDS), THE_TALK)
+    same = chain.shown_of(
+        GROUPS["person"], HELD["person"], list(KINDS), THE_TALK, memory=HELD["person"]
+    )
+
+    assert shown.live == shown.files == set(HELD["person"].files)
+    assert same == shown
+
+
+def test_what_is_there_is_of_the_kinds_of_the_group_alone_and_has_the_one_file_of_a_kind():
+    alien = {"notes/misc/other/klyuchi.md": "Ключи", **HELD["person"].files}
+    memory = Held(files=alien, whole={"profile": "- живёт у моря"})
+
+    of_person = chain.shown_of(GROUPS["person"], Held(), list(KINDS), THE_TALK, memory=memory)
+    of_profile = chain.shown_of(GROUPS["profile"], memory, list(KINDS), THE_TALK, memory=memory)
+
+    assert of_person.files == frozenset() and of_person.live == set(HELD["person"].files)
+    assert of_profile.live == {"profile.md"} == of_profile.files
+
+
+def test_a_file_shown_that_memory_has_not_is_refused():
+    part = Held(files={"person/character/values/work/vydumka.md": ""})
+
+    with pytest.raises(ValueError, match="shown to the model and not there"):
+        chain.shown_of(GROUPS["person"], part, list(KINDS), THE_TALK, memory=HELD["person"])
+
+
+def test_an_answer_says_that_nothing_was_left_out_unless_told():
+    assert chain.Answer(text="", records=[], notes=[]).not_shown == 0
+
+
 @pytest.mark.asyncio
 async def test_a_long_message_is_cut_and_numbered_as_viking_does_it(monkeypatch, pauses):
     long = " ".join(f"Это предложение номер {number} о долгом дне у моря." for number in range(8))

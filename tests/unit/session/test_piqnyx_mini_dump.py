@@ -17,6 +17,7 @@ folder of the test; what a real spill gives is told in `test_piqnyx_mini_spill.p
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -143,7 +144,16 @@ def test_the_file_tells_the_names_the_first_wave_and_the_kinds_left_out():
 def test_a_part_tells_what_was_asked_what_came_and_what_passed():
     first, second = laid()["groups"]["life"]["parts"]
 
-    assert list(first) == ["messages", "talk", "model", "asked", "answer", "records", "notes"]
+    assert list(first) == [
+        "messages",
+        "talk",
+        "model",
+        "not_shown",
+        "asked",
+        "answer",
+        "records",
+        "notes",
+    ]
     assert (first["messages"], first["asked"], first["answer"]) == (
         ["m0", "m1"],
         "Запрос life",
@@ -239,6 +249,15 @@ def test_a_part_tells_which_model_answered_it():
 
     # The model the answer named -- not the one that was asked for; «» when it named none.
     assert [part["model"] for part in parts] == ["the-model", ""]
+
+
+def test_a_part_tells_how_many_files_its_request_did_not_show():
+    # TZ-mini 5.4.20: a list that does not fit the request shows a part of the files.
+    narrowed = Part([said(0)], replace(answer("Запрос", WHOLE, "о"), not_shown=1240))
+    spilt = Spill(chains={"life": Chain(group="life", parts=[narrowed])})
+
+    assert [part["not_shown"] for part in laid()["groups"]["life"]["parts"]] == [0, 0]
+    assert json.loads(dump.text_of(spilt))["groups"]["life"]["parts"][0]["not_shown"] == 1240
 
 
 def test_the_text_is_json_a_human_can_read_and_the_same_every_time():

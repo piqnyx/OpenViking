@@ -103,7 +103,8 @@ class Answer:
     and the notes of what the rules mended or threw away. `asked` and `talk` are the two messages
     the answer is to, as they went -- for whoever tells of the spill afterwards; «» when no one
     was asked. `model` is the model the answer says it came from -- the proxy may let a request
-    fall to another than the one asked for; «» when the answer named none."""
+    fall to another than the one asked for; «» when the answer named none. `not_shown` is how many
+    files of the group the request did not show because its list would not fit (TZ-mini 5.4.20)."""
 
     text: str
     records: List[Record]
@@ -111,6 +112,7 @@ class Answer:
     asked: str = ""
     talk: str = ""
     model: str = ""
+    not_shown: int = 0
 
 
 @dataclass(frozen=True)
@@ -316,20 +318,27 @@ def _to_be_asked_again(error: BaseException) -> bool:
     return isinstance(error, UnusableAnswer) and not isinstance(error, AnswerCutAtTheLimit)
 
 
-def shown_of(kinds: Mapping[str, Kind], held: Held, all_kinds: Iterable[str], talk: Talk) -> Shown:
+def shown_of(
+    kinds: Mapping[str, Kind],
+    held: Held,
+    all_kinds: Iterable[str],
+    talk: Talk,
+    memory: Optional[Held] = None,
+) -> Shown:
     """What the request of a group showed the model, as the normalizer needs it.
 
     The folders and the files are those the request lists (`piqnyx_mini_request._listing`): under
     the folder of a kind of the group -- the folders memory holds and the folder of every file,
     never the folder of the kind itself; the one file of a kind when it is there. The days are
     those of the talk the request went with.
+
+    `held` is what the request showed. When its list did not fit and it showed a part of the
+    files (TZ-mini 5.4.20), `memory` is all that memory holds for the group: its files are there
+    though the model did not see them (`Shown.live`). Not given -- all that is there was shown.
+    Raises `ValueError` when a file shown is not of `memory`.
     """
-    under = tuple(f"{kind.base}/" for kind in kinds.values() if kind.base)
-    files = {path for path in held.files if path.startswith(under)}
-    folders = {path for path in held.folders if path.startswith(under)}
-    folders |= {path.rsplit("/", 1)[0] for path in files}
-    folders -= {kind.base for kind in kinds.values()}
-    files |= {kind.file for kind in kinds.values() if kind.file and kind.name in held.whole}
+    folders, files = _listed_of(kinds, held)
+    live = None if memory is None else frozenset(_listed_of(kinds, memory)[1])
     return Shown(
         kinds=dict(kinds),
         folders=frozenset(folders),
@@ -337,7 +346,19 @@ def shown_of(kinds: Mapping[str, Kind], held: Held, all_kinds: Iterable[str], ta
         all_kinds=frozenset(all_kinds),
         days=talk.days,
         first_day=talk.first_day,
+        live=live,
     )
+
+
+def _listed_of(kinds: Mapping[str, Kind], held: Held) -> Tuple[set, set]:
+    """The folders and the files of the kinds of a group that a picture of memory holds."""
+    under = tuple(f"{kind.base}/" for kind in kinds.values() if kind.base)
+    files = {path for path in held.files if path.startswith(under)}
+    folders = {path for path in held.folders if path.startswith(under)}
+    folders |= {path.rsplit("/", 1)[0] for path in files}
+    folders -= {kind.base for kind in kinds.values()}
+    files |= {kind.file for kind in kinds.values() if kind.file and kind.name in held.whole}
+    return folders, files
 
 
 async def asked_about(

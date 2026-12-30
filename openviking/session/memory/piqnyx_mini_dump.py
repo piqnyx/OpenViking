@@ -54,6 +54,7 @@ def text_of(spilt: Spill) -> str:
                     "messages": [message.id for message in part.messages],
                     "talk": talks.setdefault(part.answer.talk, len(talks)),
                     "model": part.answer.model,
+                    "not_shown": part.answer.not_shown,
                     "asked": part.answer.asked,
                     "answer": part.answer.text,
                     "records": [asdict(record) for record in part.answer.records],

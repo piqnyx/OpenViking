@@ -481,34 +481,92 @@ def test_a_picture_of_a_part_that_is_not_of_the_kinds_of_the_group_is_refused(on
         of_the_kinds("person", KINDS, PERSON, only)
 
 
-# A group that is asked in parts is cut in two: its kinds by their names, the border where the
-# lists of the two parts are nearest in length. A part is called by the group and its kinds.
+# A group that is asked in parts is cut in two along the tree: its kinds by the paths of their
+# folders -- the kinds of one folder stand together -- the border where the lists of the two parts
+# are nearest in length. A part is called by the group and its kinds. In the samples the paths
+# run health (body), values (character), goals (drive).
 def _list_of_the_kinds(group: str, held: Held, only) -> int:
     part = of_the_kinds(group, KINDS, held, only)
     return len("\n".join(shown_of_memory(group, KINDS, part)))
 
 
 def test_a_group_is_cut_where_the_lists_of_its_parts_are_nearest_in_length():
-    # Three kinds; the values hold nearly all. By the number of kinds the first would stand
-    # alone; by the lists the values do.
-    assert in_two("person", KINDS, PERSON) == (["goals", "health"], ["values"])
+    # Three kinds; the values hold nearly all and the goals nothing: the health stands alone.
+    assert in_two("person", KINDS, PERSON) == (["health"], ["values", "goals"])
     assert _list_of_the_kinds("person", PERSON, ["goals"]) == 0
     assert _list_of_the_kinds("person", PERSON, ["values"]) > (
         _list_of_the_kinds("person", PERSON, ["health"])
     )
-    # The other way round, and the border moves.
+    # With the goals the heaviest of the three, the border moves: by the number of kinds it
+    # would stand after the first; by the lists the goals stand alone.
     heavy_goals = Held(
-        folders={"person/drive/goals/now": ""},
-        files={f"person/drive/goals/now/tsel_{n}.md": "Цель" for n in range(40)},
+        folders={**PERSON.folders, "person/drive/goals/now": ""},
+        files={
+            **PERSON.files,
+            **{f"person/drive/goals/now/tsel_{n}.md": "Цель, о которой сказано" for n in range(40)},
+        },
     )
-    assert in_two("person", KINDS, heavy_goals) == (["goals"], ["health", "values"])
+    assert in_two("person", KINDS, heavy_goals) == (["health", "values"], ["goals"])
+
+
+def test_the_kinds_of_one_folder_are_not_parted_by_the_names_of_the_kinds():
+    # A kind whose folder lies beside the goals' and whose name comes last: by the names the two
+    # of the folder «drive» would fall into different parts; by the paths they stand together.
+    zeal = templates()["goals"]
+    zeal = zeal.model_copy(
+        update={
+            "memory_type": "zeal",
+            "directory": zeal.directory.replace("drive/goals", "drive/zeal"),
+        }
+    )
+    kinds = [*KINDS, zeal]
+    held = Held(
+        files={
+            f"{HEALTH}/other/a.md": "Здоровье",
+            f"{VALUES}/work/a.md": "Ценность",
+            "person/drive/goals/now/a.md": "Цель",
+            "person/drive/zeal/now/a.md": "Рвение",
+        }
+    )
+
+    assert in_two("person", kinds, held) == (["health", "values"], ["goals", "zeal"])
+    assert name_of_the_part("person", kinds, ["zeal", "goals"]) == "person[goals,zeal]"
+
+
+def test_the_border_stands_between_folders_while_there_is_one_to_stand_between():
+    # The two kinds of the folder «drive» hold all there is, alike: by the lengths alone the
+    # border would stand between them. It stands between folders -- the first there is -- and a
+    # folder is cut only when it is all that is left.
+    zeal = templates()["goals"]
+    zeal = zeal.model_copy(
+        update={
+            "memory_type": "zeal",
+            "directory": zeal.directory.replace("drive/goals", "drive/zeal"),
+        }
+    )
+    kinds = [*KINDS, zeal]
+    held = Held(
+        files={
+            **{f"person/drive/goals/now/tsel_{n}.md": "Цель, о которой сказано" for n in range(30)},
+            **{f"person/drive/zeal/now/tsel_{n}.md": "Цель, о которой сказано" for n in range(30)},
+        }
+    )
+
+    assert in_two("person", kinds, held) == (["health"], ["values", "goals", "zeal"])
+    assert in_two("person", kinds, held, ["values", "goals", "zeal"]) == (
+        ["values"],
+        ["goals", "zeal"],
+    )
+    assert in_two("person", kinds, held, ["goals", "zeal"]) == (["goals"], ["zeal"])
+    # With nothing in memory either: neither part is empty.
+    assert in_two("person", kinds, Held(), ["goals", "zeal"]) == (["goals"], ["zeal"])
 
 
 @pytest.mark.parametrize(
     "group, held", [("person", PERSON), ("person", SHORT_PERSON), ("life", LIFE), ("life", Held())]
 )
 def test_no_other_border_makes_the_two_lists_nearer_in_length(group, held):
-    kinds = sorted(name for name, kind in GROUPS[group].items())
+    kinds = sorted(GROUPS[group], key=lambda name: (GROUPS[group][name].base, name))
     first, second = in_two(group, KINDS, held)
 
     assert first + second == kinds and first and second
@@ -526,12 +584,12 @@ def test_no_other_border_makes_the_two_lists_nearer_in_length(group, held):
 
 
 def test_with_nothing_to_tell_the_borders_apart_the_first_kind_stands_alone():
-    assert in_two("person", KINDS, Held()) == (["goals"], ["health", "values"])
+    assert in_two("person", KINDS, Held()) == (["health"], ["values", "goals"])
 
 
 def test_a_part_of_a_group_is_cut_in_two_as_the_group_is():
     assert in_two("person", KINDS, PERSON, ["values", "health"]) == (["health"], ["values"])
-    assert in_two("person", KINDS, PERSON, ["goals", "values"]) == (["goals"], ["values"])
+    assert in_two("person", KINDS, PERSON, ["goals", "values"]) == (["values"], ["goals"])
 
 
 @pytest.mark.parametrize("group, only", [("notes", None), ("person", ["values"]), ("events", None)])

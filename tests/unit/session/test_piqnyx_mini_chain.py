@@ -2216,8 +2216,8 @@ async def test_a_group_of_several_kinds_whose_list_does_not_fit_is_to_be_asked_i
     with pytest.raises(chain.GroupInParts) as raised:
         await _asked_about(_backend(monkeypatch, door), "person", BESIDE, may_part=True)
 
-    # The kinds by their names, cut where the lists of the two parts are nearest in length.
-    assert raised.value.parts == (["goals", "health"], ["values"])
+    # The kinds by the paths of their folders, cut where the two lists are nearest in length.
+    assert raised.value.parts == (["health"], ["values", "goals"])
     assert raised.value.parts == in_two("person", KINDS.values(), BESIDE)
     # Nothing passed the door, and no file was hidden from anyone.
     assert door.asked == [whole] and journal.loud == []
@@ -2291,7 +2291,7 @@ async def test_the_sign_goes_up_through_the_cutting_as_it_is(monkeypatch, pauses
         )
 
     # Neither cut by weight nor taken for a message the door refused.
-    assert raised.value.parts == (["goals", "health"], ["values"])
+    assert raised.value.parts == (["health"], ["values", "goals"])
     assert (told.done, told.split, told.inside, told.refused) == ([], [], [], [])
     assert len(door.bodies) == 1
 

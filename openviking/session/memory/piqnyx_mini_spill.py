@@ -362,7 +362,7 @@ async def chains_of(
         ]
     except GroupInParts as given:
         sign = given
-    kinds = " | ".join(", ".join(part) for part in sign.parts)
+    kinds = " | ".join(", ".join(sorted(part)) for part in sign.parts)
     logger.warning(
         "mini extraction of %s: its list of memory does not fit the door with the talk; the "
         "group is asked in parts of its kinds: %s",

@@ -1231,6 +1231,7 @@ async def test_what_a_spill_brought_is_laid_as_a_file_to_read(monkeypatch, laid,
 # of these tests weighs a request by its characters.
 
 P_WORK, P_HEALTH = "person/character/values/work", "person/body/health/other"
+P_GOALS = "person/drive/goals/now"
 
 
 def _headings(asked: str) -> tuple:
@@ -1278,8 +1279,9 @@ class Weighing:
 @pytest.fixture
 def crowded(laid):
     """The memory of the samples with a crowd in the group «person»: sixty files more of the
-    values (sixty-four with those of the samples) and three hundred more of the health (three
-    hundred and one); the goals hold nothing."""
+    values (sixty-four with those of the samples), three hundred more of the health (three
+    hundred and one) and three hundred of the goals. By the paths of their folders the kinds run
+    health, values, goals."""
     for number in range(60):
         title = f"Дело {number}: " + "о нём сказано много, " * 6
         (laid.place / P_WORK / f"delo_{number:02d}.md").write_text(f"# {title}\n", encoding="utf-8")
@@ -1287,6 +1289,12 @@ def crowded(laid):
         title = f"Болезнь {number}: " + "о ней много слов, " * 6
         path = laid.place / P_HEALTH / f"bolezn_{number:03d}.md"
         path.write_text(f"# {title}\n", encoding="utf-8")
+    (laid.place / P_GOALS).mkdir(parents=True)
+    for number in range(300):
+        title = f"Цель {number}: " + "о ней много слов, " * 6
+        (laid.place / P_GOALS / f"tsel_{number:03d}.md").write_text(
+            f"# {title}\n", encoding="utf-8"
+        )
     return laid
 
 
@@ -1309,28 +1317,32 @@ async def test_a_group_whose_list_does_not_fit_is_asked_in_parts_of_its_kinds(
         group
         for name in GROUPS
         for group in (
-            ["person[goals]", "person[health]", "person[values]"] if name == "person" else [name]
+            ["person[health]", "person[values]", "person[goals]"] if name == "person" else [name]
         )
     ]
     assert [spilt.chains[name].kinds for name in spilt.chains if name.startswith("person")] == [
-        ("goals",),
         ("health",),
         ("values",),
+        ("goals",),
     ]
     assert not any(chain.fell for chain in spilt.chains.values())
-    # The road of the group: whole -- too heavy; goals and health -- too heavy; goals; health
-    # -- too heavy, and one kind is narrowed; values. One after another.
+    # The road of the group, along the tree: whole -- too heavy; the health -- too heavy, and one
+    # kind is narrowed; the values and the goals -- too heavy, parted again; the values; the
+    # goals -- too heavy, narrowed. One after another.
     assert [_headings(asked) for asked in door.of_person] == [
         ("goals", "health", "values"),
-        ("goals", "health"),
-        ("goals",),
         ("health",),
         ("health",),
+        ("goals", "values"),
         ("values",),
+        ("goals",),
+        ("goals",),
     ]
-    whole, half, goals, health, narrowed, values = door.of_person
+    whole, health, narrowed, half, values, goals, fewer_goals = door.of_person
     assert len(_files_listed(values)) == 64 and "Список неполный" not in values
     assert 0 < len(_files_listed(narrowed)) < 300 and len(_files_listed(health)) == 301
+    assert 0 < len(_files_listed(fewer_goals)) < 300 and len(_files_listed(goals)) == 300
+    assert len(_files_listed(half)) == 364
     # The parts say so: of the one that was narrowed -- how many files it did not show.
     (part,) = spilt.chains["person[health]"].parts
     assert part.answer.not_shown == 301 - len(_files_listed(narrowed))
@@ -1350,16 +1362,19 @@ async def test_a_parting_is_told_of_in_the_journal_and_to_whoever_watches(
     parted = [line for level, line, _ in journal if level == "WARNING" and "in parts" in line]
     assert parted == [
         "mini extraction of person: its list of memory does not fit the door with the talk; "
-        "the group is asked in parts of its kinds: goals, health | values",
-        "mini extraction of person[goals,health]: its list of memory does not fit the door "
-        "with the talk; the group is asked in parts of its kinds: goals | health",
+        "the group is asked in parts of its kinds: health | goals, values",
+        "mini extraction of person[goals,values]: its list of memory does not fit the door "
+        "with the talk; the group is asked in parts of its kinds: values | goals",
     ]
     assert [(g, w) for g, w in watching.said if w.startswith("asking in parts")] == [
-        ("person", "asking in parts of the kinds: goals, health | values"),
-        ("person[goals,health]", "asking in parts of the kinds: goals | health"),
+        ("person", "asking in parts of the kinds: health | goals, values"),
+        ("person[goals,values]", "asking in parts of the kinds: values | goals"),
     ]
-    # The narrowing of the one kind is told of by the name of its part.
-    assert [g for g, w in watching.said if w.startswith("narrowing")] == ["person[health]"]
+    # The narrowing of one kind is told of by the name of its part.
+    assert [g for g, w in watching.said if w.startswith("narrowing")] == [
+        "person[health]",
+        "person[goals]",
+    ]
     # The spill counts the chains: seven groups as they were and three parts.
     assert _summed_up(journal) == [
         "mini extraction: 10 groups asked, 0 records, 0 thrown away, 0 messages left out, "
@@ -1368,12 +1383,12 @@ async def test_a_parting_is_told_of_in_the_journal_and_to_whoever_watches(
     # Every chain tells of the memory it was to show; the parts -- of their own.
     told = _of_memory(journal)
     assert set(told) == set(GROUPS) | {
-        "person[goals,health]",
+        "person[goals,values]",
         "person[goals]",
         "person[health]",
         "person[values]",
     }
-    assert told["person[goals]"].startswith("memory holds 0 folders, 0 files and 0 whole files")
+    assert told["person[goals]"].startswith("memory holds 1 folders, 300 files and 0 whole files")
     assert told["person[values]"].startswith("memory holds 3 folders, 64 files and 0 whole files")
 
 
@@ -1421,8 +1436,8 @@ async def test_a_chain_asked_about_a_part_tells_the_sign_up_with_the_memory_it_r
     with pytest.raises(GroupInParts) as raised:
         await _chain(_backend(monkeypatch, door), crowded.files, "person", **told.both)
 
-    assert raised.value.parts == (["goals", "health"], ["values"])
-    assert len(raised.value.memory.files) == 365 and told.fell == []
+    assert raised.value.parts == (["health"], ["values", "goals"])
+    assert len(raised.value.memory.files) == 665 and told.fell == []
     # Asked about a part by its name, with the memory handed in: nothing is read anew.
     monkeypatch.setattr(crowded.files, "tree", None)
     chain = await _chain(
@@ -1447,9 +1462,9 @@ async def test_a_telling_of_a_parting_that_fails_parts_the_group_all_the_same(
     spilt = await _spill(_backend(monkeypatch, door), crowded.files, on_stage=on_stage)
 
     assert [name for name in spilt.chains if name.startswith("person")] == [
-        "person[goals]",
         "person[health]",
         "person[values]",
+        "person[goals]",
     ]
     assert not any(chain.fell for chain in spilt.chains.values())
     assert [

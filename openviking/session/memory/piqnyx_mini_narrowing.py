@@ -137,20 +137,29 @@ def in_two(
     only: Optional[Collection[str]] = None,
 ) -> Tuple[List[str], List[str]]:
     """The kinds of a group -- or of the part of it `only` names -- cut in two parts to be asked
-    about apart (TZ-mini 5.4.20): the kinds by their names, the border where the lists of the two
-    parts are nearest in length, the earliest of such borders. Raises `ValueError` for one kind
-    and for an `only` that is not a part of the kinds of the group.
+    about apart (TZ-mini 5.4.20). The cut goes along the tree: the kinds stand by the paths of
+    their folders, and the border stands between two folders -- where the lists of the two parts
+    are nearest in length, the earliest of such borders; the kinds of one folder are parted only
+    when that folder is all there is. The names of the two parts come in that order. Raises `ValueError` for one kind and for an `only` that is not a
+    part of the kinds of the group.
     """
     every = list(every)
-    names = [kind.name for kind in asked_kinds(group, every, only)]
+    along_the_tree = sorted(
+        asked_kinds(group, every, only), key=lambda kind: (kind.base or kind.file, kind.name)
+    )
+    names = [kind.name for kind in along_the_tree]
     if len(names) < 2:
         raise ValueError(f"one kind of the group {group!r} cannot be asked about in parts")
     lists = [
         len("\n".join(shown_of_memory(group, every, of_the_kinds(group, every, held, [name]))))
         for name in names
     ]
+    # A border between two folders, while there is one: the kinds of one folder are parted only
+    # when the folder is all there is to part.
+    folders = [(kind.base or kind.file).rsplit("/", 1)[0] for kind in along_the_tree]
+    between = [at for at in range(1, len(names)) if folders[at - 1] != folders[at]]
     border = min(
-        range(1, len(names)),
+        between or range(1, len(names)),
         key=lambda at: (abs(sum(lists[:at]) - sum(lists[at:])), at),
     )
     return names[:border], names[border:]

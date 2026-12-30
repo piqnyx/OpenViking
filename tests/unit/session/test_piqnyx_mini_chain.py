@@ -2423,3 +2423,45 @@ async def test_the_cutting_of_a_part_is_told_of_by_its_name(monkeypatch, pauses,
         for line in cutting_journal
         if "too heavy for the door" in line
     )
+
+
+@pytest.mark.asyncio
+async def test_a_talk_cut_by_its_weight_alone_leaves_the_group_free_to_be_parted(
+    monkeypatch, pauses
+):
+    # The talk is longer than the list: too heavy, it is the talk that is cut. Its half is shorter
+    # than the list, and still too heavy with it: now the list gives way. Nothing of the chain
+    # has reached the model yet -- the door only weighed -- so the group is parted, not narrowed.
+    story = "Длинный рассказ о долгом дне у моря. " * 85
+    talked = [
+        said(0, "user", story, "2026-09-20T10:00:00Z"),
+        said(1, "assistant", "Записала.", "2026-09-20T10:01:00Z"),
+        said(2, "user", story, "2026-09-20T12:00:00Z"),
+        said(3, "assistant", "Отметила.", "2026-09-20T12:01:00Z"),
+        said(4, "user", story, "2026-09-20T14:00:00Z"),
+        said(5, "assistant", "Хороший день.", "2026-09-20T14:01:00Z"),
+        said(6, "user", story, "2026-09-20T19:00:00Z"),
+        said(7, "assistant", "Записала прогулку.", "2026-09-20T19:01:00Z"),
+    ]
+    whole, left, right = (len(_text_of(messages)) for messages in (talked, talked[:4], talked[4:]))
+    asked = request("person", KINDS.values(), MANY, ranges=True, days="")
+    listed = len(_list_of(asked))
+    assert max(left, right) < listed < whole
+    # A ceiling the first half does not pass under with the whole list.
+    door = Weighing((len(asked) + left) // 2 - 500)
+    told = Told()
+
+    with pytest.raises(chain.GroupInParts) as raised:
+        await _in_parts(
+            _backend(monkeypatch, door),
+            "person",
+            MANY,
+            messages=talked,
+            may_part=True,
+            **told.all,
+        )
+
+    assert raised.value.parts == in_two("person", KINDS.values(), MANY)
+    # Weighed twice -- the whole talk, then its first half -- and nothing passed the door.
+    assert len(door.bodies) == 2 and all(weight > door.ceiling for weight in door.weights)
+    assert [ids for ids, _heavy in told.split] == [_ids(talked)] and told.done == []

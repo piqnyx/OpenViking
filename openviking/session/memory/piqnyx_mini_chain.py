@@ -52,14 +52,24 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from openviking.message import Message
 from openviking.models.vlm.backends.openai_vlm import answered_by, forget_who_answered
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.memory_updater import ExtractContext
-from openviking.session.memory.piqnyx_mini_groups import groups_of
-from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed
+from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed, of_the_kinds
 from openviking.session.memory.piqnyx_mini_normalizer import (
     Kind,
     Note,
@@ -67,7 +77,12 @@ from openviking.session.memory.piqnyx_mini_normalizer import (
     Shown,
     normalize,
 )
-from openviking.session.memory.piqnyx_mini_request import Held, request, shown_of_memory
+from openviking.session.memory.piqnyx_mini_request import (
+    Held,
+    asked_kinds,
+    request,
+    shown_of_memory,
+)
 from openviking.session.memory.piqnyx_mini_talk import Talk, talk_of
 from openviking.session.memory.streaming_memory_updater import _the_steps_quick_repeats
 from openviking.session.piqnyx_parts import (
@@ -387,6 +402,7 @@ async def asked_about(
     *,
     unread: Optional[List[Unread]] = None,
     tell: Optional[Tell] = None,
+    only: Optional[Collection[str]] = None,
 ) -> Answer:
     """Ask a group about the messages of a session -- a whole one or a part of it -- and read the
     answer (`asking_again`); `unread`, when given, gets the answers that were not taken, `tell`
@@ -406,10 +422,19 @@ async def asked_about(
     is left out; the answer says how many files that is (`Answer.not_shown`), the journal and
     `tell` are told of every narrowing. The verdict goes up all the same when a narrowing makes
     the list no shorter and after `_NARROWINGS` of them in a row.
+
+    `only` are the names of the kinds of the group that are asked about, when the group is asked
+    in parts of its kinds (TZ-mini 5.4.20). All goes by the part then: its request, its list of
+    memory and the narrowing of it, and the rules of the answer -- a record laid under another
+    kind of the group lies under no kind that was asked about and is thrown away; the part of
+    that kind brings it. Raises `ValueError` when `only` is not a part of the kinds of the group.
     """
     if not messages:
         return Answer(text="", records=[], notes=[])
     every = list(every)
+    if only is not None:
+        held = of_the_kinds(group, every, held, only)
+    kinds = {kind.name: kind for kind in asked_kinds(group, every, only)}
     talk = talk_of(ExtractContext(list(messages)).messages)
     view = Narrowed(held=held)
     before: Optional[Tuple[int, int]] = None  # the length of the list and the weight, last time
@@ -426,8 +451,8 @@ async def asked_about(
             days=talk.table,
             unnamed=unnamed,
             not_shown=left_out,
+            only=only,
         )
-        kinds = groups_of(every)[group]
         shown = shown_of(
             kinds, view.held, (schema.memory_type for schema in every), talk, memory=held
         )
@@ -527,16 +552,17 @@ async def asked_in_parts(
     on_refused: Optional[OnRefused] = None,
     unread: Optional[List[Unread]] = None,
     tell: Optional[Tell] = None,
+    only: Optional[Collection[str]] = None,
 ) -> List[Part]:
     """Ask a group about the messages of a session in the parts the door takes (`run_in_parts`);
     the parts that passed, in the order of the talk.
 
     What is asked of a part is `asked_about`, with the same memory, names and hint for every
-    part. The four calls are those of `run_in_parts` and are told what it tells: a part done, a
-    cut by weight, a cut inside one turn, a message left out. Raises what `run_in_parts` raises
-    when the content or the ceiling cannot explain the trouble (`RefusedBeyondMeasure`,
-    `TurnTooHeavy`), and any error that is neither a weight nor a refusal of the content, as it
-    came. No messages -- no parts.
+    part, and of the same kinds of the group (`only`). The four calls are those of
+    `run_in_parts` and are told what it tells: a part done, a cut by weight, a cut inside one
+    turn, a message left out. Raises what `run_in_parts` raises when the content or the ceiling
+    cannot explain the trouble (`RefusedBeyondMeasure`, `TurnTooHeavy`), and any error that is
+    neither a weight nor a refusal of the content, as it came. No messages -- no parts.
     """
     if not messages:
         return []
@@ -546,7 +572,17 @@ async def asked_in_parts(
         seen: List[Unread] = []
         try:
             answer = await asked_about(
-                vlm, group, every, held, part, user, assistant, unnamed, unread=seen, tell=tell
+                vlm,
+                group,
+                every,
+                held,
+                part,
+                user,
+                assistant,
+                unnamed,
+                unread=seen,
+                tell=tell,
+                only=only,
             )
         finally:
             # Whether the part passed or not: the answers it did not take, with its messages.

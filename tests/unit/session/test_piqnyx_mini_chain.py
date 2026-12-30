@@ -1990,3 +1990,203 @@ def test_the_room_of_the_list_at_the_next_try(charge, ceiling, listed, body, bef
     heavy = TooHeavyForTheDoor(charge, ceiling, "door")
 
     assert chain._room_for_the_list(heavy, listed, body, before) == room
+
+
+# --- a group asked about a part of its kinds (TZ-mini 5.4.20, the second rung) ---
+#
+# A group whose list does not fit is asked in parts of its kinds. The question of a part goes by
+# what lies under its kinds alone: the request, the list, the narrowing, the rules of the answer.
+
+GOALS, HEALTH = "person/drive/goals", "person/body/health"
+OF_VALUES = {"values": GROUPS["person"]["values"]}
+# One record a kind: of the part, of a kind of the group that is not of the part, and of the part
+# with a mark of doubt on that other kind.
+THREE = json.dumps(
+    {
+        "records": [
+            {
+                "kind": "values",
+                "intent": "add",
+                "target": "person/character/values/work/svoboda.md",
+                "ranges": "0",
+                "content": "Свобода важнее.",
+            },
+            {
+                "kind": "health",
+                "intent": "add",
+                "target": f"{HEALTH}/other/spina.md",
+                "path": f"{HEALTH}/other/spina.md",
+                "ranges": "0",
+                "content": "Спина болит.",
+            },
+            {
+                "kind": "values",
+                "intent": "new",
+                "target": "new",
+                "path": "person/character/values/work/pokoy.md",
+                "ranges": "0",
+                "fields": {"detail": "Ценит покой."},
+                "doubt": "health",
+            },
+        ]
+    },
+    ensure_ascii=False,
+)
+
+
+@pytest.mark.asyncio
+async def test_a_part_of_a_group_is_asked_with_the_request_of_the_part(monkeypatch, pauses):
+    door = Door(NO_RECORDS)
+
+    answered = await _asked_about(
+        _backend(monkeypatch, door), "person", user="Вит", assistant="Эва", only=["values"]
+    )
+
+    assert answered.asked == request(
+        "person",
+        KINDS.values(),
+        HELD["person"],
+        user="Вит",
+        assistant="Эва",
+        ranges=True,
+        days=THE_TALK.table,
+        only=["values"],
+    )
+    assert "### values" in answered.asked and "### health" not in answered.asked
+
+
+@pytest.mark.asyncio
+async def test_the_answer_of_a_part_is_judged_by_the_kinds_of_the_part(monkeypatch, pauses):
+    answered = await _asked_about(_backend(monkeypatch, Door(THREE)), "person", only=["values"])
+
+    # The record of the other kind of the group is not this part's to bring: its path lies under
+    # no kind that was asked about. Its own part brings it.
+    assert [(r.kind, r.address, r.exists, r.doubt) for r in answered.records] == [
+        ("values", "person/character/values/work/svoboda.md", True, ""),
+        ("values", "person/character/values/work/pokoy.md", False, "health"),
+    ]
+    assert [(note.rule, note.dropped) for note in answered.notes] == [
+        ("target_not_shown", False),
+        ("no_place", True),
+    ]
+    # Asked whole, the group takes all three, and the mark on a kind of its own is told of.
+    whole = await _asked_about(_backend(monkeypatch, Door(THREE)), "person")
+    assert [r.kind for r in whole.records] == ["values", "health", "values"]
+    assert [note.rule for note in whole.notes] == ["doubt_of_own_group"]
+
+
+@pytest.mark.asyncio
+async def test_asked_about_all_its_kinds_a_group_is_asked_as_ever(monkeypatch, pauses):
+    whole = await _asked_about(_backend(monkeypatch, Door(THREE)), "person")
+    same = await _asked_about(
+        _backend(monkeypatch, Door(THREE)), "person", only=["values", "goals", "health"]
+    )
+
+    assert same == whole
+
+
+@pytest.mark.parametrize("only", [[], ["diary"], ["values", "no_such_kind"]])
+@pytest.mark.asyncio
+async def test_a_part_that_is_not_of_the_group_is_refused_before_the_door(
+    monkeypatch, pauses, only
+):
+    door = Door(NO_RECORDS)
+
+    with pytest.raises(ValueError, match="of the group 'person'"):
+        await _asked_about(_backend(monkeypatch, door), "person", only=only)
+
+    assert door.bodies == []
+
+
+# The memory of sixty files of the values, and beside them three hundred of the health -- a kind
+# of the same group that the part is not asked about.
+BESIDE = Held(
+    note=MANY.note,
+    folders=MANY.folders,
+    files={
+        **MANY.files,
+        **{
+            f"{HEALTH}/other/bolezn_{n:03d}.md": "Болезнь, о ней много слов, " * 6
+            for n in range(300)
+        },
+    },
+    changed=MANY.changed,
+)
+
+
+def _the_request_of_the_values(held=BESIDE, **how) -> str:
+    return request(
+        "person", KINDS.values(), held, ranges=True, days=THE_TALK.table, only=["values"], **how
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_list_of_a_part_is_narrowed_by_the_files_of_the_part(
+    monkeypatch, pauses, journal
+):
+    whole = _the_request_of_the_values()
+    assert _files_in(whole) == sorted(MANY.files)
+    door = Weighing(by_the_characters(whole, THE_TALK.text) - 1500)
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", BESIDE, only=["values"])
+
+    assert door.asked[0] == whole and len(door.bodies) == 2
+    shown = _files_in(answered.asked)
+    assert 0 < len(shown) < 60 and shown == sorted(MANY.files)[60 - len(shown) :]
+    assert answered.not_shown == 60 - len(shown) == _left_out_in(answered.asked)
+    # The files of the other kind are nowhere in it, and are not counted.
+    assert "bolezn" not in answered.asked
+    assert [line.split("; the list is narrowed: ")[1] for line in journal.loud] == [
+        f"{len(shown)} of 60 files shown"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_long_list_of_another_kind_of_the_group_does_not_make_a_part_give_way(
+    monkeypatch, pauses
+):
+    # The part has one short file; the kind beside it has three hundred. Too heavy for the door,
+    # the question of the part is the talk's to give way for -- its own list is the shorter.
+    held = Held(
+        folders=BESIDE.folders,
+        files={
+            f"{WORK}/delo_00.md": "Дело",
+            **{path: title for path, title in BESIDE.files.items() if "bolezn" in path},
+        },
+    )
+    whole = _the_request_of_the_values(held)
+    assert len(_list_of(whole)) < len(THE_TALK.text)
+    door = Weighing(by_the_characters(whole, THE_TALK.text) - 10)
+
+    with pytest.raises(TooHeavyForTheDoor):
+        await _asked_about(_backend(monkeypatch, door), "person", held, only=["values"])
+
+    assert door.asked == [whole]
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_another_kind_of_the_group_is_not_there_for_a_part(monkeypatch, pauses):
+    # The model lays a new record of the part's kind on the path of a file of the other kind:
+    # under no kind of the part, it is thrown away -- not taken for a file that is there.
+    record = {"kind": "values", "intent": "new", "target": "new", "ranges": "0"}
+    record.update(path=f"{HEALTH}/other/bolezn_000.md", fields={"detail": "Не туда."})
+    door = Door(json.dumps({"records": [record]}))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", BESIDE, only=["values"])
+
+    assert answered.records == []
+    assert [(note.rule, note.dropped) for note in answered.notes] == [("no_place", True)]
+
+
+@pytest.mark.asyncio
+async def test_in_the_cutting_every_part_of_the_talk_is_asked_about_the_part_of_the_group(
+    monkeypatch, pauses
+):
+    door = Judging(lambda talk: DoorAnswer(400, OVERFLOW) if _said_in(talk) > 4 else NO_RECORDS)
+
+    parts = await _in_parts(_backend(monkeypatch, door), "person", only=["values"])
+
+    assert [_ids(part.messages) for part in parts] == [_ids(LEFT), _ids(RIGHT)]
+    asked = [body["messages"][0]["content"] for body in door.bodies]
+    assert len(asked) == 3
+    assert all("### values" in one and "### health" not in one for one in asked)

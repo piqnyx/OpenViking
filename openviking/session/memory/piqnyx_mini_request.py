@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_groups import (
@@ -438,7 +438,8 @@ def _listing(kinds: Sequence[Kind], held: Held) -> List[str]:
     """The folders and the files of the group that are there: kind after kind, folder after folder.
 
     A folder stands before its files, with its note; a kind of one file gives the file whole. The
-    order is that of the paths, whatever order memory was listed in.
+    order is that of the paths, whatever order memory was listed in. The files of a kind are laid
+    by their folders once: gone over anew for every folder, a large memory took seconds to draw.
     """
     lines: List[str] = []
     for kind in kinds:
@@ -448,18 +449,16 @@ def _listing(kinds: Sequence[Kind], held: Held) -> List[str]:
                 lines += [f"{kind.file} — файл целиком:", whole]
             continue
         under = f"{kind.base}/"
-        files = {path: title for path, title in held.files.items() if path.startswith(under)}
-        folders = {path for path in held.folders if path.startswith(under)}
-        folders |= {path.rsplit("/", 1)[0] for path in files}
+        in_folder: Dict[str, List[str]] = {}
+        for path in held.files:
+            if path.startswith(under):
+                in_folder.setdefault(path.rsplit("/", 1)[0], []).append(path)
+        folders = {path for path in held.folders if path.startswith(under)} | set(in_folder)
         for folder in sorted(folders | {kind.base}):
             if folder != kind.base:
                 note = held.folders.get(folder, "")
                 lines.append(f"{folder}/" + (f" — {note}" if note else ""))
-            lines += [
-                f"{path} — {title}"
-                for path, title in sorted(files.items())
-                if path.rsplit("/", 1)[0] == folder
-            ]
+            lines += [f"{path} — {held.files[path]}" for path in sorted(in_folder.get(folder, ()))]
     return lines
 
 

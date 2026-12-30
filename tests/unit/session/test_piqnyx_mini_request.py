@@ -25,8 +25,19 @@ from piqnyx_mini_samples import HELD, SAMPLES, templates
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
+from openviking.session.memory.piqnyx_mini_groups import place_of
+from openviking.session.memory.piqnyx_mini_normalizer import (
+    DAY,
+    FREE,
+    LISTED,
+    MONTH,
+    NAME,
+    YEAR,
+    Kind,
+)
 from openviking.session.memory.piqnyx_mini_request import (
     Held,
+    _listing,
     own_request,
     request,
     shown_of_memory,
@@ -627,3 +638,135 @@ def test_the_lines_do_not_follow_the_order_things_were_given_in():
 def test_the_lines_of_a_group_nobody_has_a_kind_of_are_refused_as_its_request_is():
     with pytest.raises(ValueError, match="no kind of memory stands in the group 'no_such_group'"):
         shown_of_memory("no_such_group", templates().values(), Held())
+
+
+# The list is drawn in one pass over the files (TZ-mini 5.4.20, step С4а): drawn folder by folder
+# over all the files, a large memory took seconds. What is drawn is the same to the letter -- the
+# slow way stands here as the sample, plain to read.
+def _listed_the_slow_way(kinds, held):
+    lines = []
+    for kind in kinds:
+        if kind.file:
+            whole = held.whole.get(kind.name)
+            if whole is not None:
+                lines += [f"{kind.file} — файл целиком:", whole]
+            continue
+        under = f"{kind.base}/"
+        files = {path: title for path, title in held.files.items() if path.startswith(under)}
+        folders = {path for path in held.folders if path.startswith(under)}
+        folders |= {path.rsplit("/", 1)[0] for path in files}
+        for folder in sorted(folders | {kind.base}):
+            if folder != kind.base:
+                note = held.folders.get(folder, "")
+                lines.append(f"{folder}/" + (f" — {note}" if note else ""))
+            lines += [
+                f"{path} — {title}"
+                for path, title in sorted(files.items())
+                if path.rsplit("/", 1)[0] == folder
+            ]
+    return lines
+
+
+_VALUES = Kind("values", base="person/character/values", parts=(LISTED, NAME))
+_HEALTH = Kind("health", base="person/body/health", parts=(LISTED, NAME))
+_DIARY = Kind("diary", base="life/days/diary", parts=(YEAR, MONTH, DAY))
+_EVENTS = Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))
+_THINGS = Kind("things", base="things", parts=(FREE, NAME))
+_INNER = Kind("inner", base="things/inner", parts=(LISTED, NAME))  # a folder inside another kind's
+_MOTTO = Kind("motto", file="motto.md")
+_MEMORIES = {
+    "nothing at all": Held(),
+    "folders and no files": Held(
+        folders={"person/character/values/work": "о работе", "events/2026": ""}
+    ),
+    "a file in the folder of the kind itself": Held(
+        files={"person/character/values/zametka.md": "Прямо в папке", "things/veshch.md": ""}
+    ),
+    "a file whose folder nobody listed": Held(
+        folders={"person/character/values/home": ""},
+        files={"person/character/values/work/chestnost.md": "Честность"},
+    ),
+    "folders that sort between the files of other folders": Held(
+        folders={"things/a": "", "things/a_b": "вторая", "things/a/b": "глубже"},
+        files={
+            "things/a/z.md": "Я",
+            "things/a/a.md": "А",
+            "things/a_b/m.md": "М",
+            "things/a/b/k.md": "К",
+            "things/a.md": "файл с именем папки",
+        },
+    ),
+    "days and events": Held(
+        folders={
+            "life/days/diary/2026": "",
+            "life/days/diary/2026/09": "",
+            "events/2026/09/20": "",
+        },
+        files={
+            "life/days/diary/2026/09/20.md": "20.md",
+            "life/days/diary/2026/09/03.md": "03.md",
+            "life/days/diary/2025/12/31.md": "31.md",
+            "events/2026/09/20/vstrecha.md": "2026-09-20 Встреча у моря",
+            "events/2026/09/20/avtobus.md": "2026-09-20 Автобус",
+            "events/2026/08/02/dozhd.md": "",
+        },
+    ),
+    "a kind inside another kind": Held(
+        folders={"things/inner/deep": "глубокая", "things/outer": "", "things/inner": "папка вида"},
+        files={
+            "things/inner/deep/x.md": "Икс",
+            "things/outer/y.md": "Игрек",
+            "things/inner/w.md": "В",
+        },
+    ),
+    "a file of one kind, other groups' things, a name that only begins alike": Held(
+        folders={"person/character/values_old/x": "", "elsewhere/a": ""},
+        files={"person/character/values_old/x/f.md": "Чужой", "elsewhere/a/g.md": "Чужой"},
+        whole={"motto": "Делай хорошо.", "profile": "чужой файл"},
+    ),
+}
+_ALL = (_VALUES, _HEALTH, _DIARY, _EVENTS, _THINGS, _INNER, _MOTTO)
+
+
+@pytest.mark.parametrize("memory", sorted(_MEMORIES))
+@pytest.mark.parametrize("backwards", [False, True])
+def test_the_list_is_drawn_as_the_slow_way_draws_it(memory, backwards):
+    held = _MEMORIES[memory]
+    if backwards:
+        held = Held(
+            note=held.note,
+            folders=dict(reversed(held.folders.items())),
+            files=dict(reversed(held.files.items())),
+            whole=held.whole,
+        )
+
+    for kinds in (_ALL, tuple(reversed(_ALL)), (_THINGS,), (_INNER,), (_EVENTS, _DIARY)):
+        assert _listing(kinds, held) == _listed_the_slow_way(kinds, _MEMORIES[memory]), kinds
+
+
+def test_the_memories_the_list_is_compared_on_hold_what_they_are_named_after():
+    # A sample that drew nothing would compare nothing.
+    drawn = {name: _listed_the_slow_way(_ALL, held) for name, held in _MEMORIES.items()}
+    assert drawn["nothing at all"] == []
+    assert all(lines for name, lines in drawn.items() if name != "nothing at all")
+    assert drawn["a file whose folder nobody listed"] == [
+        "person/character/values/home/",
+        "person/character/values/work/",
+        "person/character/values/work/chestnost.md — Честность",
+    ]
+    assert drawn["a kind inside another kind"].count("things/inner/deep/x.md — Икс") == 2
+    assert drawn["folders that sort between the files of other folders"][:3] == [
+        "things/a.md — файл с именем папки",
+        "things/a/",
+        "things/a/a.md — А",
+    ]
+
+
+@pytest.mark.parametrize("sample", COMMON)
+def test_the_lists_of_the_samples_are_drawn_as_the_slow_way_draws_them(sample):
+    group = sample.split("__")[0]
+    kinds = [
+        place_of(schema) for schema in sorted(templates().values(), key=lambda s: s.memory_type)
+    ]
+
+    assert _listing(kinds, ASKED[group]) == _listed_the_slow_way(kinds, ASKED[group])

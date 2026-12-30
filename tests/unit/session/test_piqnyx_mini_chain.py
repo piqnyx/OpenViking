@@ -2465,3 +2465,81 @@ async def test_a_talk_cut_by_its_weight_alone_leaves_the_group_free_to_be_parted
     # Weighed twice -- the whole talk, then its first half -- and nothing passed the door.
     assert len(door.bodies) == 2 and all(weight > door.ceiling for weight in door.weights)
     assert [ids for ids, _heavy in told.split] == [_ids(talked)] and told.done == []
+
+
+class Shrinking:
+    """The client of a door whose ceiling falls after its first answer: the first request passes
+    and is answered with words that are no answer; asked again, the very same request is too
+    heavy. (A ceiling changed in the middle of the repeats -- nothing else gives such a door.)"""
+
+    def __init__(self, low: int):
+        self.low, self.bodies = low, []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **body):
+        self.bodies.append(body)
+        _not_without_end(self.bodies)
+        asked, talk = (message["content"] for message in body["messages"])
+        weight = by_the_characters(asked, talk)
+        if len(self.bodies) > 1 and weight > self.low:
+            raise DoorAnswer(
+                400,
+                f"The input token count ({weight}) exceeds the maximum number of tokens "
+                f"allowed ({self.low}).",
+            )
+        answer = WORDS if len(self.bodies) == 1 else NO_RECORDS
+        message = SimpleNamespace(content=answer, tool_calls=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_group_that_was_answered_in_this_very_question_is_narrowed_and_not_parted(
+    monkeypatch, pauses
+):
+    # The model answered -- with words that could not be used -- and the repeat of the same
+    # request came back too heavy. The group has reached the model: it is not parted any more,
+    # its list is narrowed, and the answer that was not taken stays with whoever keeps them.
+    whole = _the_request_of_the_person()
+    door = Shrinking(by_the_characters(whole, THE_TALK.text) - 1500)
+    kept = []
+
+    answered = await _asked_about(
+        _backend(monkeypatch, door), "person", BESIDE, may_part=True, unread=kept
+    )
+
+    assert answered.not_shown > 0 and answered.text == NO_RECORDS
+    assert [(item.text, item.why) for item in kept] == [(WORDS, NOT_THE_FORM)]
+    asked = [body["messages"][0]["content"] for body in door.bodies]
+    assert asked[0] == asked[1] == whole and "Список неполный" in asked[2] and len(asked) == 3
+
+
+@pytest.mark.asyncio
+async def test_without_a_keeper_of_the_answers_the_question_cannot_tell_and_parts_the_group(
+    monkeypatch, pauses
+):
+    # Whoever asks without keeping the answers that were not taken leaves the question no way to
+    # know of them. The spill always keeps them (`asked_in_parts`).
+    door = Shrinking(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+
+    with pytest.raises(chain.GroupInParts):
+        await _asked_about(_backend(monkeypatch, door), "person", BESIDE, may_part=True)
+
+
+@pytest.mark.asyncio
+async def test_answers_not_taken_before_this_question_do_not_keep_the_group_from_parting(
+    monkeypatch, pauses
+):
+    # The keeper may hold what earlier questions left: only an answer of this question says
+    # that this question has reached the model.
+    earlier = chain.Unread(text="Не буду.", why=NOT_THE_FORM)
+    kept = [earlier]
+    door = Weighing(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+
+    with pytest.raises(chain.GroupInParts):
+        await _asked_about(
+            _backend(monkeypatch, door), "person", BESIDE, may_part=True, unread=kept
+        )
+
+    assert kept == [earlier] and len(door.bodies) == 1

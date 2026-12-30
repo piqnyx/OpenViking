@@ -460,7 +460,10 @@ async def asked_about(
     `may_part` says that whoever asks can ask the group in parts of its kinds instead. Then,
     when more than one kind is asked about and the narrowing would hide a file of a kind without
     a date -- leaving out the old days was not enough -- the list is not narrowed: `GroupInParts`
-    is raised, with the kinds cut in two (`in_two`).
+    is raised, with the kinds cut in two (`in_two`). Not when the model has answered in this very
+    question -- an answer that was not taken came, and the same request asked again was found
+    too heavy: the group has reached the model and is narrowed. The question knows of such an
+    answer by `unread`; asked without it, it cannot tell.
     """
     if not messages:
         return Answer(text="", records=[], notes=[])
@@ -472,6 +475,7 @@ async def asked_about(
     called = group if only is None else name_of_the_part(group, every, only)
     talk = talk_of(ExtractContext(list(messages)).messages)
     view = Narrowed(held=held)
+    kept = len(unread) if unread is not None else 0  # the answers not taken before this question
     before: Optional[Tuple[int, int]] = None  # the length of the list and the weight, last time
     narrowings = 0
     while True:
@@ -517,7 +521,13 @@ async def asked_about(
                 narrower = None  # nothing more to take off the list
         if narrower is None:
             raise heavy
-        if may_part and len(kinds) > 1 and _hides_a_file_without_a_date(narrower, kinds):
+        answered = unread is not None and len(unread) > kept
+        if (
+            may_part
+            and not answered
+            and len(kinds) > 1
+            and _hides_a_file_without_a_date(narrower, kinds)
+        ):
             raise GroupInParts(in_two(group, every, held, only))
         logger.warning(
             "mini extraction of %s: the request is too heavy for the door (%s) and its list of "

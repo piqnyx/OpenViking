@@ -74,6 +74,7 @@ from openviking.session.memory.memory_updater import ExtractContext
 from openviking.session.memory.piqnyx_mini_narrowing import (
     Narrowed,
     in_two,
+    name_of_the_part,
     narrowed,
     of_the_kinds,
 )
@@ -467,6 +468,8 @@ async def asked_about(
     if only is not None:
         held = of_the_kinds(group, every, held, only)
     kinds = {kind.name: kind for kind in asked_kinds(group, every, only)}
+    # What the journal calls the one that is asked: the group, or the part of it by its kinds.
+    called = group if only is None else name_of_the_part(group, every, only)
     talk = talk_of(ExtractContext(list(messages)).messages)
     view = Narrowed(held=held)
     before: Optional[Tuple[int, int]] = None  # the length of the list and the weight, last time
@@ -494,7 +497,7 @@ async def asked_about(
         heavy: Optional[TooHeavyForTheDoor] = None
         try:
             answer = await asking_again(
-                vlm, group, asked, talk.text, shown, unread=unread, tell=tell
+                vlm, called, asked, talk.text, shown, unread=unread, tell=tell
             )
         except TooHeavyForTheDoor as verdict:
             heavy = verdict
@@ -520,7 +523,7 @@ async def asked_about(
             "mini extraction of %s: the request is too heavy for the door (%s) and its list of "
             "memory is longer than the talk (%d characters against %d); the list is narrowed: "
             "%d of %d files shown",
-            group,
+            called,
             heavy,
             listed,
             len(talk.text),
@@ -536,7 +539,7 @@ async def asked_about(
             except Exception as trouble:
                 logger.warning(
                     "mini extraction of %s: could not tell of the narrowing of the list: %s",
-                    group,
+                    called,
                     trouble,
                 )
         if heavy.charge is not None:
@@ -613,6 +616,7 @@ async def asked_in_parts(
     if not messages:
         return []
     every = list(every)
+    called = group if only is None else name_of_the_part(group, every, only)
     reached = False  # whether a question of these has got past the weighing of the door
 
     async def one_part(part: List[Message]) -> Part:
@@ -654,5 +658,5 @@ async def asked_in_parts(
         on_cut_inside=on_cut_inside,
         refused=refused_for_its_content,
         on_refused=on_refused,
-        operation=f"mini extraction of {group}",
+        operation=f"mini extraction of {called}",
     )

@@ -2337,3 +2337,89 @@ async def test_a_group_that_has_reached_the_model_is_narrowed_and_not_parted(mon
     assert [_ids(part.messages) for part in parts] == [_ids(talked[:4]), _ids(talked[4:])]
     assert parts[0].answer.not_shown == 0 and parts[1].answer.not_shown > 0
     assert [weight > door.ceiling for weight in door.weights] == [True, False, True, False]
+
+
+# --- the journal of a chain that asks about a part of a group (TZ-mini 5.4.20) ---
+#
+# A part of a group is called by the group and its kinds wherever a group is called -- in the
+# journal of its chain too: what was narrowed, what was thrown away, where the door was waited
+# for is read there afterwards, part by part.
+
+
+@pytest.mark.asyncio
+async def test_the_journal_of_a_part_calls_it_by_the_group_and_its_kinds(
+    monkeypatch, pauses, journal
+):
+    door = Weighing(by_the_characters(_the_request_of_the_values(), THE_TALK.text) - 1500)
+
+    await _asked_about(_backend(monkeypatch, door), "person", BESIDE, only=["values"])
+
+    (narrowed_line,) = journal.loud
+    assert narrowed_line.startswith(
+        "mini extraction of person[values]: the request is too heavy for the door"
+    )
+    # A record thrown away and an answer that was not taken are told of by the same name.
+    journal.clear(), journal.loud.clear()
+    await _asked_about(_backend(monkeypatch, Door(THREE)), "person", only=["values"])
+    assert journal.loud == [
+        "mini extraction of person[values]: record 1 of the answer was thrown away (no_place): "
+        f"{HEALTH}/other/spina.md"
+    ]
+    journal.clear(), journal.loud.clear()
+    with pytest.raises(UnusableAnswer):
+        await _asked_about(
+            _backend(monkeypatch, Door(*[WORDS] * 4)), "person", only=["values", "goals"]
+        )
+    assert journal.loud and all(
+        line.startswith("mini extraction of person[goals,values]: the answer could not be read")
+        for line in journal.loud
+        if "could not be read" in line
+    )
+    assert [line for line in journal.loud if "could not be read" in line]
+
+
+@pytest.mark.asyncio
+async def test_a_telling_that_fails_in_a_part_is_written_down_by_the_name_of_the_part(
+    monkeypatch, pauses, journal
+):
+    async def tell(words):
+        raise RuntimeError("the store of the tasks is away")
+
+    door = Weighing(by_the_characters(_the_request_of_the_values(), THE_TALK.text) - 1500)
+
+    await _asked_about(_backend(monkeypatch, door), "person", BESIDE, only=["values"], tell=tell)
+
+    assert [
+        line
+        for line in journal.loud
+        if line.startswith("mini extraction of person[values]: could not tell of the narrowing")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_journal_of_a_group_asked_whole_calls_it_by_its_own_name(
+    monkeypatch, pauses, journal
+):
+    await _asked_about(_backend(monkeypatch, Door(THREE)), "person")
+    await _asked_about(
+        _backend(monkeypatch, Door(THREE)), "person", only=["values", "goals", "health"]
+    )
+
+    assert journal == [] or all(line.startswith("mini extraction of person: ") for line in journal)
+    door = Weighing(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+    await _asked_about(_backend(monkeypatch, door), "person", BESIDE)
+    assert journal.loud[-1].startswith("mini extraction of person: the request is too heavy")
+
+
+@pytest.mark.asyncio
+async def test_the_cutting_of_a_part_is_told_of_by_its_name(monkeypatch, pauses, cutting_journal):
+    door = Judging(lambda talk: DoorAnswer(400, OVERFLOW) if _said_in(talk) > 4 else NO_RECORDS)
+
+    await _in_parts(_backend(monkeypatch, door), "person", only=["values"])
+
+    assert [line for line in cutting_journal if "too heavy for the door" in line]
+    assert all(
+        line.startswith("mini extraction of person[values]: ")
+        for line in cutting_journal
+        if "too heavy for the door" in line
+    )

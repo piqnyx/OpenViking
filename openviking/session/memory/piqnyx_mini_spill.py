@@ -28,6 +28,14 @@ cut of, a storage that failed, a fault of ours -- raises nothing: it comes back 
 fell, with the words of its error and nothing of what it had asked before, and the other groups
 go on (TZ-mini 14.3). Only a cancel and «no one waits for the answer» go up.
 
+A group in parts. The list of what memory holds for a group grows, and one day the request of a
+group of several kinds does not fit the door even with the old days left out. The chain then
+gives a sign (`piqnyx_mini_chain.GroupInParts`) and `chains_of` asks the group in two parts of
+its kinds, a chain a part, one after another -- a part that does not fit either is parted the
+same way, and one kind alone is narrowed (TZ-mini 5.4.20). A part is called by the group and its
+kinds («life[activities,diary]») wherever a group is called: in the journal, in what the caller
+is told, in what the spill brings. The memory of the group is read once.
+
 The spill. `spill` puts these together in the order of TZ-mini 3.3. With both names in memory
 every group is asked at once, the names in its request. With a name missing the two groups whose
 files hold the names are asked first, at once -- the one without a name with the hint about it;
@@ -50,6 +58,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Collection,
     Dict,
     Iterable,
     List,
@@ -62,11 +71,17 @@ from typing import (
 
 from openviking.message import Message
 from openviking.session.memory.dataclass import MemoryTypeSchema
-from openviking.session.memory.piqnyx_mini_chain import Part, Unread, asked_in_parts
+from openviking.session.memory.piqnyx_mini_chain import (
+    GroupInParts,
+    Part,
+    Unread,
+    asked_in_parts,
+)
 from openviking.session.memory.piqnyx_mini_groups import groups_of, place_of
 from openviking.session.memory.piqnyx_mini_held import held_of
+from openviking.session.memory.piqnyx_mini_narrowing import name_of_the_part, of_the_kinds
 from openviking.session.memory.piqnyx_mini_normalizer import Kind
-from openviking.session.memory.piqnyx_mini_request import shown_of_memory
+from openviking.session.memory.piqnyx_mini_request import Held, shown_of_memory
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.utils.piqnyx_persistence import AnswerNoLongerWanted
 from openviking_cli.exceptions import NotFoundError
@@ -175,6 +190,9 @@ async def chain_of(
     on_refused: Optional[OnRefused] = None,
     on_fell: Optional[OnFell] = None,
     on_stage: Optional[OnStage] = None,
+    only: Optional[Collection[str]] = None,
+    name: Optional[str] = None,
+    memory: Optional[Held] = None,
 ) -> Chain:
     """The chain of a group in a spill: what memory holds for the group is read, the group is
     asked about the messages in the parts the door takes, and what came of it is given back.
@@ -184,26 +202,33 @@ async def chain_of(
     name yet. `on_refused` is told of every message left out, `on_fell` of the chain's fall; a
     fall that could not be told of is a fall all the same. `on_stage` is told of the chain's
     waits for the door and of its cuts by weight, as the step tells of its own (`session.py`); a
-    telling that fails is written down and stops nothing. Raises only a cancel and
-    `AnswerNoLongerWanted`.
+    telling that fails is written down and stops nothing. Raises only a cancel,
+    `AnswerNoLongerWanted` and the sign that the group is to be asked in parts of its kinds.
+
+    A group asked in parts (`chains_of`): `only` are the kinds this chain asks about, `name` what
+    it is called -- in the journal, to the three calls and in what it brings -- and `memory` what
+    memory holds for the group, read by the chain before it. `GroupInParts` is not a fall: it
+    goes up with the memory this chain read.
     """
     every = list(every)
-    kinds = tuple(sorted(groups_of(every).get(group, {})))
+    of_the_group = groups_of(every).get(group, {})
+    kinds = tuple(sorted(of_the_group if only is None else only))
+    called = name or group
     refused: List[Tuple[str, str]] = []
     unread: List[Unread] = []
 
     async def left_out(message: Message, error: BaseException) -> None:
         refused.append((message.id, str(error)))
         if on_refused is not None:
-            await on_refused(group, message, error)
+            await on_refused(called, message, error)
 
     async def say(words: str) -> None:
         if on_stage is None:
             return
         try:
-            await on_stage(group, words)
+            await on_stage(called, words)
         except Exception as trouble:
-            logger.warning("mini extraction of %s: could not tell of its work: %s", group, trouble)
+            logger.warning("mini extraction of %s: could not tell of its work: %s", called, trouble)
 
     async def cut(part: List[Message], heavy: Any) -> None:
         await say(
@@ -222,18 +247,22 @@ async def chain_of(
             f"too heavy for the door ({heavy})"
         )
 
+    held = memory
     try:
-        held = await held_of(groups_of(every).get(group, {}), root, viking_fs, ctx)
+        if held is None:
+            held = await held_of(of_the_group, root, viking_fs, ctx)
         # How much of memory the group is shown (TZ-mini 5.4.20): the list grows with memory, and
-        # its growth is to be seen here long before a request stops fitting the door.
-        shown = "\n".join(shown_of_memory(group, every, held))
+        # its growth is to be seen here long before a request stops fitting the door. A chain
+        # that asks about a part of the kinds tells of the part.
+        asked = held if only is None else of_the_kinds(group, every, held, only)
+        shown = "\n".join(shown_of_memory(group, every, asked))
         logger.info(
             "mini extraction of %s: memory holds %d folders, %d files and %d whole files for the "
             "group; the request shows them in %d lines, %d characters",
-            group,
-            len(held.folders),
-            len(held.files),
-            len(held.whole),
+            called,
+            len(asked.folders),
+            len(asked.files),
+            len(asked.whole),
             shown.count("\n") + 1 if shown else 0,
             len(shown),
         )
@@ -251,34 +280,127 @@ async def chain_of(
             on_refused=left_out,
             unread=unread,
             tell=say,
+            only=only,
+            may_part=True,
         )
     except AnswerNoLongerWanted:
         raise
+    except GroupInParts as sign:
+        sign.memory = held
+        raise
     except Exception as error:
         logger.exception(
-            "mini extraction of %s fell; the group is left out of this spill: %s", group, error
+            "mini extraction of %s fell; the group is left out of this spill: %s", called, error
         )
         if on_fell is not None:
             try:
-                await on_fell(group, error)
+                await on_fell(called, error)
             except Exception as trouble:
                 logger.warning(
-                    "mini extraction of %s: its fall could not be told of: %s", group, trouble
+                    "mini extraction of %s: its fall could not be told of: %s", called, trouble
                 )
         # An error that says nothing is told by its kind: «» would read as a chain that stands.
         return Chain(
-            group=group,
+            group=called,
             refused=refused,
             fell=str(error) or type(error).__name__,
             unread=unread,
             kinds=kinds,
         )
-    return Chain(group=group, parts=parts, refused=refused, unread=unread, kinds=kinds)
+    return Chain(group=called, parts=parts, refused=refused, unread=unread, kinds=kinds)
+
+
+async def chains_of(
+    vlm: Any,
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    messages: Sequence[Message],
+    root: str,
+    viking_fs: "VikingFS",
+    ctx: "RequestContext",
+    user: str = "",
+    assistant: str = "",
+    unnamed: bool = False,
+    *,
+    on_refused: Optional[OnRefused] = None,
+    on_fell: Optional[OnFell] = None,
+    on_stage: Optional[OnStage] = None,
+    only: Optional[Collection[str]] = None,
+    memory: Optional[Held] = None,
+) -> List[Chain]:
+    """The chains of a group in a spill: the one chain of the group, or -- when its list of
+    memory does not fit the door and the chain gives the sign (`GroupInParts`) -- the chains of
+    the two parts of its kinds, one after another, each got the same way (TZ-mini 5.4.20).
+
+    The words are those of `chain_of`; `only` and `memory` are for the parts. A parting is
+    written into the journal and told to `on_stage` by the name of what was parted. Raises what
+    `chain_of` raises but the sign.
+    """
+    every = list(every)
+    name = group if only is None else name_of_the_part(group, every, only)
+    sign: Optional[GroupInParts] = None
+    try:
+        return [
+            await chain_of(
+                vlm,
+                group,
+                every,
+                messages,
+                root,
+                viking_fs,
+                ctx,
+                user,
+                assistant,
+                unnamed,
+                on_refused=on_refused,
+                on_fell=on_fell,
+                on_stage=on_stage,
+                only=only,
+                name=name,
+                memory=memory,
+            )
+        ]
+    except GroupInParts as given:
+        sign = given
+    kinds = " | ".join(", ".join(part) for part in sign.parts)
+    logger.warning(
+        "mini extraction of %s: its list of memory does not fit the door with the talk; the "
+        "group is asked in parts of its kinds: %s",
+        name,
+        kinds,
+    )
+    if on_stage is not None:
+        try:
+            await on_stage(name, f"asking in parts of the kinds: {kinds}")
+        except Exception as trouble:
+            logger.warning("mini extraction of %s: could not tell of its work: %s", name, trouble)
+    chains: List[Chain] = []
+    for part in sign.parts:
+        chains += await chains_of(
+            vlm,
+            group,
+            every,
+            messages,
+            root,
+            viking_fs,
+            ctx,
+            user,
+            assistant,
+            unnamed,
+            on_refused=on_refused,
+            on_fell=on_fell,
+            on_stage=on_stage,
+            only=part,
+            memory=sign.memory,
+        )
+    return chains
 
 
 @dataclass(frozen=True)
 class Spill:
-    """What a spill brought: the chains by their groups, in the order of the groups' names.
+    """What a spill brought: the chains by their groups, in the order of the groups' names. A
+    group that was asked in parts of its kinds stands there as its parts, each by its own name
+    (`chains_of`).
 
     `left_out` are the kinds the spill could not ask about, each with the reason. `first` are the
     groups asked first because a name was missing -- none when both names were there; `user` and
@@ -335,13 +457,13 @@ async def spill(
             with_a_peer,
         )
     kinds = {name: kind for of_a_group in groups.values() for name, kind in of_a_group.items()}
-    done: Dict[str, Chain] = {}
+    done: Dict[str, List[Chain]] = {}
 
     async def wave(asked: Sequence[str], user: str, assistant: str, unnamed: Set[str]) -> None:
         """The chains of these groups, all at once; the wave waits for every one of them."""
         chains = await asyncio.gather(
             *(
-                chain_of(
+                chains_of(
                     vlm,
                     group,
                     taken,
@@ -360,10 +482,10 @@ async def spill(
             ),
             return_exceptions=True,
         )
-        for chain in chains:
-            if isinstance(chain, BaseException):  # a cancel, or no one waits for the answer
-                raise chain
-            done[chain.group] = chain
+        for group, of_the_group in zip(asked, chains, strict=True):
+            if isinstance(of_the_group, BaseException):  # a cancel, or no one waits for the answer
+                raise of_the_group
+            done[group] = of_the_group
 
     user, assistant = await names_of(kinds, root, viking_fs, ctx)
     first: Tuple[str, ...] = ()
@@ -378,7 +500,8 @@ async def spill(
         user, assistant = await names_of(kinds, root, viking_fs, ctx)
     await wave([group for group in groups if group not in first], user, assistant, set())
 
-    chains = {group: done[group] for group in groups}
+    # A group asked in parts of its kinds stands as its parts, by their names, where it stood.
+    chains = {chain.group: chain for group in groups for chain in done[group]}
     fell = [group for group, chain in chains.items() if chain.fell]
     logger.info(
         "mini extraction: %d groups asked, %d records, %d thrown away, %d messages left out, "

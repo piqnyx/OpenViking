@@ -33,7 +33,9 @@ days of the talk, the names of the sides) and what that request showed, for the 
 by the caller: nothing is read from the storage here. A request too heavy for the door whose
 list of memory is longer than its talk is asked again with the list narrowed
 (`piqnyx_mini_narrowing`, TZ-mini 5.4.20): of the two the longer gives way, and the talk is cut
-only when it is the talk.
+only when it is the talk. Leaving out the old days comes first; when that is not enough, a group
+of several kinds is not narrowed further but is to be asked in parts of its kinds
+(`GroupInParts`) -- while nothing of its chain has reached the model.
 
 `asked_in_parts` stands that question in the cutting of the step (`run_in_parts`, TZ-mini 7.1):
 the trouble of a group is lived through by its own chain and neither cuts nor repeats the other
@@ -69,8 +71,14 @@ from openviking.message import Message
 from openviking.models.vlm.backends.openai_vlm import answered_by, forget_who_answered
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.memory_updater import ExtractContext
-from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed, of_the_kinds
+from openviking.session.memory.piqnyx_mini_narrowing import (
+    Narrowed,
+    in_two,
+    narrowed,
+    of_the_kinds,
+)
 from openviking.session.memory.piqnyx_mini_normalizer import (
+    YEAR,
     Kind,
     Note,
     Record,
@@ -124,6 +132,24 @@ _SEEN = 240
 # talk is cut. Not a setting: a door whose numbers come true needs one or two, and one whose
 # numbers never do must not be asked without end.
 _NARROWINGS = 6
+_IN_PARTS = "mini extraction: the group is to be asked about in parts of its kinds"
+
+
+class GroupInParts(Exception):
+    """The list of memory of a group does not fit its request, and narrowing it would hide files
+    of a kind without a date: the group is to be asked in parts of its kinds (TZ-mini 5.4.20).
+
+    Not a trouble of the question but a sign to whoever stands over the chain. `parts` are the
+    two parts, the names of their kinds; `memory` is what memory holds for the group, laid in by
+    the chain that read it. The words are ours alone, with no figure and no word of the door,
+    and the error is raised outside any `except`: the cutting tells a weight from a refusal by
+    the words of an error and of what it came of, and lets this one up as it is.
+    """
+
+    def __init__(self, parts: Tuple[List[str], List[str]]) -> None:
+        super().__init__(_IN_PARTS)
+        self.parts = parts
+        self.memory: Optional[Held] = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +429,7 @@ async def asked_about(
     unread: Optional[List[Unread]] = None,
     tell: Optional[Tell] = None,
     only: Optional[Collection[str]] = None,
+    may_part: bool = False,
 ) -> Answer:
     """Ask a group about the messages of a session -- a whole one or a part of it -- and read the
     answer (`asking_again`); `unread`, when given, gets the answers that were not taken, `tell`
@@ -428,6 +455,11 @@ async def asked_about(
     memory and the narrowing of it, and the rules of the answer -- a record laid under another
     kind of the group lies under no kind that was asked about and is thrown away; the part of
     that kind brings it. Raises `ValueError` when `only` is not a part of the kinds of the group.
+
+    `may_part` says that whoever asks can ask the group in parts of its kinds instead. Then,
+    when more than one kind is asked about and the narrowing would hide a file of a kind without
+    a date -- leaving out the old days was not enough -- the list is not narrowed: `GroupInParts`
+    is raised, with the kinds cut in two (`in_two`).
     """
     if not messages:
         return Answer(text="", records=[], notes=[])
@@ -482,6 +514,8 @@ async def asked_about(
                 narrower = None  # nothing more to take off the list
         if narrower is None:
             raise heavy
+        if may_part and len(kinds) > 1 and _hides_a_file_without_a_date(narrower, kinds):
+            raise GroupInParts(in_two(group, every, held, only))
         logger.warning(
             "mini extraction of %s: the request is too heavy for the door (%s) and its list of "
             "memory is longer than the talk (%d characters against %d); the list is narrowed: "
@@ -509,6 +543,12 @@ async def asked_about(
             before = (listed, heavy.charge)
         narrowings += 1
         view = narrower
+
+
+def _hides_a_file_without_a_date(narrower: Narrowed, kinds: Mapping[str, Kind]) -> bool:
+    """Whether a narrowed list leaves out a file of a kind that has no date in its path: the
+    old days of a kind with a date are the first to go, and nothing is lost with them."""
+    return any(name in kinds and YEAR not in kinds[name].parts for name in narrower.hidden)
 
 
 def _room_for_the_list(
@@ -553,6 +593,7 @@ async def asked_in_parts(
     unread: Optional[List[Unread]] = None,
     tell: Optional[Tell] = None,
     only: Optional[Collection[str]] = None,
+    may_part: bool = False,
 ) -> List[Part]:
     """Ask a group about the messages of a session in the parts the door takes (`run_in_parts`);
     the parts that passed, in the order of the talk.
@@ -563,12 +604,19 @@ async def asked_in_parts(
     turn, a message left out. Raises what `run_in_parts` raises when the content or the ceiling
     cannot explain the trouble (`RefusedBeyondMeasure`, `TurnTooHeavy`), and any error that is
     neither a weight nor a refusal of the content, as it came. No messages -- no parts.
+
+    `may_part` says that the caller can ask the group in parts of its kinds (`GroupInParts`):
+    the sign may come while nothing of this asking has reached the model -- no answer, no
+    refusal of the content, no answer that could not be used. After that what was done is not
+    thrown away for a parting, and a list that does not fit is narrowed.
     """
     if not messages:
         return []
     every = list(every)
+    reached = False  # whether a question of these has got past the weighing of the door
 
     async def one_part(part: List[Message]) -> Part:
+        nonlocal reached
         seen: List[Unread] = []
         try:
             answer = await asked_about(
@@ -583,12 +631,19 @@ async def asked_in_parts(
                 unread=seen,
                 tell=tell,
                 only=only,
+                may_part=may_part and not reached,
             )
+        except (TooHeavyForTheDoor, GroupInParts):
+            raise  # the weighing of the door, or our own sign: the model was not asked
+        except BaseException:
+            reached = True
+            raise
         finally:
             # Whether the part passed or not: the answers it did not take, with its messages.
             if unread is not None:
                 ids = tuple(message.id for message in part)
                 unread.extend(replace(item, messages=ids) for item in seen)
+        reached = True
         return Part(messages=list(part), answer=answer)
 
     return await run_in_parts(

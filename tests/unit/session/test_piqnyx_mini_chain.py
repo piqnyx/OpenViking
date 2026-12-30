@@ -48,6 +48,7 @@ from openviking.session import session as session_module
 from openviking.session.memory import piqnyx_mini_chain as chain
 from openviking.session.memory.memory_updater import ExtractContext
 from openviking.session.memory.piqnyx_mini_groups import groups_of
+from openviking.session.memory.piqnyx_mini_narrowing import in_two
 from openviking.session.memory.piqnyx_mini_normalizer import (
     LISTED,
     NAME,
@@ -68,7 +69,7 @@ from openviking.utils.piqnyx_persistence import (
     curable,
     refused_for_its_content,
 )
-from openviking.utils.piqnyx_price import TooHeavyForTheDoor
+from openviking.utils.piqnyx_price import TooHeavyForTheDoor, door_refused_as_too_heavy
 
 GROUP = "person"
 REQUEST = "Ты ведёшь память о человеке: ценности."
@@ -2190,3 +2191,149 @@ async def test_in_the_cutting_every_part_of_the_talk_is_asked_about_the_part_of_
     asked = [body["messages"][0]["content"] for body in door.bodies]
     assert len(asked) == 3
     assert all("### values" in one and "### health" not in one for one in asked)
+
+
+# --- the sign that a group is to be asked in parts of its kinds (TZ-mini 5.4.20) ---
+#
+# Too heavy for the door, with a list longer than the talk: the old days are left out first. When
+# that is not enough and files of a kind without a date would be hidden, a group of several kinds
+# is not narrowed -- it is asked in parts of its kinds, while nothing of it has reached the model.
+
+IN_PARTS = "mini extraction: the group is to be asked about in parts of its kinds"
+
+
+def _the_request_of_the_person(held=BESIDE, **how) -> str:
+    return request("person", KINDS.values(), held, ranges=True, days=THE_TALK.table, **how)
+
+
+@pytest.mark.asyncio
+async def test_a_group_of_several_kinds_whose_list_does_not_fit_is_to_be_asked_in_parts(
+    monkeypatch, pauses, journal
+):
+    whole = _the_request_of_the_person()
+    door = Weighing(by_the_characters(whole, THE_TALK.text) - 1500)
+
+    with pytest.raises(chain.GroupInParts) as raised:
+        await _asked_about(_backend(monkeypatch, door), "person", BESIDE, may_part=True)
+
+    # The kinds by their names, cut where the lists of the two parts are nearest in length.
+    assert raised.value.parts == (["goals", "health"], ["values"])
+    assert raised.value.parts == in_two("person", KINDS.values(), BESIDE)
+    # Nothing passed the door, and no file was hidden from anyone.
+    assert door.asked == [whole] and journal.loud == []
+    # The words are ours alone and the error carries no other: the judges of the cutting read
+    # the words of an error and of what it came of.
+    assert str(raised.value) == IN_PARTS
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+def test_the_sign_is_no_weight_no_refusal_and_nothing_waiting_cures():
+    sign = chain.GroupInParts((["goals"], ["health", "values"]))
+
+    assert str(sign) == IN_PARTS
+    assert piqnyx_persistence.refused_for_its_content(sign) is False
+    assert piqnyx_persistence.curable(sign) is None
+    assert door_refused_as_too_heavy(sign) is False
+
+
+@pytest.mark.asyncio
+async def test_unless_told_that_it_may_a_group_is_narrowed_and_not_parted(monkeypatch, pauses):
+    door = Weighing(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", BESIDE)
+
+    assert answered.not_shown > 0 and len(door.bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_one_kind_is_narrowed_whatever_it_may(monkeypatch, pauses):
+    door = Weighing(by_the_characters(_the_request_of_the_values(), THE_TALK.text) - 1500)
+
+    answered = await _asked_about(
+        _backend(monkeypatch, door), "person", BESIDE, only=["values"], may_part=True
+    )
+
+    assert answered.not_shown > 0 and len(door.bodies) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_group_is_not_parted_while_leaving_out_the_old_days_is_enough(monkeypatch, pauses):
+    # Two hundred pages of the diary and a file of another kind of the group: the pages go.
+    last = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    pages = {
+        f"{DIARY}/{last - timedelta(days=back):%Y/%m/%d}.md": "длинная подпись дня, " * 5
+        for back in range(200)
+    }
+    held = Held(
+        folders=HELD["life"].folders, files={**pages, f"{NOTES}/viking/razliv.md": "Разлив"}
+    )
+    door = Weighing(_ceiling_under(1500, group="life", held=held))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "life", held, may_part=True)
+
+    assert answered.not_shown > 0
+    assert f"{NOTES}/viking/razliv.md" in _files_in(answered.asked)
+
+
+@pytest.mark.asyncio
+async def test_the_sign_goes_up_through_the_cutting_as_it_is(monkeypatch, pauses):
+    told = Told()
+    door = Weighing(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+
+    with pytest.raises(chain.GroupInParts) as raised:
+        await _in_parts(
+            _backend(monkeypatch, door),
+            "person",
+            BESIDE,
+            messages=TALKED,
+            may_part=True,
+            **told.all,
+        )
+
+    # Neither cut by weight nor taken for a message the door refused.
+    assert raised.value.parts == (["goals", "health"], ["values"])
+    assert (told.done, told.split, told.inside, told.refused) == ([], [], [], [])
+    assert len(door.bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_in_the_cutting_a_group_is_narrowed_unless_told_that_it_may_be_parted(
+    monkeypatch, pauses
+):
+    door = Weighing(by_the_characters(_the_request_of_the_person(), THE_TALK.text) - 1500)
+
+    parts = await _in_parts(_backend(monkeypatch, door), "person", BESIDE, messages=TALKED)
+
+    assert [part.answer.not_shown > 0 for part in parts] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_group_that_has_reached_the_model_is_narrowed_and_not_parted(monkeypatch, pauses):
+    # The talk is longer than the list and is cut in two. Its first half passes with the whole
+    # list and is answered; the second is the longer half and does not pass -- and now the list
+    # is longer than that half. What was answered is not thrown away for a parting: the list is
+    # narrowed for the half that is left.
+    short, long = "Короткий рассказ о дне. " * 40, "Длинный рассказ о долгом дне у моря. " * 110
+    talked = [
+        said(0, "user", short, "2026-09-20T10:00:00Z"),
+        said(1, "assistant", "Записала.", "2026-09-20T10:01:00Z"),
+        said(2, "user", short, "2026-09-20T12:00:00Z"),
+        said(3, "assistant", "Отметила.", "2026-09-20T12:01:00Z"),
+        said(4, "user", long, "2026-09-20T14:00:00Z"),
+        said(5, "assistant", "Хороший день.", "2026-09-20T14:01:00Z"),
+        said(6, "user", long, "2026-09-20T19:00:00Z"),
+        said(7, "assistant", "Записала прогулку.", "2026-09-20T19:01:00Z"),
+    ]
+    whole, left, right = (len(_text_of(messages)) for messages in (talked, talked[:4], talked[4:]))
+    asked = request("person", KINDS.values(), MANY, ranges=True, days="")
+    listed = len(_list_of(asked))
+    assert left < right < listed < whole
+    door = Weighing((len(asked) + (left + right) // 2) // 2)
+
+    parts = await _in_parts(
+        _backend(monkeypatch, door), "person", MANY, messages=talked, may_part=True
+    )
+
+    assert [_ids(part.messages) for part in parts] == [_ids(talked[:4]), _ids(talked[4:])]
+    assert parts[0].answer.not_shown == 0 and parts[1].answer.not_shown > 0
+    assert [weight > door.ceiling for weight in door.weights] == [True, False, True, False]

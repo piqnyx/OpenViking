@@ -54,7 +54,7 @@ ALL_KINDS = frozenset(
 )
 
 
-def _shown(kinds, folders=(), files=(), days=(), first_day="2026-09-02"):
+def _shown(kinds, folders=(), files=(), days=(), first_day="2026-09-02", live=None):
     return Shown(
         kinds={kind.name: kind for kind in kinds},
         folders=frozenset(folders),
@@ -62,10 +62,11 @@ def _shown(kinds, folders=(), files=(), days=(), first_day="2026-09-02"):
         all_kinds=ALL_KINDS,
         days=tuple(days),
         first_day=first_day,
+        **({} if live is None else {"live": frozenset(live)}),
     )
 
 
-def _person(files=()):
+def _person(files=(), live=None):
     return _shown(
         [
             Kind("values", base=VALUES, parts=(LISTED, NAME)),
@@ -82,10 +83,11 @@ def _person(files=()):
             f"{GOALS}/months",
         ],
         files=files,
+        live=live,
     )
 
 
-def _life(files=(), days=()):
+def _life(files=(), days=(), live=None):
     return _shown(
         [
             Kind("diary", base=DIARY, parts=(YEAR, MONTH, DAY)),
@@ -94,12 +96,16 @@ def _life(files=(), days=()):
         folders=[f"{NOTES}/openclaw"],
         files=files,
         days=days,
+        live=live,
     )
 
 
-def _events(days=(), files=()):
+def _events(days=(), files=(), live=None):
     return _shown(
-        [Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))], files=files, days=days
+        [Kind("events", base="events", parts=(YEAR, MONTH, DAY, NAME))],
+        files=files,
+        days=days,
+        live=live,
     )
 
 
@@ -2567,3 +2573,166 @@ def test_a_new_record_of_a_kind_in_a_folder_fills_its_field_called_name_as_any_f
 
     assert notes == []
     assert (records[0].intent, records[0].fields) == ("new", sent)
+
+
+# --- a file that is there and that the list did not show (TZ-mini 5.4.20) -------------------------
+#
+# When the list of a group does not fit the request, a part of its files is not shown. Such a file
+# is there all the same: «the model saw it» and «it is in memory» are two things then.
+
+SEEN = f"{VALUES}/freedom/svoboda.md"
+HIDDEN = f"{VALUES}/work/chestnost.md"
+
+
+def _narrowed():
+    return _person(files=[SEEN], live=[SEEN, HIDDEN])
+
+
+def test_what_is_shown_is_there_unless_told_of_more():
+    assert _person(files=[SEEN]).live == frozenset({SEEN})
+    assert _person().live == frozenset()
+    assert _narrowed().live == frozenset({SEEN, HIDDEN}) and _narrowed().files == frozenset({SEEN})
+
+
+def test_a_file_shown_that_is_not_there_is_refused():
+    # Whoever narrows the list hands in the whole of memory beside it: a shown file outside of it
+    # means the two were mixed up.
+    with pytest.raises(ValueError, match="shown to the model and not there"):
+        _person(files=[SEEN, HIDDEN], live=[SEEN])
+
+
+def test_a_new_record_on_a_file_that_was_not_shown_goes_to_the_merge_with_the_old_file():
+    records, notes = normalize(_answer(_new("values", HIDDEN)), _narrowed())
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [("new", HIDDEN, True)]
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.NEW_ON_LIVE, False, HIDDEN)
+    ]
+
+
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part"])
+@pytest.mark.parametrize("with_a_path", [True, False])
+def test_a_change_of_a_file_that_was_not_shown_goes_to_the_merge_with_the_old_file(
+    intent, with_a_path
+):
+    # The model made the address by the sample and it fell on a live file: the merge sees the
+    # file and judges.
+    record = {"kind": "values", "intent": intent, "target": HIDDEN, "content": "Ещё о честности."}
+    if with_a_path:
+        record["path"] = HIDDEN
+
+    records, notes = normalize(_answer(record), _narrowed())
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [(intent, HIDDEN, True)]
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN if with_a_path else mini.TARGET_AS_PATH]
+
+
+@pytest.mark.parametrize("with_a_path", [True, False])
+def test_a_removal_of_a_file_that_was_not_shown_is_thrown_away(with_a_path):
+    # Nobody saw what would be removed: only a file of the list is removed (TZ-mini 8.2, Вит 30.12).
+    record = {"kind": "values", "intent": "remove_file", "target": HIDDEN}
+    record["content"] = "Просит забыть."
+    if with_a_path:
+        record["path"] = HIDDEN
+
+    records, notes = normalize(_answer(record), _narrowed())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.no_rule, note.was) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN if with_a_path else mini.TARGET_AS_PATH, False, False, HIDDEN),
+        (mini.REMOVE_NOT_SHOWN, True, False, HIDDEN),
+    ]
+
+
+def test_a_removal_of_a_file_of_the_list_and_of_one_that_is_nowhere_go_on_as_ever():
+    nowhere = f"{VALUES}/work/len.md"
+    of_the_list = {"kind": "values", "intent": "remove_file", "target": SEEN, "content": "Забыть."}
+    of_nowhere = {**of_the_list, "target": nowhere, "path": nowhere}
+
+    records, notes = normalize(_answer(of_the_list, of_nowhere), _narrowed())
+
+    assert [(r.intent, r.address, r.exists) for r in records] == [
+        ("remove_file", SEEN, True),
+        ("remove_file", nowhere, False),
+    ]
+    assert _rules(notes) == [mini.TARGET_NOT_SHOWN]
+
+
+@pytest.mark.parametrize("intent", ["add", "correct", "remove_part", "remove_file", "new"])
+def test_a_record_of_one_kind_on_a_file_of_another_that_was_not_shown_is_thrown_away(intent):
+    # The file is there, shown or not, and is not to be spoiled with a text of another kind.
+    record = {"kind": "worries", "intent": intent, "target": "new" if intent == "new" else HIDDEN}
+    record.update(path=HIDDEN, content="Тревога о честности.")
+
+    records, notes = normalize(_answer(record), _narrowed())
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.was) for note in notes if note.dropped] == [
+        (mini.KIND_AGAINST_TARGET, True, "worries")
+    ]
+
+
+def test_a_target_that_was_not_shown_does_not_win_over_the_path():
+    # A target wins when the model could copy it from the list; one it made up is not that, though
+    # a file of that name is there.
+    path = f"{VALUES}/freedom/volya.md"
+    record = {"kind": "values", "intent": "add", "target": HIDDEN, "path": path, "content": "Воля."}
+
+    records, notes = normalize(_answer(record), _narrowed())
+
+    assert [(r.address, r.exists) for r in records] == [(path, False)]
+    assert [(note.rule, note.was, note.now) for note in notes] == [
+        (mini.TARGET_NOT_SHOWN, HIDDEN, path)
+    ]
+
+
+def test_a_target_that_was_not_shown_does_not_hide_the_one_file_the_path_names():
+    kinds = [
+        Kind("values", base=VALUES, parts=(LISTED, NAME)),
+        Kind("identity", file="identity.md"),
+    ]
+    shown = _shown(
+        kinds, folders=[f"{VALUES}/work"], files=["identity.md"], live=["identity.md", HIDDEN]
+    )
+    record = {"intent": "add", "target": HIDDEN, "path": "identity.md", "content": "Рыжая."}
+
+    records, notes = normalize(_answer(record), shown)
+
+    assert [(r.kind, r.address, r.exists) for r in records] == [("identity", "identity.md", True)]
+
+
+@pytest.mark.parametrize("intent", ["correct", "remove_part", "remove_file"])
+def test_a_change_of_a_day_that_was_not_shown_is_thrown_away_as_one_the_list_has_not(intent):
+    # The date in a path is never the model's to give (Вит 24.12): a page it was not shown is a
+    # page it dated itself, and nearly every day has a page.
+    today, old = f"{DIARY}/2026/09/17.md", f"{DIARY}/2026/08/29.md"
+    record = {"kind": "diary", "intent": intent, "target": old, "path": old, "ranges": "6-8"}
+    record["content"] = "Забыть."
+
+    records, notes = normalize(_answer(record), _life([today], DAYS, live=[today, old]))
+
+    assert records == []
+    assert [(note.rule, note.dropped, note.was) for note in notes] == [
+        (mini.TARGET_NOT_THERE, True, old)
+    ]
+
+
+def test_an_add_to_a_day_that_was_not_shown_goes_to_the_day_of_the_talk():
+    today, old = f"{DIARY}/2026/09/17.md", f"{DIARY}/2026/08/29.md"
+    record = {"kind": "diary", "intent": "add", "target": old, "path": old, "ranges": "6-8"}
+    record["content"] = "Вечер."
+
+    records, notes = normalize(_answer(record), _life([today], DAYS, live=[today, old]))
+
+    assert [(r.address, r.exists) for r in records] == [(today, True)]
+
+
+def test_an_event_of_a_day_that_was_not_shown_is_there_when_the_code_dates_it_so():
+    # The day of the ranges and the name make the address of a live event the list did not show.
+    old = "events/2026/09/17/priezd.md"
+    record = _new("events", "events/2026/09/17/priezd.md", ranges="6")
+
+    records, notes = normalize(_answer(record), _events(DAYS, live=[old]))
+
+    assert [(r.address, r.exists) for r in records] == [(old, True)]
+    assert [(note.rule, note.was) for note in notes] == [(mini.NEW_ON_LIVE, old)]

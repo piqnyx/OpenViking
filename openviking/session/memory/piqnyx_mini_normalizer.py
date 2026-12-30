@@ -67,6 +67,7 @@ TARGET_AS_PATH = "target_as_path"  # no path: a target that lies under a kind is
 TARGET_UNKNOWN = "target_unknown"  # no path, and the target names no file and lies under no kind
 NEW_ON_LIVE = "new_on_live"  # a new record whose address is a file that is there
 KIND_AGAINST_TARGET = "kind_against_target"  # a kind of the group, and a live file of another
+REMOVE_NOT_SHOWN = "remove_not_shown"  # a removal of a file that is there and the list did not show
 DATE_OF_THE_START = "date_of_the_start"  # the ranges name no message: the day the talk began
 ONE_FILE_NOT_IN_FORM = "one_file_not_in_form"  # a kind of one file: an action it has not (no rule)
 FOLDER_NOT_IN_FORM = "folder_not_in_form"  # a new folder whose name is not [a-z0-9_] (no rule yet)
@@ -133,6 +134,10 @@ class Shown:
     `folders` and `files` are paths under the root of memory, as the list in the request gives them;
     `all_kinds` the names of every kind of memory; `days[n]` the day («YYYY-MM-DD») of the message
     numbered n in the talk («» when the message has no time), `first_day` the day the talk began.
+
+    `live` are the files of the group that are there in memory, shown or not: a list that does not
+    fit the request shows a part of them (TZ-mini 5.4.20), and then «the model saw the file» and
+    «the file is there» are two things. Not given, it is `files`: all that is there was shown.
     """
 
     kinds: Mapping[str, Kind]
@@ -141,19 +146,32 @@ class Shown:
     all_kinds: FrozenSet[str]
     days: Tuple[str, ...]
     first_day: str
+    live: Optional[FrozenSet[str]] = None
+
+    def __post_init__(self) -> None:
+        """A file shown and not there: the two sets were mixed up by whoever narrowed the list."""
+        if self.live is None:
+            object.__setattr__(self, "live", self.files)
+        stray = self.files - self.live
+        if stray:
+            raise ValueError(
+                f"{len(stray)} file(s) were shown to the model and not there in memory: "
+                f"{sorted(stray)[:3]}"
+            )
 
 
 @dataclass(frozen=True)
 class Record:
     """A record that passed the rules: what to do (`intent`) with which file (`address`).
 
-    `exists` tells whether the file is there already -- the merge then reads it. `ranges` goes on
-    as the model sent it when it is a string, read or not («» otherwise); `doubt` -- when it stood
-    the rules. A new record of a kind with fields holds them in `fields`, every field of the
-    template, and no `content`: the code makes the file of them. An add that gives the name of the
-    owner of a kind's one file holds `fields` of the one key `name` and no `content`: the code lays
-    the name into the file. Any other record holds a text -- a new one too, when the model sent a
-    text under a key the template has not: the merge makes the file then, of all the model sent.
+    `exists` tells whether the file is there already, shown to the model or not -- the merge then
+    reads it. `ranges` goes on as the model sent it when it is a string, read or not («»
+    otherwise); `doubt` -- when it stood the rules. A new record of a kind with fields holds them
+    in `fields`, every field of the template, and no `content`: the code makes the file of them.
+    An add that gives the name of the owner of a kind's one file holds `fields` of the one key
+    `name` and no `content`: the code lays the name into the file. Any other record holds a text
+    -- a new one too, when the model sent a text under a key the template has not: the merge makes
+    the file then, of all the model sent.
     """
 
     kind: str
@@ -390,7 +408,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         if address is None:
             return None
     if (
-        address in shown.files
+        address in shown.live
         and isinstance(kind, str)
         and kind in shown.kinds
         and kind != owner.name
@@ -400,7 +418,13 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         # not to be spoiled.
         notes.append(Note(KIND_AGAINST_TARGET, index, dropped=True, was=kind))
         return None
-    if intent == NEW and address in shown.files:  # the merge gets the old file too
+    if intent == REMOVE_FILE and address in shown.live and address not in shown.files:
+        # The model made the address by the sample and it fell on a file it was not shown. Any
+        # other change of such a file the merge judges with the file before it; of a removal there
+        # is no judge: only a file of the list is removed (TZ-mini 8.2).
+        notes.append(Note(REMOVE_NOT_SHOWN, index, dropped=True, was=address))
+        return None
+    if intent == NEW and address in shown.live:  # the merge gets the old file too
         notes.append(Note(NEW_ON_LIVE, index, was=address))
     if kind != owner.name:  # the path tells the kind, whatever the model called it
         was = kind if isinstance(kind, str) else ""
@@ -433,7 +457,7 @@ def _one(sent: Any, index: int, shown: Shown, notes: List[Note]) -> Optional[Rec
         kind=kind,
         intent=intent,
         address=address,
-        exists=address in shown.files,
+        exists=address in shown.live,
         content=text,
         ranges=ranges if isinstance(ranges, str) else "",
         doubt=_doubt(doubt, index, shown, notes),

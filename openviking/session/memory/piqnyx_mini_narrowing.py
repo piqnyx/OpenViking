@@ -17,9 +17,10 @@ with memory, and one day it does not fit the request. `narrowed` then says what 
 - the folders of the dates stand only over what is shown.
 
 The size of a list is the length of the very lines the request shows (`shown_of_memory`), not a
-count of our own: how many of the files fit is found by halving, for every file more only makes
-the list longer. A list that fits whole is given back as it is, and the request stays the same to
-the letter.
+count of our own -- with the line that tells of the files left out, when some are. How many of the
+files fit is found by halving: while a file is left out, every file more makes the list longer
+(its line is longer than the sign the number in that line may lose). A list that fits whole is
+given back as it is, and the request stays the same to the letter.
 
 None of these rules was measured on a model: a memory large enough is years away. They are here to
 be ready and are to be set by a measurement before they are needed (TZ-mini 5.4.20). Pure
@@ -66,10 +67,10 @@ def narrowed(
     """
     every = list(every)
 
-    def size(of: Held) -> int:
-        return len("\n".join(shown_of_memory(group, every, of)))
+    def size(of: Held, left_out: int) -> int:
+        return len("\n".join(shown_of_memory(group, every, of, left_out)))
 
-    if size(held) <= room:
+    if size(held, 0) <= room:
         return Narrowed(held=held)
     kinds = list(groups_of(every)[group].values())
     of_the_talk = frozenset(day for day in days if day)
@@ -78,13 +79,18 @@ def narrowed(
     def with_the_first(count: int) -> Held:
         return _picture(kinds, held, always | set(later[:count]))
 
+    # Every file, without the folders of the dates that hold none: the line of what is left out
+    # is not there then, and the list may be shorter than with one file left out.
+    every_file = with_the_first(len(later))
+    if size(every_file, 0) <= room:
+        return Narrowed(held=every_file)
     least = with_the_first(0)
-    if size(least) > room:
+    if not later or size(least, len(later)) > room:
         return Narrowed(held=least, hidden=_left_out(kinds, held, least), fits=False)
-    fit, over = 0, len(later) + 1  # `fit` of them fit, `over` of them are known not to
+    fit, over = 0, len(later)  # `fit` of them fit with the rest left out; `over` of them do not
     while over - fit > 1:
         middle = (fit + over) // 2
-        if size(with_the_first(middle)) <= room:
+        if size(with_the_first(middle), len(later) - middle) <= room:
             fit = middle
         else:
             over = middle

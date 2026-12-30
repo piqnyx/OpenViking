@@ -770,3 +770,66 @@ def test_the_lists_of_the_samples_are_drawn_as_the_slow_way_draws_them(sample):
     ]
 
     assert _listing(kinds, ASKED[group]) == _listed_the_slow_way(kinds, ASKED[group])
+
+
+# When a part of the files of a group is not shown, the list ends with a line that says so
+# (TZ-mini 5.4.20). The words were chosen and are not measured: they wait for a large memory.
+NOT_SHOWN = (
+    "Список неполный: не показано файлов — {count} (они есть в памяти, но сюда не поместились). "
+    "Если нужного файла в списке нет — это new."
+)
+
+
+@pytest.mark.parametrize("sample", COMMON)
+def test_nothing_left_out_and_the_request_is_as_it_was(sample):
+    group, memory, mode, sides = sample.split("__")
+    held = ASKED[group] if memory == "full" else Held()
+    named = {"user": "Вит", "assistant": "Эва"} if sides == "names" else {}
+
+    asked = request(
+        group, templates().values(), held, ranges=mode == "ranges", not_shown=0, **named
+    )
+
+    assert asked == _measured(sample)
+
+
+@pytest.mark.parametrize("group", sorted(HELD))
+@pytest.mark.parametrize("count", [1, 1240])
+def test_files_left_out_are_told_of_in_the_last_line_of_the_list(group, count):
+    plain = request(group, templates().values(), ASKED[group])
+
+    asked = request(group, templates().values(), ASKED[group], not_shown=count)
+
+    said = NOT_SHOWN.format(count=count)
+    assert _listed_in(asked) == _listed_in(plain) + "\n" + said
+    # Nothing else of the request is other than it was.
+    assert asked == plain.replace("\n\nКак ответить.", f"\n{said}\n\nКак ответить.", 1)
+    assert plain.count("\n\nКак ответить.") == 1
+
+
+def test_a_list_with_nothing_shown_and_files_left_out_does_not_say_that_nothing_is_there():
+    asked = request("notes", templates().values(), Held(), not_shown=7)
+
+    assert _listed_in(asked) == NOT_SHOWN.format(count=7)
+    assert "(пока ничего нет)" not in asked
+
+
+@pytest.mark.parametrize("count", [0, 3])
+@pytest.mark.parametrize("group", sorted(HELD))
+def test_the_lines_that_show_memory_have_the_line_of_what_is_left_out(group, count):
+    shown = shown_of_memory(group, templates().values(), ASKED[group], not_shown=count)
+
+    asked = request(group, templates().values(), ASKED[group], not_shown=count)
+    assert "\n".join(shown) == _listed_in(asked)
+    assert (shown[-1] == NOT_SHOWN.format(count=3)) is (count == 3)
+
+
+@pytest.mark.parametrize("kind", ["profile", "identity", "soul"])
+def test_a_request_of_a_kinds_own_has_no_line_of_what_is_left_out(kind):
+    # There is one file there and it is shown whole: nothing can be left out.
+    held = Held(whole={kind: _file("full", kind)})
+
+    assert request(kind, templates().values(), held, not_shown=5) == request(
+        kind, templates().values(), held
+    )
+    assert shown_of_memory(kind, templates().values(), held, not_shown=5) == [held.whole[kind]]

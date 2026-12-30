@@ -33,8 +33,23 @@ def _at(day: int) -> datetime:
     return datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)
 
 
-def _size(group: str, held: Held) -> int:
-    return len("\n".join(shown_of_memory(group, KINDS, held)))
+def _size(group: str, held: Held, left_out: int = 0) -> int:
+    """The length of the list a request shows, with the line of what is left out when it is."""
+    return len("\n".join(shown_of_memory(group, KINDS, held, not_shown=left_out)))
+
+
+def _long(held: Held) -> Held:
+    """The same memory with titles longer than the line of what is left out: leaving one file out
+    makes the list shorter then. (With short titles it does not, and a list a sign too long loses
+    several files at once -- there is a test of that below.)"""
+    tail = " — " + "длинное название, " * 9
+    return Held(
+        note=held.note,
+        folders=held.folders,
+        files={path: title + tail for path, title in held.files.items()},
+        whole=held.whole,
+        changed=held.changed,
+    )
 
 
 def _with(held: Held, files) -> Held:
@@ -50,7 +65,7 @@ def _with(held: Held, files) -> Held:
 
 # A group of kinds without a date. Written last first: chestnost; uyut and svoboda in one second
 # (the path decides); spina; zametka has no time at all and comes last.
-PERSON = Held(
+SHORT_PERSON = Held(
     note="всё о самом человеке.",
     folders={
         f"{HEALTH}/other": "Прочее о здоровье",
@@ -72,6 +87,7 @@ PERSON = Held(
         f"{VALUES}/work/svoboda.md": _at(3),
     },
 )
+PERSON = _long(SHORT_PERSON)
 BY_THE_TIME = [
     f"{VALUES}/work/chestnost.md",
     f"{VALUES}/home/uyut.md",
@@ -93,7 +109,7 @@ def test_a_list_that_fits_is_given_back_as_it_is():
 @pytest.mark.parametrize("shown", range(len(BY_THE_TIME)))
 def test_the_files_written_last_are_shown_first_up_to_the_first_that_does_not_fit(shown):
     wanted = _with(PERSON, BY_THE_TIME[:shown])
-    room = _size("person", wanted)
+    room = _size("person", wanted, len(BY_THE_TIME) - shown)
 
     just, tight = (narrowed("person", KINDS, PERSON, at, ()) for at in (room, room - 1))
 
@@ -105,7 +121,7 @@ def test_the_files_written_last_are_shown_first_up_to_the_first_that_does_not_fi
 
 
 def test_what_is_left_out_is_named_by_its_kind_in_the_order_of_the_paths():
-    room = _size("person", _with(PERSON, BY_THE_TIME[:1]))
+    room = _size("person", _with(PERSON, BY_THE_TIME[:1]), 4)
 
     result = narrowed("person", KINDS, PERSON, room, ())
 
@@ -125,7 +141,7 @@ def test_the_folders_of_kinds_without_a_date_are_never_left_out():
     # By them the model lays a new file and the code checks where it lays: a folder left out would
     # send a good record to «other». When they alone do not fit, that is said.
     folders_alone = _with(PERSON, [])
-    room = _size("person", folders_alone)
+    room = _size("person", folders_alone, 5)
 
     result = narrowed("person", KINDS, PERSON, room - 1, ())
 
@@ -140,7 +156,7 @@ def test_a_small_file_is_not_picked_from_behind_one_that_does_not_fit():
         folders={"notes/misc/other": ""},
         files={
             "notes/misc/other/a.md": "А",
-            "notes/misc/other/dlinnoe.md": "Очень длинное название, которое не влезает никуда",
+            "notes/misc/other/dlinnoe.md": "Очень длинное название, которое не влезает. " * 5,
             "notes/misc/other/z.md": "Я",
         },
         changed={
@@ -149,7 +165,7 @@ def test_a_small_file_is_not_picked_from_behind_one_that_does_not_fit():
             "notes/misc/other/z.md": _at(7),
         },
     )
-    room = _size("notes", _with(held, ["notes/misc/other/a.md", "notes/misc/other/z.md"]))
+    room = _size("notes", _with(held, ["notes/misc/other/a.md", "notes/misc/other/z.md"]), 1)
 
     result = narrowed("notes", KINDS, held, room, ())
 
@@ -185,6 +201,7 @@ EVENTS = Held(
         "events/ne_po_forme.md": _at(99),
     },
 )
+EVENTS = _long(EVENTS)
 THE_OLD_DAY = ["events/2025/12/31/novyy_god.md"]
 BY_THE_DATE = [
     "events/2026/09/20/avtobus.md",
@@ -206,7 +223,7 @@ def _events(files) -> Held:
 def test_the_days_of_the_talk_are_always_shown_and_then_the_newest_dates(shown):
     # The talk is of an old day: its files stand first, whatever the dates of the others.
     wanted = _events(THE_OLD_DAY + BY_THE_DATE[:shown])
-    room = _size("events", wanted)
+    room = _size("events", wanted, len(BY_THE_DATE) - shown)
 
     just, tight = (
         narrowed("events", KINDS, EVENTS, at, ["2025-12-31", "", "2025-12-31"])
@@ -220,7 +237,7 @@ def test_the_days_of_the_talk_are_always_shown_and_then_the_newest_dates(shown):
 
 
 def test_the_folders_of_the_dates_stand_only_over_what_is_shown():
-    room = _size("events", _events(THE_OLD_DAY))
+    room = _size("events", _events(THE_OLD_DAY), 4)
 
     result = narrowed("events", KINDS, EVENTS, room, ["2025-12-31"])
 
@@ -230,11 +247,14 @@ def test_the_folders_of_the_dates_stand_only_over_what_is_shown():
 def test_without_the_days_of_a_talk_no_day_is_shown_before_the_others():
     wanted = _events(BY_THE_DATE[:2])
 
-    result = narrowed("events", KINDS, EVENTS, _size("events", wanted), ())
+    result = narrowed("events", KINDS, EVENTS, _size("events", wanted, 3), ())
 
     assert result.held == wanted
-    assert narrowed("events", KINDS, EVENTS, 0, ()).held == _events([])
-    assert narrowed("events", KINDS, EVENTS, 0, ()).fits is True  # nothing must be shown
+    # Nothing must be shown then but the line of what is left out; and it has its length.
+    the_line_alone = _size("events", _events([]), 5)
+    at_the_line = narrowed("events", KINDS, EVENTS, the_line_alone, ())
+    assert (at_the_line.fits, at_the_line.held) == (True, _events([]))
+    assert narrowed("events", KINDS, EVENTS, the_line_alone - 1, ()).fits is False
 
 
 def test_an_empty_folder_of_a_date_is_not_shown_when_the_list_is_narrowed():
@@ -274,6 +294,7 @@ LIFE = Held(
         f"{NOTES}/viking/razliv.md": _at(2),
     },
 )
+LIFE = _long(LIFE)
 THE_DAY = [f"{DIARY}/2026/09/20.md"]
 THEN = [
     f"{DOING}/sport/beg.md",
@@ -298,7 +319,8 @@ def _life(files) -> Held:
 def test_beside_kinds_without_a_date_the_old_days_are_the_first_to_go(shown):
     wanted = _life(THE_DAY + THEN[:shown])
 
-    result = narrowed("life", KINDS, LIFE, _size("life", wanted), ["2026-09-20"])
+    room = _size("life", wanted, len(THEN) - shown)
+    result = narrowed("life", KINDS, LIFE, room, ["2026-09-20"])
 
     assert result.fits and result.held == wanted
     if shown < len(THEN):
@@ -321,11 +343,17 @@ def test_a_group_with_nothing_to_leave_out_is_said_not_to_fit():
 
 @pytest.mark.parametrize(
     "group, held, days",
-    [("person", PERSON, ()), ("events", EVENTS, ("2025-12-31",)), ("life", LIFE, ("2026-09-20",))],
+    [
+        ("person", PERSON, ()),
+        ("person", SHORT_PERSON, ()),
+        ("events", EVENTS, ("2025-12-31",)),
+        ("life", LIFE, ("2026-09-20",)),
+    ],
 )
 def test_whatever_the_room_the_list_keeps_to_it_and_grows_with_it(group, held, days):
     whole = _size(group, held)
     least = narrowed(group, KINDS, held, 0, days).held
+    most_left_out = len(held.files) - len(least.files)
     before = set(least.files)
 
     for room in range(whole + 2):
@@ -333,8 +361,10 @@ def test_whatever_the_room_the_list_keeps_to_it_and_grows_with_it(group, held, d
         shown = set(result.held.files)
         left_out = {path for paths in result.hidden.values() for path in paths}
 
-        assert result.fits is (_size(group, least) <= room), room
-        assert _size(group, result.held) <= room or (not result.fits and result.held == least), room
+        # The line of what is left out is of the list: the size is taken with it.
+        size = _size(group, result.held, len(left_out))
+        assert result.fits is (whole <= room or _size(group, least, most_left_out) <= room), room
+        assert size <= room or (not result.fits and result.held == least), room
         assert shown >= before, room  # more room never hides what less room showed
         assert shown | left_out == set(held.files) and not shown & left_out, room
         assert set(result.held.changed) == shown & set(held.changed), room
@@ -345,3 +375,27 @@ def test_whatever_the_room_the_list_keeps_to_it_and_grows_with_it(group, held, d
 def test_a_group_nobody_has_a_kind_of_is_refused_as_its_request_is():
     with pytest.raises(ValueError, match="no kind of memory stands in the group 'no_such_group'"):
         narrowed("no_such_group", KINDS, Held(), 100, ())
+
+
+def test_the_line_of_what_is_left_out_takes_room_of_its_own():
+    # With short titles one file left out costs more than it saves -- the line that says so is
+    # longer than the line of the file: a list a sign too long loses files until that is paid for.
+    whole = _size("person", SHORT_PERSON)
+
+    result = narrowed("person", KINDS, SHORT_PERSON, whole - 1, ())
+
+    left_out = sum(len(paths) for paths in result.hidden.values())
+    assert result.fits and left_out > 1
+    assert _size("person", result.held, left_out) <= whole - 1
+    # One file more would not fit with its line.
+    more = _with(SHORT_PERSON, BY_THE_TIME[: len(result.held.files) + 1])
+    assert _size("person", more, left_out - 1) > whole - 1
+
+
+def test_a_list_that_fits_whole_is_shown_whole_though_a_part_with_its_line_would_fit_too():
+    # The room for «all but one and the line» is more than the whole list takes: all is shown.
+    all_but_one = _with(SHORT_PERSON, BY_THE_TIME[:4])
+    room = _size("person", all_but_one, 1)
+
+    assert room > _size("person", SHORT_PERSON)
+    assert narrowed("person", KINDS, SHORT_PERSON, room, ()).held is SHORT_PERSON

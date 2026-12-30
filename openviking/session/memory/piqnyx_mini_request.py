@@ -7,7 +7,9 @@ of the templates of the kinds and of what memory holds -- nothing of it is writt
 one person. Every line here comes from the builder outside Viking that the probes were measured
 with; the tests hold this code to that builder's text to the letter, so a word is changed here only
 with a measurement. Some turns of the text no template of ours has taken yet (TZ-mini 5.5 names
-them): they are kept as that builder has them.
+them): they are kept as that builder has them. One line is not that builder's and was measured
+with nothing: the last line of a list that shows a part of the files (`_NOT_SHOWN`, TZ-mini
+5.4.20) -- no request has it while the list of the group fits.
 
 Pure functions: the kinds are what Viking's loader gives, and what memory holds is handed in by the
 caller. No storage and no model.
@@ -54,6 +56,12 @@ _ONE_DAY_RULE = "Запись с датой в пути делай из сооб
 # a model (TZ-mini 5.3.2). The second line and the third were added when records came fewer with
 # the fields than without: what the templates say of a field is written for a file that grows.
 _FIELDS_OF_A_NEW_RECORD = "Поля новой записи (fields): "
+# The last line of a list that shows a part of the files of the group (TZ-mini 5.4.20). The words
+# were chosen and not measured: a memory whose list does not fit a request is years away.
+_NOT_SHOWN = (
+    "Список неполный: не показано файлов — {count} (они есть в памяти, но сюда не поместились). "
+    "Если нужного файла в списке нет — это new."
+)
 _FIELDS_RULES = (
     "У new вместо content — fields: каждое поле из «Поля новой записи» своего вида, по его "
     "описанию, по-русски; поле, о котором в переписке ничего нет, — пустая строка.",
@@ -112,6 +120,7 @@ def request(
     ranges: bool = False,
     days: str = "",
     unnamed: bool = False,
+    not_shown: int = 0,
 ) -> str:
     """The request of a group: what the model is asked about the talk for the kinds of the group.
 
@@ -120,7 +129,9 @@ def request(
     role); `ranges` asks for the numbers of the messages with every record; `days` is the table
     of the days of the talk (`Talk.table`), shown to a group that keeps one file a day; `unnamed`
     says that the one file of the group holds no name yet -- a request of the kind's own then asks
-    for the name, if its template has the words for that.
+    for the name, if its template has the words for that; `not_shown` is how many files of the
+    group `held` leaves out because the list would not fit (`piqnyx_mini_narrowing`): the list
+    then ends with a line that says so. A request of a kind's own has no such line.
 
     A group of one kind whose template has a request of its own gets that request. In the common
     request a new record is asked for with the fields of its kind in place of a text: the code
@@ -129,22 +140,24 @@ def request(
     every, own = _of_the_group(group, every)
     if len(own) == 1 and own[0].piqnyx_extract_prompt:
         return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges, unnamed)
-    return _common_request(group, own, every, held, user, assistant, ranges, days)
+    return _common_request(group, own, every, held, user, assistant, ranges, days, not_shown)
 
 
-def shown_of_memory(group: str, every: Iterable[MemoryTypeSchema], held: Held) -> List[str]:
+def shown_of_memory(
+    group: str, every: Iterable[MemoryTypeSchema], held: Held, not_shown: int = 0
+) -> List[str]:
     """The lines the request of a group shows memory with (TZ-mini 5.4.20).
 
-    In the common request -- the folders and the files of the group that are there; in a request
-    of a kind's own -- the file of the kind. Nothing held -- no lines: what a request says in place
-    of them is not of memory. `every` and `held` are those of `request`; raises `ValueError` as it
-    does.
+    In the common request -- the folders and the files of the group that are there, and the line
+    of what is left out when `not_shown` files are; in a request of a kind's own -- the file of
+    the kind. Nothing held -- no lines: what a request says in place of them is not of memory.
+    `every`, `held` and `not_shown` are those of `request`; raises `ValueError` as it does.
     """
     _every, own = _of_the_group(group, every)
     if len(own) == 1 and own[0].piqnyx_extract_prompt:
         whole = held.whole.get(own[0].memory_type)
         return [] if whole is None else [whole]
-    return _listing([place_of(schema) for schema in own], held)
+    return _listed([place_of(schema) for schema in own], held, not_shown)
 
 
 def _of_the_group(
@@ -251,6 +264,7 @@ def _common_request(
     assistant: str,
     ranges: bool,
     days: str,
+    not_shown: int = 0,
 ) -> str:
     """The request of a group whose kinds have no request of their own."""
     kinds = [place_of(schema) for schema in own]
@@ -321,7 +335,7 @@ def _common_request(
         "",
         "Папки и файлы твоей группы, которые уже есть:",
     ]
-    lines += _listing(kinds, held) or ["(пока ничего нет)"]
+    lines += _listed(kinds, held, not_shown) or ["(пока ничего нет)"]
     lines += [
         "",
         "Как ответить. Одна запись — одно действие с одним файлом; всё, что переписка принесла "
@@ -432,6 +446,15 @@ def _name_note(schema: MemoryTypeSchema, kind: Kind) -> str:
         if described.name == name:
             note = _RULE_OF_NAMES.sub("", described.description.strip()).strip()
     return note
+
+
+def _listed(kinds: Sequence[Kind], held: Held, not_shown: int) -> List[str]:
+    """The list of the group as a request shows it: the folders and the files, and after them the
+    line of what is left out, when something is."""
+    lines = _listing(kinds, held)
+    if not_shown > 0:
+        lines.append(_NOT_SHOWN.format(count=not_shown))
+    return lines
 
 
 def _listing(kinds: Sequence[Kind], held: Held) -> List[str]:

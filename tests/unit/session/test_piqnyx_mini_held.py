@@ -13,7 +13,10 @@ the way the storage keeps the memory of a user; what must be read of it is writt
 
 from __future__ import annotations
 
+import os
 import shutil
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pytest
@@ -63,14 +66,66 @@ async def test_what_memory_holds_for_a_group_is_read_in_the_words_of_the_request
     # the folders and the files under the kinds of the group; no hidden file, nothing but «.md».
     held = await held_of(GROUPS[group], ROOT, storage("full"), CTX)
 
-    assert held == HELD[group]
+    # The times of the files are no words of a request: they are held beside, a time a file.
+    assert replace(held, changed={}) == HELD[group]
+    assert set(held.changed) == set(held.files)
 
 
 async def test_a_slash_at_the_end_of_the_address_of_memory_changes_nothing(storage):
     files = storage("full")
 
-    assert await held_of(GROUPS["person"], ROOT + "/", files, CTX) == HELD["person"]
+    person = await held_of(GROUPS["person"], ROOT + "/", files, CTX)
+    assert replace(person, changed={}) == HELD["person"] and set(person.changed) == set(
+        person.files
+    )
     assert await held_of(GROUPS["motto"], ROOT + "/", files, CTX) == HELD["motto"]
+
+
+def _on_the_disk(tmp_path, path: str):
+    return tmp_path / "data" / "viking" / ACCOUNT / "user" / USER / "memories" / path
+
+
+async def test_every_file_of_the_list_comes_with_the_time_it_was_last_written(storage, tmp_path):
+    # TZ-mini 5.4.20: when the list does not fit, the files written last are shown first. The time
+    # is the storage's own, of the file on the disk, in whole seconds.
+    files = storage("full")
+    written = {}
+    for number, path in enumerate(sorted(HELD["person"].files)):
+        seconds = 1_700_000_000 + 1000 * number
+        os.utime(_on_the_disk(tmp_path, path), (seconds + 0.75, seconds + 0.75))
+        written[path] = datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+    held = await held_of(GROUPS["person"], ROOT, files, CTX)
+
+    assert len(written) == 5
+    assert held.changed == written
+    assert all(time.utcoffset() == timedelta(0) for time in held.changed.values())
+
+
+async def test_a_file_written_anew_has_a_new_time_and_its_neighbours_keep_theirs(storage, tmp_path):
+    files = storage("full")
+    for path in HELD["person"].files:
+        os.utime(_on_the_disk(tmp_path, path), (1_700_000_000, 1_700_000_000))
+    before = (await held_of(GROUPS["person"], ROOT, files, CTX)).changed
+    anew = "person/body/health/other/spina.md"
+
+    await files.write_file(f"{ROOT}/{anew}", "# Спина\n\n- болит меньше", ctx=CTX)
+    after = (await held_of(GROUPS["person"], ROOT, files, CTX)).changed
+
+    assert after[anew] > before[anew]
+    assert {path: time for path, time in after.items() if path != anew} == {
+        path: time for path, time in before.items() if path != anew
+    }
+
+
+async def test_a_kind_of_one_file_and_an_empty_memory_hold_no_times(storage):
+    files = storage("full")
+
+    assert (await held_of(GROUPS["profile"], ROOT, files, CTX)).changed == {}
+    assert (await held_of(GROUPS["motto"], ROOT, files, CTX)).changed == {}
+    assert Held().changed == {}
+    # A picture with a time is not the picture without it: the comparisons above see the times.
+    assert Held(changed={"notes/misc/other/klyuchi.md": datetime.now(timezone.utc)}) != Held()
 
 
 async def test_the_one_file_of_a_kind_is_read_without_its_hidden_block(storage):

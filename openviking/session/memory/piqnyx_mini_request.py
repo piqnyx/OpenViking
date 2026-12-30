@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
@@ -90,13 +91,16 @@ class Held:
     `note` is what the folder of the group says of itself. `folders` and `files` are paths under
     the root of memory, each with the note of the folder or the title of the file («» when it has
     none); every folder is there, an empty one too. `whole` is what is seen of the one file of a
-    kind, by the name of the kind: no entry -- no file.
+    kind, by the name of the kind: no entry -- no file. `changed` is when each of `files` was
+    written last, by its path -- the storage's own time, in whole seconds; no request shows it: by
+    it the files written last are shown first when the list does not fit (TZ-mini 5.4.20).
     """
 
     note: str = ""
     folders: Mapping[str, str] = field(default_factory=dict)
     files: Mapping[str, str] = field(default_factory=dict)
     whole: Mapping[str, str] = field(default_factory=dict)
+    changed: Mapping[str, datetime] = field(default_factory=dict)
 
 
 def request(

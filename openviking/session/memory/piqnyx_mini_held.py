@@ -5,7 +5,8 @@
 The request of a group shows the model the folders and the files of that group that are there
 already -- a folder with its note, a file with its title -- and for a kind of one file the file
 itself. `held_of` reads all that for one group of one user and gives it as `Held`, in the words
-the request shows; the request itself is made elsewhere, by a pure function.
+the request shows; the request itself is made elsewhere, by a pure function. Beside the words goes
+the time every file of the list was written last, as the storage tells it with the tree.
 
 Only the storage's own readings are called (`tree`, `read_file`, `abstract`). «There is no such
 folder» and «there is no such file» are answers of the storage (`NotFoundError`); any other failure
@@ -17,11 +18,13 @@ come with the tree, and there a note that could not be read is a note that is no
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Mapping
 
 from openviking.session.memory.piqnyx_mini_normalizer import Kind
 from openviking.session.memory.piqnyx_mini_request import Held
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
+from openviking.utils.time_utils import parse_iso_datetime
 from openviking_cli.exceptions import NotFoundError
 
 if TYPE_CHECKING:
@@ -83,6 +86,7 @@ async def held_of(
     under = tuple(f"{base}/" for base in bases)
     folders: Dict[str, str] = {}
     found: List[str] = []
+    changed: Dict[str, datetime] = {}
     with_contents: List[str] = []
     for entry in entries:
         path = f"{group}/{entry['rel_path']}"
@@ -96,6 +100,8 @@ async def held_of(
             with_contents.append(folder)
         elif name.endswith(".md") and not name.startswith("."):
             found.append(path)
+            # The time of the file on the disk, as every entry of the tree carries it.
+            changed[path] = parse_iso_datetime(entry["modTime"])
 
     titles: Dict[str, str] = {}
     for folder in with_contents:
@@ -108,7 +114,7 @@ async def held_of(
         files[path] = titles.get(path) or _heading(
             await viking_fs.read_file(f"{root}/{path}", ctx=ctx)
         )
-    return Held(note=note, folders=folders, files=files, whole=whole)
+    return Held(note=note, folders=folders, files=files, whole=whole, changed=changed)
 
 
 def shown_note(abstract: str) -> str:

@@ -25,7 +25,7 @@ from piqnyx_mini_samples import HELD, SAMPLES, templates
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
-from openviking.session.memory.piqnyx_mini_groups import place_of
+from openviking.session.memory.piqnyx_mini_groups import group_of, place_of
 from openviking.session.memory.piqnyx_mini_normalizer import (
     DAY,
     FREE,
@@ -833,3 +833,154 @@ def test_a_request_of_a_kinds_own_has_no_line_of_what_is_left_out(kind):
         kind, templates().values(), held
     )
     assert shown_of_memory(kind, templates().values(), held, not_shown=5) == [held.whole[kind]]
+
+
+# A group whose list does not fit a request is asked in parts of its kinds (TZ-mini 5.4.20, the
+# second rung): the request of a group for some of its kinds alone. It is made of what the request
+# of the group is made of; the kinds of the group that are not asked about stand among «the other
+# kinds» at its end -- before, the model chose between them in one request.
+def _headings(asked: str) -> list:
+    return [line[4:] for line in asked.splitlines() if line.startswith("### ")]
+
+
+def _other_kinds(asked: str) -> list:
+    if "Другие виды памяти" not in asked:
+        return []
+    tail = asked.split("Другие виды памяти")[1]
+    return [line[2:].split(" — ")[0] for line in tail.splitlines() if line.startswith("- ")]
+
+
+def _sampled_kinds(asked: str) -> set:
+    form = asked.split('{"records": [\n')[1].split("\n]}")[0]
+    return {line.split('"kind": "')[1].split('"')[0] for line in form.splitlines()}
+
+
+@pytest.mark.parametrize("group", ["person", "life", "notes", "events", "motto"])
+def test_asked_about_all_its_kinds_a_group_is_asked_as_ever(group):
+    kinds = [name for name, schema in templates().items() if group_of(place_of(schema)) == group]
+
+    for only in (kinds, list(reversed(kinds))):
+        assert request(group, templates().values(), ASKED[group], only=only) == request(
+            group, templates().values(), ASKED[group]
+        )
+        assert shown_of_memory(group, templates().values(), ASKED[group], only=only) == (
+            shown_of_memory(group, templates().values(), ASKED[group])
+        )
+
+
+def test_a_part_of_the_kinds_of_a_group_is_asked_about_alone():
+    whole = request("person", templates().values(), ASKED["person"], user="Вит", ranges=True)
+
+    asked = request(
+        "person", templates().values(), ASKED["person"], user="Вит", ranges=True, only=["values"]
+    )
+
+    assert _headings(whole) == ["goals", "health", "values"] and _headings(asked) == ["values"]
+    assert _sampled_kinds(asked) == {"values"}
+    # Only the folders and the files of the kind asked about.
+    assert _listed_in(asked).splitlines() == [
+        line for line in _listed_in(whole).splitlines() if line.startswith("person/character/")
+    ]
+    # The kinds of the group that are not asked about are other kinds now, by their names.
+    assert _other_kinds(asked) == sorted(set(templates()) - {"values"})
+    assert {"goals", "health"} <= set(_other_kinds(asked))
+    assert not {"goals", "health"} & set(_other_kinds(whole))
+    # The words around are those of the request of the group.
+    assert (
+        asked.split("\n\nЧто относится к твоей группе:")[0]
+        == (whole.split("\n\nЧто относится к твоей группе:")[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "group, first, second",
+    [
+        ("person", ["goals", "health"], ["values"]),
+        ("person", ["goals"], ["health", "values"]),
+        ("life", ["activities"], ["diary", "project_notes"]),
+    ],
+)
+def test_the_parts_of_a_group_together_are_the_group(group, first, second):
+    kinds = templates().values()
+    whole = request(group, kinds, ASKED[group])
+    parts = [request(group, kinds, ASKED[group], only=only) for only in (first, second)]
+    lists = [shown_of_memory(group, kinds, ASKED[group], only=only) for only in (first, second)]
+
+    assert _headings(parts[0]) + _headings(parts[1]) == _headings(whole)
+    assert lists[0] + lists[1] == _listed_in(whole).splitlines()
+    for asked, listed, only in zip(parts, lists, (first, second), strict=True):
+        assert sorted(_other_kinds(asked) + only) == sorted(templates())
+        # A part that holds nothing yet says so, as a group does.
+        assert _listed_in(asked).splitlines() == (listed or ["(пока ничего нет)"])
+
+
+def _person_with(neighbours):
+    kinds = templates()
+    for name in ("goals", "health", "values"):
+        kinds[name] = kinds[name].model_copy(update={"piqnyx_neighbours": neighbours})
+    return kinds
+
+
+def test_the_kinds_left_out_of_a_part_stand_after_the_others_the_templates_name():
+    # The templates name diary and events, in that order; the kinds of the group come after, by
+    # their names, once each.
+    kinds = _person_with(["diary", "events", "health"])
+
+    assert _other_kinds(request("person", kinds.values(), Held(), only=["values"])) == [
+        "diary",
+        "events",
+        "goals",
+        "health",
+    ]
+    assert _other_kinds(request("person", kinds.values(), Held())) == ["diary", "events"]
+
+
+def test_a_group_whose_templates_name_no_other_kinds_names_the_kinds_left_out_of_a_part():
+    kinds = _person_with("none")
+    whole = request("person", kinds.values(), Held())
+    with_a_mark = request("person", kinds.values(), Held(), only=["values"])
+    without = request("person", kinds.values(), Held(), only=["health"])
+
+    assert _other_kinds(whole) == [] and "Подходит ТОЛЬКО" not in whole
+    assert _other_kinds(with_a_mark) == ["goals", "health"]
+    assert _other_kinds(without) == ["goals", "values"]
+    # The rule of the mark of doubt is there when there are other kinds and a kind that marks.
+    assert "Подходит ТОЛЬКО под виды твоей группы" in with_a_mark
+    assert "Подходит ТОЛЬКО" not in without and '"doubt"' not in without
+
+
+def test_a_part_of_one_kind_is_asked_by_the_common_request_though_the_kind_has_one_of_its_own():
+    # A request of its own is for a kind alone in its GROUP, not alone in a part of it.
+    kinds = templates()
+    kinds["goals"] = kinds["goals"].model_copy(update={"piqnyx_extract_prompt": "Свой: {file}"})
+
+    held = Held(
+        folders={"person/drive/goals/now": "на сейчас"},
+        files={"person/drive/goals/now/dom.md": "Дом"},
+        whole={"goals": "не файл этого вида"},
+    )
+
+    asked = request("person", kinds.values(), held, only=["goals"])
+
+    assert _headings(asked) == ["goals"] and "Свой:" not in asked
+    assert shown_of_memory("person", kinds.values(), held, only=["goals"]) == [
+        "person/drive/goals/now/ — на сейчас",
+        "person/drive/goals/now/dom.md — Дом",
+    ]
+
+
+@pytest.mark.parametrize("only", [[], ["diary"], ["values", "no_such_kind"], ["profile"]])
+def test_a_part_that_is_not_of_the_kinds_of_the_group_is_refused(only):
+    with pytest.raises(ValueError, match="of the group 'person'"):
+        request("person", templates().values(), Held(), only=only)
+    with pytest.raises(ValueError, match="of the group 'person'"):
+        shown_of_memory("person", templates().values(), Held(), only=only)
+
+
+def test_the_line_of_what_is_left_out_stands_in_the_request_of_a_part_too():
+    asked = request("person", templates().values(), ASKED["person"], only=["values"], not_shown=3)
+
+    assert _listed_in(asked).splitlines()[-1] == NOT_SHOWN.format(count=3)
+    assert shown_of_memory(
+        "person", templates().values(), ASKED["person"], not_shown=3, only=["values"]
+    ) == (_listed_in(asked).splitlines())

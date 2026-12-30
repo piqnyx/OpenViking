@@ -31,12 +31,22 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    Collection,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
-from openviking.session.memory.piqnyx_mini_groups import groups_of
 from openviking.session.memory.piqnyx_mini_normalizer import DAY, MONTH, YEAR, Kind
-from openviking.session.memory.piqnyx_mini_request import Held, shown_of_memory
+from openviking.session.memory.piqnyx_mini_request import Held, asked_kinds, shown_of_memory
 
 _A_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -64,6 +74,10 @@ def narrowed(
     `every` are all the kinds of the extraction and `held` what memory holds for the group, as for
     `request`; `days` are the days of the talk the request goes with («YYYY-MM-DD», «» for a
     message without a time). Raises `ValueError` for a group no kind stands in.
+
+    A group asked in parts of its kinds (TZ-mini 5.4.20) is narrowed part by part: `held` is the
+    picture of the part then (`of_the_kinds`), and all here goes by it -- the files of the other
+    kinds of the group are not in it, neither shown nor left out.
     """
     every = list(every)
 
@@ -72,7 +86,7 @@ def narrowed(
 
     if size(held, 0) <= room:
         return Narrowed(held=held)
-    kinds = list(groups_of(every)[group].values())
+    kinds = asked_kinds(group, every)
     of_the_talk = frozenset(day for day in days if day)
     always, later = _in_turn(kinds, held, of_the_talk)
 
@@ -96,6 +110,24 @@ def narrowed(
             over = middle
     shown = with_the_first(fit)
     return Narrowed(held=shown, hidden=_left_out(kinds, held, shown))
+
+
+def of_the_kinds(
+    group: str, every: Iterable[MemoryTypeSchema], held: Held, only: Collection[str]
+) -> Held:
+    """What of the memory of a group lies under the kinds `only` names: their folders and files,
+    the one file of a kind of them. Raises `ValueError` when they are not a part of the kinds of
+    the group."""
+    kinds = asked_kinds(group, every, only)
+    under = tuple(f"{kind.base}/" for kind in kinds if kind.base)
+    with_one_file = {kind.name for kind in kinds if kind.file}
+    return Held(
+        note=held.note,
+        folders={path: note for path, note in held.folders.items() if path.startswith(under)},
+        files={path: title for path, title in held.files.items() if path.startswith(under)},
+        whole={name: text for name, text in held.whole.items() if name in with_one_file},
+        changed={path: time for path, time in held.changed.items() if path.startswith(under)},
+    )
 
 
 def _in_turn(

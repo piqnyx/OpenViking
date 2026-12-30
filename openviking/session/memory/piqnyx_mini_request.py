@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_groups import (
@@ -121,6 +121,7 @@ def request(
     days: str = "",
     unnamed: bool = False,
     not_shown: int = 0,
+    only: Optional[Collection[str]] = None,
 ) -> str:
     """The request of a group: what the model is asked about the talk for the kinds of the group.
 
@@ -133,42 +134,72 @@ def request(
     group `held` leaves out because the list would not fit (`piqnyx_mini_narrowing`): the list
     then ends with a line that says so. A request of a kind's own has no such line.
 
+    `only` are the names of the kinds of the group that are asked about, when the group is asked
+    in parts (TZ-mini 5.4.20): the request says of these kinds alone and lists their folders and
+    files alone, and the other kinds of the group stand among the other kinds at its end,
+    whatever the templates say of neighbours -- in the request of the group the model chose
+    between them. Not given, or all the kinds of the group: the request of the group. Raises
+    `ValueError` when `only` is not a part of the kinds of the group.
+
     A group of one kind whose template has a request of its own gets that request. In the common
     request a new record is asked for with the fields of its kind in place of a text: the code
     makes the file of them (TZ-mini 5.3.2). Raises `ValueError` for a group no kind stands in.
     """
-    every, own = _of_the_group(group, every)
-    if len(own) == 1 and own[0].piqnyx_extract_prompt:
+    every, of_the_group, own = _of_the_group(group, every, only)
+    if len(of_the_group) == 1 and own[0].piqnyx_extract_prompt:
         return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges, unnamed)
     return _common_request(group, own, every, held, user, assistant, ranges, days, not_shown)
 
 
 def shown_of_memory(
-    group: str, every: Iterable[MemoryTypeSchema], held: Held, not_shown: int = 0
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    held: Held,
+    not_shown: int = 0,
+    only: Optional[Collection[str]] = None,
 ) -> List[str]:
     """The lines the request of a group shows memory with (TZ-mini 5.4.20).
 
     In the common request -- the folders and the files of the group that are there, and the line
     of what is left out when `not_shown` files are; in a request of a kind's own -- the file of
     the kind. Nothing held -- no lines: what a request says in place of them is not of memory.
-    `every`, `held` and `not_shown` are those of `request`; raises `ValueError` as it does.
+    `every`, `held`, `not_shown` and `only` are those of `request`; raises `ValueError` as it
+    does.
     """
-    _every, own = _of_the_group(group, every)
-    if len(own) == 1 and own[0].piqnyx_extract_prompt:
+    _every, of_the_group, own = _of_the_group(group, every, only)
+    if len(of_the_group) == 1 and own[0].piqnyx_extract_prompt:
         whole = held.whole.get(own[0].memory_type)
         return [] if whole is None else [whole]
     return _listed([place_of(schema) for schema in own], held, not_shown)
 
 
+def asked_kinds(
+    group: str, every: Iterable[MemoryTypeSchema], only: Optional[Collection[str]] = None
+) -> List[Kind]:
+    """The kinds of the group a request asks about, by their names: all of them, or those of
+    `only`. Raises `ValueError` as `request` does."""
+    return [place_of(schema) for schema in _of_the_group(group, every, only)[2]]
+
+
 def _of_the_group(
-    group: str, every: Iterable[MemoryTypeSchema]
-) -> Tuple[List[MemoryTypeSchema], List[MemoryTypeSchema]]:
-    """All the kinds by their names, and those of them that stand in the group."""
+    group: str, every: Iterable[MemoryTypeSchema], only: Optional[Collection[str]] = None
+) -> Tuple[List[MemoryTypeSchema], List[MemoryTypeSchema], List[MemoryTypeSchema]]:
+    """All the kinds by their names, those of them that stand in the group, and those of the
+    group that are asked about -- all of it, or the part `only` names."""
     every = sorted(every, key=lambda schema: schema.memory_type)
-    own = [schema for schema in every if group_of(place_of(schema)) == group]
-    if not own:
+    of_the_group = [schema for schema in every if group_of(place_of(schema)) == group]
+    if not of_the_group:
         raise ValueError(f"no kind of memory stands in the group {group!r}")
-    return every, own
+    if only is None:
+        return every, of_the_group, of_the_group
+    names = set(only)
+    asked = [schema for schema in of_the_group if schema.memory_type in names]
+    if not asked or len(asked) != len(names):
+        raise ValueError(
+            f"the kinds asked about {sorted(names)!r} are not a part of the kinds of the group "
+            f"{group!r}"
+        )
+    return every, of_the_group, asked
 
 
 def own_request(
@@ -227,18 +258,22 @@ def _others(
     `neighbours` of a template: «all» -- every kind of the other groups, by name; a list -- those
     of it that are kinds of other groups, once each, in its order; «none» -- nobody. One «all» in
     the group is enough for all.
+
+    `own` may be a part of the kinds of its group (`request`, `only`). The kinds of the group
+    that are left out of the part are named too, whatever the templates say: with «all» -- in
+    their places by name, otherwise -- after the kinds the templates name, by name.
     """
     by_name = {schema.memory_type: schema for schema in every}
     groups = {name: group_of(place_of(schema)) for name, schema in by_name.items()}
     group = groups[own[0].memory_type]
+    asked = {schema.memory_type for schema in own}
+    left_out = [name for name in sorted(by_name) if groups[name] == group and name not in asked]
     modes = [schema.piqnyx_neighbours for schema in own]
     if any(mode == "all" for mode in modes):
-        names = sorted(by_name)
-    else:
-        names = list(
-            dict.fromkeys(name for mode in modes if isinstance(mode, list) for name in mode)
-        )
-    return [by_name[name] for name in names if name in by_name and groups[name] != group]
+        return [by_name[name] for name in sorted(by_name) if name not in asked]
+    names = list(dict.fromkeys(name for mode in modes if isinstance(mode, list) for name in mode))
+    named = [name for name in names if name in by_name and groups[name] != group]
+    return [by_name[name] for name in named + left_out]
 
 
 def _description(text: str) -> str:

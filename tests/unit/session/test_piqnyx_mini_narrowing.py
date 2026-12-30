@@ -21,7 +21,7 @@ from piqnyx_mini_samples import HELD, templates
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
-from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed
+from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed, of_the_kinds
 from openviking.session.memory.piqnyx_mini_request import Held, shown_of_memory
 
 KINDS = list(templates().values())
@@ -399,3 +399,75 @@ def test_a_list_that_fits_whole_is_shown_whole_though_a_part_with_its_line_would
 
     assert room > _size("person", SHORT_PERSON)
     assert narrowed("person", KINDS, SHORT_PERSON, room, ()).held is SHORT_PERSON
+
+
+# A group asked in parts of its kinds (the second rung): the list of a part is narrowed by the
+# picture of the part -- what lies under its kinds alone; the files of the other kinds of the
+# group are neither shown nor hidden.
+OF_VALUES = [path for path in BY_THE_TIME if path.startswith(VALUES)]
+
+
+def _part_size(held: Held, only, left_out: int = 0) -> int:
+    return len("\n".join(shown_of_memory("person", KINDS, held, not_shown=left_out, only=only)))
+
+
+def test_the_picture_of_a_part_holds_what_lies_under_its_kinds_alone():
+    part = of_the_kinds("person", KINDS, PERSON, ["values"])
+
+    assert set(part.files) == set(OF_VALUES) and set(part.changed) == set(OF_VALUES) - {
+        f"{VALUES}/zametka.md"
+    }
+    assert set(part.folders) == {f"{VALUES}/home", f"{VALUES}/other", f"{VALUES}/work"}
+    assert part.note == PERSON.note
+    assert of_the_kinds("person", KINDS, PERSON, ["goals", "health", "values"]) == PERSON
+    # The one file of a kind goes with its kind.
+    motto = Held(whole={"motto": "Делай хорошо.", "profile": "чужой"})
+    assert of_the_kinds("motto", KINDS, motto, ["motto"]).whole == {"motto": "Делай хорошо."}
+
+
+@pytest.mark.parametrize("shown", range(len(OF_VALUES)))
+def test_the_list_of_a_part_is_narrowed_by_the_files_of_its_kinds(shown):
+    part = of_the_kinds("person", KINDS, PERSON, ["values"])
+    wanted = _with(part, OF_VALUES[:shown])
+    room = _part_size(wanted, ["values"], len(OF_VALUES) - shown)
+
+    result = narrowed("person", KINDS, part, room, ())
+
+    assert result.fits and result.held == wanted
+    assert result.hidden == (
+        {"values": tuple(sorted(OF_VALUES[shown:]))} if shown < len(OF_VALUES) else {}
+    )
+    # The file of the other kind of the group is nowhere: not this part's to show or to hide.
+    assert f"{HEALTH}/other/spina.md" not in result.held.files
+    assert "health" not in result.hidden
+
+
+def test_the_list_of_a_part_that_fits_is_the_picture_of_the_part():
+    part = of_the_kinds("person", KINDS, PERSON, ["values"])
+    room = _part_size(part, ["values"])
+
+    assert narrowed("person", KINDS, part, room, ()) == Narrowed(held=part)
+    # The room of the part is less than the list of the group takes: asked whole, it is narrowed.
+    assert room < _size("person", PERSON)
+    assert narrowed("person", KINDS, PERSON, room, ()).hidden
+
+
+def test_the_days_of_the_talk_are_kept_in_the_list_of_a_part():
+    part = of_the_kinds("life", KINDS, LIFE, ["diary"])
+    least = Held(
+        folders={f"{DIARY}/2026": "", f"{DIARY}/2026/09": ""},
+        files={THE_DAY[0]: LIFE.files[THE_DAY[0]]},
+        changed={THE_DAY[0]: LIFE.changed[THE_DAY[0]]},
+    )
+    room = len("\n".join(shown_of_memory("life", KINDS, least, not_shown=2, only=["diary"])))
+
+    result = narrowed("life", KINDS, part, room, ["2026-09-20"])
+
+    assert len(part.files) == 3
+    assert result.fits and result.held == least and set(result.hidden) == {"diary"}
+
+
+@pytest.mark.parametrize("only", [[], ["diary"], ["values", "no_such_kind"]])
+def test_a_picture_of_a_part_that_is_not_of_the_kinds_of_the_group_is_refused(only):
+    with pytest.raises(ValueError, match="of the group 'person'"):
+        of_the_kinds("person", KINDS, PERSON, only)

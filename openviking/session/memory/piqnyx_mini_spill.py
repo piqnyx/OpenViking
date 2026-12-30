@@ -66,6 +66,7 @@ from openviking.session.memory.piqnyx_mini_chain import Part, Unread, asked_in_p
 from openviking.session.memory.piqnyx_mini_groups import groups_of, place_of
 from openviking.session.memory.piqnyx_mini_held import held_of
 from openviking.session.memory.piqnyx_mini_normalizer import Kind
+from openviking.session.memory.piqnyx_mini_request import shown_of_memory
 from openviking.session.memory.utils.memory_file_utils import MemoryFileUtils
 from openviking.utils.piqnyx_persistence import AnswerNoLongerWanted
 from openviking_cli.exceptions import NotFoundError
@@ -220,6 +221,19 @@ async def chain_of(
 
     try:
         held = await held_of(groups_of(every).get(group, {}), root, viking_fs, ctx)
+        # How much of memory the group is shown (TZ-mini 5.4.20): the list grows with memory, and
+        # its growth is to be seen here long before a request stops fitting the door.
+        shown = "\n".join(shown_of_memory(group, every, held))
+        logger.info(
+            "mini extraction of %s: memory holds %d folders, %d files and %d whole files for the "
+            "group; the request shows them in %d lines, %d characters",
+            group,
+            len(held.folders),
+            len(held.files),
+            len(held.whole),
+            shown.count("\n") + 1 if shown else 0,
+            len(shown),
+        )
         parts = await asked_in_parts(
             vlm,
             group,

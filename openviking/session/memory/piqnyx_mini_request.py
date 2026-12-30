@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, List, Mapping, Optional, Sequence
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.piqnyx_mini_groups import (
@@ -122,13 +122,36 @@ def request(
     request a new record is asked for with the fields of its kind in place of a text: the code
     makes the file of them (TZ-mini 5.3.2). Raises `ValueError` for a group no kind stands in.
     """
+    every, own = _of_the_group(group, every)
+    if len(own) == 1 and own[0].piqnyx_extract_prompt:
+        return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges, unnamed)
+    return _common_request(group, own, every, held, user, assistant, ranges, days)
+
+
+def shown_of_memory(group: str, every: Iterable[MemoryTypeSchema], held: Held) -> List[str]:
+    """The lines the request of a group shows memory with (TZ-mini 5.4.20).
+
+    In the common request -- the folders and the files of the group that are there; in a request
+    of a kind's own -- the file of the kind. Nothing held -- no lines: what a request says in place
+    of them is not of memory. `every` and `held` are those of `request`; raises `ValueError` as it
+    does.
+    """
+    _every, own = _of_the_group(group, every)
+    if len(own) == 1 and own[0].piqnyx_extract_prompt:
+        whole = held.whole.get(own[0].memory_type)
+        return [] if whole is None else [whole]
+    return _listing([place_of(schema) for schema in own], held)
+
+
+def _of_the_group(
+    group: str, every: Iterable[MemoryTypeSchema]
+) -> Tuple[List[MemoryTypeSchema], List[MemoryTypeSchema]]:
+    """All the kinds by their names, and those of them that stand in the group."""
     every = sorted(every, key=lambda schema: schema.memory_type)
     own = [schema for schema in every if group_of(place_of(schema)) == group]
     if not own:
         raise ValueError(f"no kind of memory stands in the group {group!r}")
-    if len(own) == 1 and own[0].piqnyx_extract_prompt:
-        return own_request(own[0], every, held.whole.get(own[0].memory_type), ranges, unnamed)
-    return _common_request(group, own, every, held, user, assistant, ranges, days)
+    return every, own
 
 
 def own_request(

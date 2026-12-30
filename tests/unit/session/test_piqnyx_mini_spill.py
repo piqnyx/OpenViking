@@ -1004,6 +1004,34 @@ async def test_a_message_with_a_peer_is_asked_about_as_any_other(
     ]
 
 
+def _summed_up(journal) -> list:
+    """What the spill says of the whole of it: the lines of the groups are told apart."""
+    return [
+        line
+        for level, line, _traced in journal
+        if level == "INFO" and not line.startswith("mini extraction of ")
+    ]
+
+
+def _of_memory(journal) -> dict:
+    """What every chain says of the memory it read, by the group."""
+    told = {}
+    for level, line, _traced in journal:
+        if level == "INFO" and line.startswith("mini extraction of "):
+            group, said = line[len("mini extraction of ") :].split(": ", 1)
+            assert group not in told
+            told[group] = said
+    return told
+
+
+def _size(folders: int, files: int, whole: int, shown: str) -> str:
+    lines = shown.count("\n") + 1 if shown else 0
+    return (
+        f"memory holds {folders} folders, {files} files and {whole} whole files for the group; "
+        f"the request shows them in {lines} lines, {len(shown)} characters"
+    )
+
+
 async def test_the_spill_tells_what_came_of_it(monkeypatch, laid, no_time, journal):
     refusal = DoorAnswer(400, POLICY)
 
@@ -1016,7 +1044,7 @@ async def test_the_spill_tells_what_came_of_it(monkeypatch, laid, no_time, journ
 
     # Eight groups; the pages of the life of three parts; seven messages left out by the groups
     # that stand, three by the one that fell.
-    assert [line for level, line, _traced in journal if level == "INFO"] == [
+    assert _summed_up(journal) == [
         "mini extraction: 8 groups asked, 3 records, 0 thrown away, 10 messages left out, "
         "1 groups fell"
     ]
@@ -1036,10 +1064,85 @@ async def test_the_spill_counts_the_records_the_rules_threw_away(
     spilt = await _spill(_backend(monkeypatch, Gathering(judge)), laid.files)
 
     assert [len(part.answer.records) for part in spilt.chains["life"].parts] == [1]
-    assert [line for level, line, _traced in journal if level == "INFO"] == [
+    assert _summed_up(journal) == [
         "mini extraction: 8 groups asked, 1 records, 2 thrown away, 0 messages left out, "
         "0 groups fell"
     ]
+
+
+async def test_every_chain_tells_how_much_of_memory_its_group_is_shown(
+    monkeypatch, laid, no_time, journal
+):
+    # TZ-mini 5.4.20: the growth of the list is seen in the journal long before it stops fitting.
+    await _spill(_backend(monkeypatch, Gathering(lambda group, talk: NO_RECORDS)), laid.files)
+
+    def listed(group: str) -> str:
+        asked = request(group, OURS.values(), HELD[group])
+        return asked.split("уже есть:\n")[1].split("\n\nКак ответить.")[0]
+
+    soul = (SAMPLES / "memory" / "full" / "soul.md").read_text(encoding="utf-8")
+    soul = soul.split("<!-- MEMORY_FIELDS")[0].strip()
+    told = _of_memory(journal)
+    assert told == {
+        "events": _size(3, 1, 0, listed("events")),
+        "identity": _size(0, 0, 1, "- рыжая"),
+        "life": _size(3, 2, 0, listed("life")),
+        "motto": _size(0, 0, 1, "motto.md — файл целиком:\nДелай хорошо."),
+        "notes": _size(1, 1, 0, listed("notes")),
+        "person": _size(4, 5, 0, listed("person")),
+        "profile": _size(0, 0, 1, "- живёт у моря"),
+        "soul": _size(0, 0, 1, soul),
+    }
+    # Counted apart from the code: the text the measured builder wrote, and the folder on the disk.
+    assert told["person"] == (
+        "memory holds 4 folders, 5 files and 0 whole files for the group; "
+        "the request shows them in 9 lines, 414 characters"
+    )
+    assert told["profile"].endswith("the request shows them in 1 lines, 14 characters")
+    assert set(told) == set(GROUPS)
+
+
+async def test_a_chain_that_fell_while_asking_has_told_of_memory_all_the_same(
+    monkeypatch, memory, no_time, journal
+):
+    # The line is said as soon as memory is read: what came of the asking does not take it away.
+    door = Judging(lambda asked, talk: DoorAnswer(400, POLICY))
+
+    chain = await _chain(_backend(monkeypatch, door), memory)
+
+    listed = request("life", OURS.values(), HELD["life"])
+    listed = listed.split("уже есть:\n")[1].split("\n\nКак ответить.")[0]
+    assert chain.fell
+    assert _of_memory(journal) == {"life": _size(3, 2, 0, listed)}
+
+
+async def test_a_chain_over_an_empty_memory_says_that_nothing_is_shown(
+    monkeypatch, storage, no_time, journal
+):
+    door = Judging(lambda asked, talk: NO_RECORDS)
+
+    for group in ("life", "profile"):
+        await _chain(_backend(monkeypatch, door), storage(), group)
+
+    assert _of_memory(journal) == {
+        "life": _size(0, 0, 0, ""),
+        "profile": _size(0, 0, 0, ""),
+    }
+    assert _of_memory(journal)["life"].endswith("in 0 lines, 0 characters")
+
+
+async def test_a_chain_that_could_not_read_memory_says_nothing_of_its_size(
+    monkeypatch, memory, no_time, journal
+):
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("the storage is away")
+
+    monkeypatch.setattr(memory, "tree", broken)
+
+    chain = await _chain(_backend(monkeypatch, Judging(lambda asked, talk: A_PAGE)), memory)
+
+    assert chain.fell == "the storage is away"
+    assert _of_memory(journal) == {}
 
 
 async def test_a_cancel_goes_through_the_spill(monkeypatch, laid, no_time):

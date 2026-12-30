@@ -25,7 +25,12 @@ from piqnyx_mini_samples import HELD, SAMPLES, templates
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
-from openviking.session.memory.piqnyx_mini_request import Held, own_request, request
+from openviking.session.memory.piqnyx_mini_request import (
+    Held,
+    own_request,
+    request,
+    shown_of_memory,
+)
 
 OWN = sorted(
     path.stem
@@ -553,3 +558,72 @@ def test_a_request_of_a_kinds_own_is_not_told_the_days(sample):
     asked = request(kind, templates().values(), held, ranges=mode == "ranges", days=DAYS)
 
     assert asked == _measured(sample)
+
+
+# What a request shows of memory is also told apart from the request (TZ-mini 5.4.20): the spill
+# writes the size of it into its journal, and the size is true only if the lines are the very ones
+# the request shows.
+def _listed_in(asked: str) -> str:
+    return asked.split("уже есть:\n")[1].split("\n\nКак ответить.")[0]
+
+
+@pytest.mark.parametrize("group", sorted(HELD))
+def test_the_lines_that_show_memory_are_the_ones_the_request_of_the_group_shows(group):
+    shown = shown_of_memory(group, templates().values(), ASKED[group])
+
+    assert shown
+    assert "\n".join(shown) == _listed_in(request(group, templates().values(), ASKED[group]))
+
+
+@pytest.mark.parametrize("group", sorted(HELD))
+def test_an_empty_memory_is_shown_with_no_lines(group):
+    # The request says so in words of its own: they are not what memory holds.
+    assert shown_of_memory(group, templates().values(), Held()) == []
+    assert _listed_in(request(group, templates().values(), Held())) == "(пока ничего нет)"
+
+
+@pytest.mark.parametrize("kind", ["profile", "identity", "soul"])
+def test_a_request_of_a_kinds_own_shows_of_memory_the_file_of_the_kind(kind):
+    file = _file("full", kind)
+    alien = {
+        name: "чужой файл" for name in ("profile", "identity", "soul", "motto") if name != kind
+    }
+    held = Held(note="Не для этого запроса.", whole={kind: file, **alien})
+
+    assert file
+    assert shown_of_memory(kind, templates().values(), held) == [file]
+    assert file in request(kind, templates().values(), held)
+    assert shown_of_memory(kind, templates().values(), Held(whole=alien)) == []
+
+
+def test_the_lines_show_nothing_of_what_lies_under_another_kind():
+    alien = {"notes/miscellany/chuzhoe.md": "Чужое", **HELD["person"].files}
+    held = Held(
+        files={**HELD["notes"].files, **alien},
+        folders={"notes/miscellany": "", **HELD["person"].folders},
+        whole={"motto": "Чужой девиз."},
+    )
+
+    assert shown_of_memory("notes", templates().values(), held) == [
+        "notes/misc/other/",
+        "notes/misc/other/klyuchi.md — Ключи",
+    ]
+
+
+def test_the_lines_do_not_follow_the_order_things_were_given_in():
+    held = HELD["person"]
+    backwards = Held(
+        note=held.note,
+        folders=dict(reversed(held.folders.items())),
+        files=dict(reversed(held.files.items())),
+    )
+    by_name = sorted(templates().values(), key=lambda schema: schema.memory_type)
+
+    assert shown_of_memory("person", reversed(by_name), backwards) == shown_of_memory(
+        "person", by_name, held
+    )
+
+
+def test_the_lines_of_a_group_nobody_has_a_kind_of_are_refused_as_its_request_is():
+    with pytest.raises(ValueError, match="no kind of memory stands in the group 'no_such_group'"):
+        shown_of_memory("no_such_group", templates().values(), Held())

@@ -30,7 +30,10 @@ session is asked about: the talk as Viking cuts and numbers it (`ExtractContext`
 the request of the group as it was accepted (the numbers of the messages with every record, the
 days of the talk, the names of the sides) and what that request showed, for the normalizer
 (`shown_of`). What memory holds for the group, the kinds and the names of the sides are handed in
-by the caller: nothing is read from the storage here.
+by the caller: nothing is read from the storage here. A request too heavy for the door whose
+list of memory is longer than its talk is asked again with the list narrowed
+(`piqnyx_mini_narrowing`, TZ-mini 5.4.20): of the two the longer gives way, and the talk is cut
+only when it is the talk.
 
 `asked_in_parts` stands that question in the cutting of the step (`run_in_parts`, TZ-mini 7.1):
 the trouble of a group is lived through by its own chain and neither cuts nor repeats the other
@@ -47,6 +50,7 @@ step tells a storm from a refusal by the words of an error. The group is named i
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -55,6 +59,7 @@ from openviking.models.vlm.backends.openai_vlm import answered_by, forget_who_an
 from openviking.session.memory.dataclass import MemoryTypeSchema
 from openviking.session.memory.memory_updater import ExtractContext
 from openviking.session.memory.piqnyx_mini_groups import groups_of
+from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed
 from openviking.session.memory.piqnyx_mini_normalizer import (
     Kind,
     Note,
@@ -62,7 +67,7 @@ from openviking.session.memory.piqnyx_mini_normalizer import (
     Shown,
     normalize,
 )
-from openviking.session.memory.piqnyx_mini_request import Held, request
+from openviking.session.memory.piqnyx_mini_request import Held, request, shown_of_memory
 from openviking.session.memory.piqnyx_mini_talk import Talk, talk_of
 from openviking.session.memory.streaming_memory_updater import _the_steps_quick_repeats
 from openviking.session.piqnyx_parts import (
@@ -81,6 +86,11 @@ from openviking.utils.piqnyx_persistence import (
     refused_for_its_content,
     until_cured,
 )
+from openviking.utils.piqnyx_price import (
+    TooHeavyForTheDoor,
+    door_refused_as_too_heavy,
+    too_heavy_from_the_door,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +105,10 @@ _STOPPED = "mini extraction: the model's answer could not be used (stopped befor
 # How much of an answer that is not taken the journal keeps, as the extraction before this one
 # kept it (`extract_loop._preview_text`); whoever keeps the answers gets them whole.
 _SEEN = 240
+# How many times in a row the list of one request is narrowed before the verdict goes up and the
+# talk is cut. Not a setting: a door whose numbers come true needs one or two, and one whose
+# numbers never do must not be asked without end.
+_NARROWINGS = 6
 
 
 @dataclass(frozen=True)
@@ -384,17 +398,117 @@ async def asked_about(
     messages in the answer are those of this talk: a part of a session has numbers of its own.
     No messages -- no question, and an answer with nothing in it. Raises `ValueError` for a group
     no kind stands in.
+
+    When the door says the request is too heavy, the longer of the two gives way, by its
+    characters (TZ-mini 5.4.20). The talk is not shorter than the list -- the verdict goes up
+    (`TooHeavyForTheDoor`), and whoever stands over the question cuts the talk. The list is
+    longer -- it is narrowed (`narrowed`) and the question is asked again, with the line of what
+    is left out; the answer says how many files that is (`Answer.not_shown`), the journal and
+    `tell` are told of every narrowing. The verdict goes up all the same when a narrowing makes
+    the list no shorter and after `_NARROWINGS` of them in a row.
     """
     if not messages:
         return Answer(text="", records=[], notes=[])
     every = list(every)
     talk = talk_of(ExtractContext(list(messages)).messages)
-    asked = request(
-        group, every, held, user, assistant, ranges=True, days=talk.table, unnamed=unnamed
-    )
-    kinds = groups_of(every)[group]
-    shown = shown_of(kinds, held, (schema.memory_type for schema in every), talk)
-    return await asking_again(vlm, group, asked, talk.text, shown, unread=unread, tell=tell)
+    view = Narrowed(held=held)
+    before: Optional[Tuple[int, int]] = None  # the length of the list and the weight, last time
+    narrowings = 0
+    while True:
+        left_out = sum(len(paths) for paths in view.hidden.values())
+        asked = request(
+            group,
+            every,
+            view.held,
+            user,
+            assistant,
+            ranges=True,
+            days=talk.table,
+            unnamed=unnamed,
+            not_shown=left_out,
+        )
+        kinds = groups_of(every)[group]
+        shown = shown_of(
+            kinds, view.held, (schema.memory_type for schema in every), talk, memory=held
+        )
+        # The verdict is taken inside the `except` and acted on after it is left: an error
+        # raised while an `except` is open carries the one it handles, and the judges of the
+        # step read the whole chain (`run_in_parts.go`).
+        heavy: Optional[TooHeavyForTheDoor] = None
+        try:
+            answer = await asking_again(
+                vlm, group, asked, talk.text, shown, unread=unread, tell=tell
+            )
+        except TooHeavyForTheDoor as verdict:
+            heavy = verdict
+        except Exception as error:
+            if not door_refused_as_too_heavy(error):
+                raise
+            heavy = too_heavy_from_the_door(error)
+        else:
+            return replace(answer, not_shown=left_out) if left_out else answer
+        listed = len("\n".join(shown_of_memory(group, every, view.held, left_out)))
+        narrower: Optional[Narrowed] = None
+        if narrowings < _NARROWINGS and listed > len(talk.text):
+            room = _room_for_the_list(heavy, listed, len(asked) + len(talk.text), before)
+            narrower = narrowed(group, every, held, room, talk.days)
+            still_out = sum(len(paths) for paths in narrower.hidden.values())
+            if len("\n".join(shown_of_memory(group, every, narrower.held, still_out))) >= listed:
+                narrower = None  # nothing more to take off the list
+        if narrower is None:
+            raise heavy
+        logger.warning(
+            "mini extraction of %s: the request is too heavy for the door (%s) and its list of "
+            "memory is longer than the talk (%d characters against %d); the list is narrowed: "
+            "%d of %d files shown",
+            group,
+            heavy,
+            listed,
+            len(talk.text),
+            len(narrower.held.files),
+            len(held.files),
+        )
+        if tell is not None:
+            try:
+                await tell(
+                    f"narrowing the list of memory: {len(narrower.held.files)} of "
+                    f"{len(held.files)} files shown; too heavy for the door ({heavy})"
+                )
+            except Exception as trouble:
+                logger.warning(
+                    "mini extraction of %s: could not tell of the narrowing of the list: %s",
+                    group,
+                    trouble,
+                )
+        if heavy.charge is not None:
+            before = (listed, heavy.charge)
+        narrowings += 1
+        view = narrower
+
+
+def _room_for_the_list(
+    heavy: TooHeavyForTheDoor, listed: int, body: int, before: Optional[Tuple[int, int]]
+) -> int:
+    """How many characters the list of a request may take at the next try.
+
+    `heavy` is the verdict of the door, `listed` the length of the list now, `body` that of the
+    whole request with its talk, `before` the length of the list and the weight at the verdict
+    before this one. The door names the weight and the ceiling in tokens: what is over is taken
+    off the list by what a character weighs -- the first time by the whole body, afterwards by
+    what the last narrowing bought (the paths of a list weigh less than the words around them).
+    A verdict without numbers halves the list. Always less than the list is now; under nought
+    when the list is not what is too heavy. The number is only the size of the step: the door
+    weighs every request anew.
+    """
+    charge, ceiling = heavy.charge, heavy.ceiling
+    if charge is None or ceiling is None or charge <= ceiling or body <= 0:
+        return listed // 2
+    a_character = charge / body
+    if before is not None:
+        shed, lighter = before[0] - listed, before[1] - charge
+        if shed > 0 and lighter > 0:
+            a_character = lighter / shed
+    return min(listed - math.ceil((charge - ceiling) / a_character), listed - 1)
 
 
 async def asked_in_parts(

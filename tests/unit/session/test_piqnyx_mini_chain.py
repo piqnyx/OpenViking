@@ -35,6 +35,7 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -1540,3 +1541,452 @@ async def test_an_answer_to_no_messages_carries_no_question(monkeypatch, pauses)
     answered = await _asked_about(_backend(monkeypatch, Door(OF_LIFE)), messages=[])
 
     assert (answered.asked, answered.talk) == ("", "")
+
+
+# --- a list of memory that does not fit the door (TZ-mini 5.4.20) ---
+#
+# The list of what memory holds grows with memory. When the door says a request is too heavy, the
+# one that gives way is the longer of the two, by its characters: the talk is cut as ever, the
+# list is narrowed and the question is asked again. The door of these tests weighs: a request
+# above its ceiling is refused in the words of the door, with the weight.
+
+
+class Weighing:
+    """The client of a door that weighs every request and refuses one above `ceiling` in the
+    words of the door. `weigh(request, talk)` is the weight; `numbers` false -- the refusal is
+    the proxy's own note, which names no weight; `answer` is what a request that passes gets, the
+    words or a function of the request."""
+
+    def __init__(self, ceiling, weigh=None, numbers=True, answer=NO_RECORDS):
+        self.ceiling, self.numbers, self.answer = ceiling, numbers, answer
+        self.weigh = weigh or by_the_characters
+        self.bodies, self.weights = [], []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    @property
+    def asked(self):
+        return [body["messages"][0]["content"] for body in self.bodies]
+
+    async def _create(self, **body):
+        self.bodies.append(body)
+        _not_without_end(self.bodies)
+        asked, talk = (message["content"] for message in body["messages"])
+        weight = self.weigh(asked, talk)
+        self.weights.append(weight)
+        if weight > self.ceiling:
+            if self.numbers:
+                raise DoorAnswer(
+                    400,
+                    f"The input token count ({weight}) exceeds the maximum number of tokens "
+                    f"allowed ({self.ceiling}).",
+                )
+            raise DoorAnswer(400, "[gemini-proxy] this single request weighs more than a key takes")
+        answer = self.answer(asked) if callable(self.answer) else self.answer
+        message = SimpleNamespace(content=str(answer), tool_calls=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None
+        )
+
+
+def by_the_characters(asked: str, talk: str) -> int:
+    """A token for every two characters."""
+    return (len(asked) + len(talk) + 1) // 2
+
+
+def _list_of(asked: str) -> str:
+    return asked.split("уже есть:\n")[1].split("\n\nКак ответить.")[0]
+
+
+def paths_cost_less(asked: str, talk: str) -> int:
+    """The list is lighter than the rest, a token for every four of its characters -- its paths
+    are Latin letters; the rest as `by_the_characters`."""
+    listed = len(_list_of(asked))
+    return (len(asked) - listed + len(talk) + 1) // 2 + (listed + 3) // 4
+
+
+WORK = "person/character/values/work"
+# Sixty files of one folder, each written a day after the one before: the last is the freshest.
+MANY = Held(
+    note="всё о самом человеке.",
+    folders=HELD["person"].folders,
+    files={
+        f"{WORK}/delo_{number:02d}.md": f"Дело {number}: " + "о нём сказано много, " * 6
+        for number in range(60)
+    },
+    changed={
+        f"{WORK}/delo_{number:02d}.md": datetime(2026, 1, 1, tzinfo=timezone.utc)
+        + timedelta(days=number)
+        for number in range(60)
+    },
+)
+
+
+def _files_in(asked: str):
+    return re.findall(r"(?m)^(\S+\.md) — ", asked)
+
+
+def _left_out_in(asked: str) -> int:
+    found = re.search(r"Список неполный: не показано файлов — (\d+) ", asked)
+    return int(found.group(1)) if found else 0
+
+
+def _the_whole_request(group="person", held=MANY, talked=TALKED) -> str:
+    talk = talk_of(ExtractContext(list(talked)).messages)
+    return request(group, KINDS.values(), held, ranges=True, days=talk.table)
+
+
+def _ceiling_under(by: int, weigh=by_the_characters, **of) -> int:
+    """A ceiling that many tokens under the weight of the whole request."""
+    return weigh(_the_whole_request(**of), THE_TALK.text) - by
+
+
+@pytest.mark.asyncio
+async def test_a_list_longer_than_the_talk_gives_way_and_the_question_is_asked_again(
+    monkeypatch, pauses
+):
+    door = Weighing(_ceiling_under(1500))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    whole, narrowed = door.asked
+    assert whole == _the_whole_request() and len(_files_in(whole)) == 60
+    # The talk went whole both times; the second request passed and is the one answered.
+    assert [body["messages"][1]["content"] for body in door.bodies] == [THE_TALK.text] * 2
+    assert door.weights[0] > door.ceiling >= door.weights[1]
+    assert answered.asked == narrowed and answered.text == NO_RECORDS
+    # The files written last are shown, the others are told of in the last line of the list.
+    shown = _files_in(narrowed)
+    assert 0 < len(shown) < 60
+    assert shown == sorted(MANY.files)[60 - len(shown) :]
+    assert _left_out_in(narrowed) == 60 - len(shown) == answered.not_shown
+    # Not narrowed further than the door asked for: one file more would not pass.
+    one_more = Held(
+        note=MANY.note,
+        folders=MANY.folders,
+        files={path: MANY.files[path] for path in sorted(MANY.files)[60 - len(shown) - 1 :]},
+    )
+    more = request(
+        "person",
+        KINDS.values(),
+        one_more,
+        ranges=True,
+        days=THE_TALK.table,
+        not_shown=60 - len(shown) - 1,
+    )
+    assert by_the_characters(more, THE_TALK.text) > door.ceiling
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_passes_is_asked_once_with_the_whole_list(monkeypatch, pauses):
+    door = Weighing(_ceiling_under(0))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    assert door.asked == [_the_whole_request()]
+    assert answered.not_shown == 0 and "Список неполный" not in answered.asked
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_was_not_shown_is_there_for_the_rules_of_the_answer(monkeypatch, pauses):
+    # The model lays a new record where a file it did not see is: the merge is to get the old one.
+    hidden = f"{WORK}/delo_00.md"
+    record = {"kind": "values", "intent": "new", "target": "new", "path": hidden, "ranges": "0"}
+    record["fields"] = {"detail": "Ещё о деле."}
+    door = Weighing(_ceiling_under(1500), answer=json.dumps({"records": [record]}))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    assert hidden not in _files_in(answered.asked) and answered.not_shown > 0
+    assert [(r.address, r.exists) for r in answered.records] == [(hidden, True)]
+    assert [note.rule for note in answered.notes] == ["new_on_live"]
+
+
+@pytest.mark.asyncio
+async def test_a_talk_longer_than_the_list_is_the_one_to_give_way(monkeypatch, pauses):
+    # As ever: the verdict goes up, and whoever stands over the question cuts the talk.
+    held = HELD["life"]
+    assert len(THE_TALK.text) > len(_list_of(_the_whole_request("life", held)))
+    door = Weighing(_ceiling_under(10, group="life", held=held))
+
+    with pytest.raises(TooHeavyForTheDoor) as raised:
+        await _asked_about(_backend(monkeypatch, door), "life", held)
+
+    assert door.asked == [_the_whole_request("life", held)]
+    assert (raised.value.charge, raised.value.ceiling) == (door.weights[0], door.ceiling)
+
+
+def _as_long_as_the_talk(more: int = 0) -> Held:
+    """A memory of one file whose list is as long as the talk of the samples, and `more`."""
+    path = "notes/misc/other/a.md"
+    empty = len(
+        _list_of(
+            _the_whole_request("notes", Held(folders={"notes/misc/other": ""}, files={path: ""}))
+        )
+    )
+    title = "я" * (len(THE_TALK.text) - empty + more)
+    return Held(folders={"notes/misc/other": ""}, files={path: title})
+
+
+@pytest.mark.asyncio
+async def test_of_a_list_and_a_talk_of_one_length_the_talk_gives_way(monkeypatch, pauses):
+    even = _as_long_as_the_talk()
+    assert len(_list_of(_the_whole_request("notes", even))) == len(THE_TALK.text)
+    door = Weighing(_ceiling_under(10, group="notes", held=even))
+
+    with pytest.raises(TooHeavyForTheDoor):
+        await _asked_about(_backend(monkeypatch, door), "notes", even)
+
+    assert len(door.bodies) == 1
+    # A character more in the list, and it is the list.
+    longer = _as_long_as_the_talk(1)
+    door = Weighing(_ceiling_under(10, group="notes", held=longer))
+    answered = await _asked_about(_backend(monkeypatch, door), "notes", longer)
+    assert len(door.bodies) == 2 and answered.not_shown == 1
+
+
+@pytest.mark.asyncio
+async def test_the_second_narrowing_goes_by_what_the_first_one_bought(monkeypatch, pauses):
+    # The paths of a list weigh less than the words around it: by the weight of the whole request
+    # too little is taken off the first time. The second time the door has told what a character
+    # of the list weighs, and the third request passes.
+    door = Weighing(_ceiling_under(700, weigh=paths_cost_less), weigh=paths_cost_less)
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    assert len(door.bodies) == 3
+    assert door.weights[0] > door.weights[1] > door.ceiling >= door.weights[2]
+    lengths = [len(_files_in(asked)) for asked in door.asked]
+    assert lengths[0] == 60 > lengths[1] > lengths[2] > 0
+    assert answered.not_shown == 60 - lengths[2]
+    # Not far under the ceiling either: two files more would not pass.
+    spare = door.ceiling - door.weights[2]
+    assert spare < 2 * (len(f"{WORK}/delo_00.md — {MANY.files[f'{WORK}/delo_00.md']}") // 4 + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_without_numbers_halves_the_list(monkeypatch, pauses):
+    door = Weighing(_ceiling_under(1500), numbers=False)
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    lists = [len(_list_of(asked)) for asked in door.asked]
+    assert len(lists) >= 2 and door.weights[-1] <= door.ceiling
+    assert all(after <= before // 2 for before, after in zip(lists, lists[1:], strict=False))
+    assert answered.not_shown == 60 - len(_files_in(door.asked[-1]))
+
+
+@pytest.mark.asyncio
+async def test_the_least_of_a_list_is_tried_once_and_then_the_talk_gives_way(monkeypatch, pauses):
+    # A ceiling the request does not pass with no file shown at all.
+    door = Weighing(by_the_characters(_the_whole_request(held=Held()), THE_TALK.text) - 50)
+
+    with pytest.raises(TooHeavyForTheDoor):
+        await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    assert [len(_files_in(asked)) for asked in door.asked] == [60, 0]
+    assert _left_out_in(door.asked[1]) == 60
+
+
+@pytest.mark.asyncio
+async def test_a_door_that_is_never_pleased_is_asked_a_few_times_and_no_more(monkeypatch, pauses):
+    # Its numbers never change, whatever it is sent: the list is narrowed six times and the
+    # verdict goes up -- the cutting of the talk is the way out that always ends.
+    def judge(asked):
+        raise AssertionError("no request passes this door")
+
+    door = Weighing(250000, weigh=lambda asked, talk: 250200, answer=judge)
+
+    with pytest.raises(TooHeavyForTheDoor):
+        await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    lengths = [len(_files_in(asked)) for asked in door.asked]
+    assert len(lengths) == 7 and lengths == sorted(lengths, reverse=True)
+    assert len(set(lengths)) == 7 and lengths[-1] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_kind_with_a_request_of_its_own_has_nothing_to_narrow(monkeypatch, pauses):
+    held = Held(whole={"profile": "- живёт у моря\n" * 400})
+    asked = _the_whole_request("profile", held)
+    door = Weighing(by_the_characters(asked, THE_TALK.text) - 10)
+
+    with pytest.raises(TooHeavyForTheDoor):
+        await _asked_about(_backend(monkeypatch, door), "profile", held)
+
+    assert door.asked == [asked]
+
+
+@pytest.mark.asyncio
+async def test_a_narrowing_is_told_of_in_the_journal_and_to_whoever_watches(
+    monkeypatch, pauses, journal
+):
+    said = []
+
+    async def tell(words):
+        said.append(words)
+
+    door = Weighing(_ceiling_under(1500))
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY, tell=tell)
+
+    shown = 60 - answered.not_shown
+    listed, talk = len(_list_of(door.asked[0])), len(THE_TALK.text)
+    assert journal.loud == [
+        f"mini extraction of person: the request is too heavy for the door (request of "
+        f"{door.weights[0]} tokens by the counter is above the door's ceiling of {door.ceiling} "
+        f"(said by the door); cut it by turns) and its list of memory is longer than the talk "
+        f"({listed} characters against {talk}); the list is narrowed: {shown} of 60 files shown"
+    ]
+    assert said == [
+        f"narrowing the list of memory: {shown} of 60 files shown; too heavy for the door "
+        f"(request of {door.weights[0]} tokens by the counter is above the door's ceiling of "
+        f"{door.ceiling} (said by the door); cut it by turns)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_telling_of_a_narrowing_that_fails_loses_no_answer(monkeypatch, pauses, journal):
+    async def tell(words):
+        raise RuntimeError("the store of the tasks is away")
+
+    door = Weighing(_ceiling_under(1500))
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY, tell=tell)
+
+    assert answered.not_shown > 0 and len(door.bodies) == 2
+    assert [line for line in journal.loud if "could not tell" in line and "narrow" in line]
+
+
+@pytest.mark.asyncio
+async def test_the_pages_of_the_days_of_the_talk_stay_in_a_narrowed_list(monkeypatch, pauses):
+    # The talk of the samples is of the 20th and the 21st of September; the diary has a page of
+    # every day from the middle of June to the end of the year. The pages of the talk's days are
+    # shown whatever else is, and after them the newest -- not the days next to the talk's.
+    last = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    days = [last - timedelta(days=back) for back in range(200)]
+    pages = {f"{DIARY}/{d:%Y/%m/%d}.md": f"{d:%d}.md, " + "длинная подпись дня, " * 5 for d in days}
+    held = Held(folders=HELD["life"].folders, files=pages)
+    door = Weighing(_ceiling_under(12000, group="life", held=held))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "life", held)
+
+    shown = _files_in(answered.asked)
+    of_the_talk = [f"{DIARY}/2026/09/20.md", f"{DIARY}/2026/09/21.md"]
+    # A few tens of pages of two hundred: the newest do not reach back to September.
+    assert 10 < len(shown) < 60 and answered.not_shown == 200 - len(shown)
+    assert shown == of_the_talk + sorted(pages)[200 - (len(shown) - 2) :]
+    assert shown[2] > f"{DIARY}/2026/11"
+    assert f"{DIARY}/2026/09/19.md" not in shown and f"{DIARY}/2026/09/22.md" not in shown
+    # A ceiling that lets nothing but what must be shown pass: the pages of the talk stay.
+    least = Held(folders=HELD["life"].folders, files={path: pages[path] for path in of_the_talk})
+    tight = request("life", KINDS.values(), least, ranges=True, days=THE_TALK.table, not_shown=198)
+    door = Weighing(by_the_characters(tight, THE_TALK.text) + 60)
+    answered = await _asked_about(_backend(monkeypatch, door), "life", held)
+    assert _files_in(answered.asked) == of_the_talk
+
+
+@pytest.mark.asyncio
+async def test_a_target_the_narrowed_list_did_not_show_does_not_win_over_the_path(
+    monkeypatch, pauses
+):
+    # The model named for its target a file it was not shown; the file is there, but the model
+    # could not have copied its path from the list: the record goes by its path.
+    hidden, path = f"{WORK}/delo_00.md", f"{WORK}/novoe_delo.md"
+    record = {"kind": "values", "intent": "add", "target": hidden, "path": path, "ranges": "0"}
+    record["content"] = "Новое дело."
+    door = Weighing(_ceiling_under(1500), answer=json.dumps({"records": [record]}))
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY)
+
+    assert hidden not in _files_in(answered.asked)
+    assert [(r.address, r.exists) for r in answered.records] == [(path, False)]
+    assert [(note.rule, note.was) for note in answered.notes] == [("target_not_shown", hidden)]
+
+
+class WeighingOther:
+    """A backend that is not the OpenAI one, behind a door that weighs: the refusal of the door
+    comes up as the error of the client, not as the verdict made of it."""
+
+    def __init__(self, ceiling):
+        self.ceiling, self.asked = ceiling, []
+
+    async def get_completion_async(self, messages, thinking=False):
+        asked, talk = (message["content"] for message in messages)
+        self.asked.append(asked)
+        weight = by_the_characters(asked, talk)
+        if weight > self.ceiling:
+            raise DoorAnswer(
+                400,
+                f"The input token count ({weight}) exceeds the maximum number of tokens "
+                f"allowed ({self.ceiling}).",
+            )
+        return NO_RECORDS
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_of_the_door_is_known_in_the_words_of_the_door_too(pauses):
+    backend = WeighingOther(_ceiling_under(1500))
+
+    answered = await _asked_about(backend, "person", MANY)
+
+    assert len(backend.asked) == 2 and answered.not_shown > 0
+    # And when the talk is the longer one, the verdict goes up as the verdict it is.
+    backend = WeighingOther(_ceiling_under(10, group="life", held=HELD["life"]))
+    with pytest.raises(TooHeavyForTheDoor) as raised:
+        await _asked_about(backend, "life", HELD["life"])
+    assert raised.value.ceiling == backend.ceiling and len(backend.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_what_a_character_weighs_is_taken_of_the_request_with_its_talk(monkeypatch, pauses):
+    # A talk nearly as long as the list: by the request alone a character would seem heavier
+    # than it is, too little would be taken off, and the door would be asked a third time.
+    long = [
+        said(0, "user", "Очень длинный рассказ о долгом дне у моря. " * 180, "2026-09-20T10:00:00Z")
+    ]
+    talk = talk_of(ExtractContext(list(long)).messages)
+    whole = request("person", KINDS.values(), MANY, ranges=True, days=talk.table)
+    assert len(_list_of(whole)) > len(talk.text) > len(_list_of(whole)) // 2
+    door = Weighing(by_the_characters(whole, talk.text) - 1500)
+
+    answered = await _asked_about(_backend(monkeypatch, door), "person", MANY, messages=long)
+
+    assert len(door.bodies) == 2 and answered.not_shown > 0
+
+
+@pytest.mark.asyncio
+async def test_in_the_cutting_a_part_is_asked_with_a_narrowed_list_and_says_so(monkeypatch, pauses):
+    told = Told()
+    door = Weighing(_ceiling_under(1500))
+
+    parts = await _in_parts(
+        _backend(monkeypatch, door), "person", MANY, messages=TALKED, **told.all
+    )
+
+    # The talk was not cut: the list gave way.
+    assert told.split == [] and [_ids(part.messages) for part in parts] == [_ids(TALKED)]
+    assert parts[0].answer.not_shown > 0 and len(door.bodies) == 2
+
+
+@pytest.mark.parametrize(
+    "charge, ceiling, listed, body, before, room",
+    [
+        # Twice the ceiling by the weight of the whole request: half of the body's characters.
+        (200, 100, 900, 1000, None, 400),
+        # The numbers of the verdict before: 100 characters of the list bought 20 tokens.
+        (180, 100, 800, 900, (900, 200), 400),
+        # What the last narrowing bought was nothing, or the list did not shrink: by the whole.
+        (200, 100, 800, 1000, (900, 200), 300),
+        (180, 100, 900, 1000, (900, 200), 455),
+        # No numbers, or numbers that say it fits: the half.
+        (None, None, 900, 1000, None, 450),
+        (None, 100, 901, 1000, None, 450),
+        (100, 100, 900, 1000, None, 450),
+        # Never as much as it is now; under nought when the list is not what is too heavy.
+        (101, 100, 900, 1000, None, 890),
+        (1000001, 1000000, 900, 1000, None, 899),
+        (900, 100, 500, 1000, None, -389),
+    ],
+)
+def test_the_room_of_the_list_at_the_next_try(charge, ceiling, listed, body, before, room):
+    heavy = TooHeavyForTheDoor(charge, ceiling, "door")
+
+    assert chain._room_for_the_list(heavy, listed, body, before) == room

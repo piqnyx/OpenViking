@@ -21,10 +21,18 @@ from piqnyx_mini_samples import HELD, templates
 
 # `openviking.session` as the first import of the package fails on a circular import (PIQNYX.md).
 from openviking import AsyncOpenViking  # noqa: F401
-from openviking.session.memory.piqnyx_mini_narrowing import Narrowed, narrowed, of_the_kinds
+from openviking.session.memory.piqnyx_mini_groups import groups_of
+from openviking.session.memory.piqnyx_mini_narrowing import (
+    Narrowed,
+    in_two,
+    name_of_the_part,
+    narrowed,
+    of_the_kinds,
+)
 from openviking.session.memory.piqnyx_mini_request import Held, shown_of_memory
 
 KINDS = list(templates().values())
+GROUPS = groups_of(KINDS)
 VALUES, HEALTH = "person/character/values", "person/body/health"
 DIARY, NOTES, DOING = "life/days/diary", "life/work/project_notes", "life/doing/activities"
 
@@ -471,3 +479,72 @@ def test_the_days_of_the_talk_are_kept_in_the_list_of_a_part():
 def test_a_picture_of_a_part_that_is_not_of_the_kinds_of_the_group_is_refused(only):
     with pytest.raises(ValueError, match="of the group 'person'"):
         of_the_kinds("person", KINDS, PERSON, only)
+
+
+# A group that is asked in parts is cut in two: its kinds by their names, the border where the
+# lists of the two parts are nearest in length. A part is called by the group and its kinds.
+def _list_of_the_kinds(group: str, held: Held, only) -> int:
+    part = of_the_kinds(group, KINDS, held, only)
+    return len("\n".join(shown_of_memory(group, KINDS, part)))
+
+
+def test_a_group_is_cut_where_the_lists_of_its_parts_are_nearest_in_length():
+    # Three kinds; the values hold nearly all. By the number of kinds the first would stand
+    # alone; by the lists the values do.
+    assert in_two("person", KINDS, PERSON) == (["goals", "health"], ["values"])
+    assert _list_of_the_kinds("person", PERSON, ["goals"]) == 0
+    assert _list_of_the_kinds("person", PERSON, ["values"]) > (
+        _list_of_the_kinds("person", PERSON, ["health"])
+    )
+    # The other way round, and the border moves.
+    heavy_goals = Held(
+        folders={"person/drive/goals/now": ""},
+        files={f"person/drive/goals/now/tsel_{n}.md": "Цель" for n in range(40)},
+    )
+    assert in_two("person", KINDS, heavy_goals) == (["goals"], ["health", "values"])
+
+
+@pytest.mark.parametrize(
+    "group, held", [("person", PERSON), ("person", SHORT_PERSON), ("life", LIFE), ("life", Held())]
+)
+def test_no_other_border_makes_the_two_lists_nearer_in_length(group, held):
+    kinds = sorted(name for name, kind in GROUPS[group].items())
+    first, second = in_two(group, KINDS, held)
+
+    assert first + second == kinds and first and second
+
+    def apart(border: int) -> int:
+        return abs(
+            sum(_list_of_the_kinds(group, held, [name]) for name in kinds[:border])
+            - sum(_list_of_the_kinds(group, held, [name]) for name in kinds[border:])
+        )
+
+    borders = range(1, len(kinds))
+    assert apart(len(first)) == min(apart(border) for border in borders)
+    # Of the borders that are as good, the earliest.
+    assert len(first) == min(b for b in borders if apart(b) == apart(len(first)))
+
+
+def test_with_nothing_to_tell_the_borders_apart_the_first_kind_stands_alone():
+    assert in_two("person", KINDS, Held()) == (["goals"], ["health", "values"])
+
+
+def test_a_part_of_a_group_is_cut_in_two_as_the_group_is():
+    assert in_two("person", KINDS, PERSON, ["values", "health"]) == (["health"], ["values"])
+    assert in_two("person", KINDS, PERSON, ["goals", "values"]) == (["goals"], ["values"])
+
+
+@pytest.mark.parametrize("group, only", [("notes", None), ("person", ["values"]), ("events", None)])
+def test_one_kind_cannot_be_cut_in_two(group, only):
+    with pytest.raises(ValueError, match="one kind"):
+        in_two(group, KINDS, Held(), only)
+
+
+def test_a_part_is_called_by_the_group_and_its_kinds_and_a_group_by_itself():
+    assert name_of_the_part("person", KINDS) == "person"
+    assert name_of_the_part("person", KINDS, ["values", "goals", "health"]) == "person"
+    assert name_of_the_part("person", KINDS, ["values", "goals"]) == "person[goals,values]"
+    assert name_of_the_part("life", KINDS, ["diary"]) == "life[diary]"
+    assert name_of_the_part("profile", KINDS, ["profile"]) == "profile"
+    with pytest.raises(ValueError, match="of the group 'person'"):
+        name_of_the_part("person", KINDS, ["diary"])

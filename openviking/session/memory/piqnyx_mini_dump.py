@@ -36,6 +36,7 @@ def text_of(spilt: Spill) -> str:
     groups: Dict[str, Any] = {}
     for group, chain in spilt.chains.items():
         groups[group] = {
+            "kinds": list(chain.kinds),
             "fell": chain.fell,
             "refused": [
                 {"message": message, "reason": reason} for message, reason in chain.refused

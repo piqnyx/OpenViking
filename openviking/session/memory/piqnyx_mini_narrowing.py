@@ -130,6 +130,46 @@ def of_the_kinds(
     )
 
 
+def in_two(
+    group: str,
+    every: Iterable[MemoryTypeSchema],
+    held: Held,
+    only: Optional[Collection[str]] = None,
+) -> Tuple[List[str], List[str]]:
+    """The kinds of a group -- or of the part of it `only` names -- cut in two parts to be asked
+    about apart (TZ-mini 5.4.20): the kinds by their names, the border where the lists of the two
+    parts are nearest in length, the earliest of such borders. Raises `ValueError` for one kind
+    and for an `only` that is not a part of the kinds of the group.
+    """
+    every = list(every)
+    names = [kind.name for kind in asked_kinds(group, every, only)]
+    if len(names) < 2:
+        raise ValueError(f"one kind of the group {group!r} cannot be asked about in parts")
+    lists = [
+        len("\n".join(shown_of_memory(group, every, of_the_kinds(group, every, held, [name]))))
+        for name in names
+    ]
+    border = min(
+        range(1, len(names)),
+        key=lambda at: (abs(sum(lists[:at]) - sum(lists[at:])), at),
+    )
+    return names[:border], names[border:]
+
+
+def name_of_the_part(
+    group: str, every: Iterable[MemoryTypeSchema], only: Optional[Collection[str]] = None
+) -> str:
+    """How a group asked about the kinds `only` names is called: the group and those kinds, by
+    their names («life[activities,diary]») -- the name says what was asked and means the same a
+    year on. Asked about all its kinds, a group is called by its own name. Raises `ValueError`
+    for an `only` that is not a part of the kinds of the group."""
+    every = list(every)
+    asked = [kind.name for kind in asked_kinds(group, every, only)]
+    if len(asked) == len(asked_kinds(group, every)):
+        return group
+    return f"{group}[{','.join(asked)}]"
+
+
 def _in_turn(
     kinds: Sequence[Kind], held: Held, of_the_talk: FrozenSet[str]
 ) -> Tuple[Set[str], List[str]]:

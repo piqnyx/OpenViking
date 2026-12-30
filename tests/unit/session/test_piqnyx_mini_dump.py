@@ -212,6 +212,7 @@ def test_the_messages_left_out_and_the_fall_of_a_chain_are_told():
     ]
     assert groups["life"]["fell"] == "" and groups["soul"]["refused"] == []
     assert groups["person"] == {
+        "kinds": [],
         "fell": "4 messages refused in one run (cap 3), the last m3: отказ",
         "refused": [
             {"message": "m0", "reason": "отказ"},
@@ -249,6 +250,15 @@ def test_a_part_tells_which_model_answered_it():
 
     # The model the answer named -- not the one that was asked for; «» when it named none.
     assert [part["model"] for part in parts] == ["the-model", ""]
+
+
+def test_a_group_tells_the_kinds_it_was_asked_about():
+    # A group asked in parts of its kinds is told of part by part (TZ-mini 5.4.20).
+    part = Chain(group="life[activities,diary]", kinds=("activities", "diary"))
+    told = json.loads(dump.text_of(Spill(chains={part.group: part})))
+
+    assert told["groups"]["life[activities,diary]"]["kinds"] == ["activities", "diary"]
+    assert list(told["groups"]["life[activities,diary]"])[0] == "kinds"
 
 
 def test_a_part_tells_how_many_files_its_request_did_not_show():

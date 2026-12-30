@@ -463,6 +463,8 @@ async def test_the_chain_of_a_group_asks_about_what_memory_holds(monkeypatch, me
     ]
     assert door.talks == [THE_TALK.text]
     assert (chain.group, chain.refused, chain.fell) == ("life", [], "")
+    # The kinds it was asked about: all of the group.
+    assert chain.kinds == ("activities", "diary", "project_notes")
     (part,) = chain.parts
     assert _ids(part.messages) == _ids(TALKED)
     # The page of the first day is there in the memory of the samples.
@@ -503,6 +505,7 @@ async def test_a_chain_that_fell_comes_back_as_one_that_fell(monkeypatch, memory
     door = Judging(lambda asked, talk: DoorAnswer(400, POLICY))
     told = Told()
     chain = await _chain(_backend(monkeypatch, door), memory, **told.both)
+    assert chain.kinds == ("activities", "diary", "project_notes")
 
     # More messages refused than the content can explain: nothing of the chain is taken.
     assert chain.group == "life" and chain.parts == []

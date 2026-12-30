@@ -148,7 +148,8 @@ class Chain:
     it left out, each with the words of the refusal. `fell` are the words of the error the chain
     fell with altogether -- «» when it did not; a chain that fell brings no parts. `unread` are
     the answers the chain did not take -- cut at the limit, or not the form -- whether it stands
-    or fell.
+    or fell. `kinds` are the names of the kinds it was asked about: all the kinds of the group,
+    or a part of them when the group is asked in parts (TZ-mini 5.4.20).
     """
 
     group: str
@@ -156,6 +157,7 @@ class Chain:
     refused: List[Tuple[str, str]] = field(default_factory=list)
     fell: str = ""
     unread: List[Unread] = field(default_factory=list)
+    kinds: Tuple[str, ...] = ()
 
 
 async def chain_of(
@@ -186,6 +188,7 @@ async def chain_of(
     `AnswerNoLongerWanted`.
     """
     every = list(every)
+    kinds = tuple(sorted(groups_of(every).get(group, {})))
     refused: List[Tuple[str, str]] = []
     unread: List[Unread] = []
 
@@ -264,9 +267,13 @@ async def chain_of(
                 )
         # An error that says nothing is told by its kind: «» would read as a chain that stands.
         return Chain(
-            group=group, refused=refused, fell=str(error) or type(error).__name__, unread=unread
+            group=group,
+            refused=refused,
+            fell=str(error) or type(error).__name__,
+            unread=unread,
+            kinds=kinds,
         )
-    return Chain(group=group, parts=parts, refused=refused, unread=unread)
+    return Chain(group=group, parts=parts, refused=refused, unread=unread, kinds=kinds)
 
 
 @dataclass(frozen=True)
